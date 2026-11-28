@@ -155,6 +155,11 @@ def main() -> int:
     watcher = ModelWatcher(models_dir)
     deadline = time.monotonic() + args.duration_seconds if args.duration_seconds > 0 else None
     games_done = 0
+    # Per-LAUNCH salt: distinct across restarts, stable within one process, so a
+    # restarted worker does not replay the same seeds/positions it already
+    # produced (ME-7). Kept out of the persistent seed base so runs stay
+    # reproducible from their own logs.
+    _launch_salt = int(time.time()) % 1_000_003
     failures = 0
     current_version = -1
     LOG.info(
@@ -184,7 +189,10 @@ def main() -> int:
             LOG.info("hot-reload -> weight_version %d (%s)", pointer.weight_version, pointer.path.name)
             current_version = pointer.weight_version
 
-        seed = args.seed_base + games_done
+        # Distinct per process: `games_done` resets on every restart, so without
+        # a per-launch salt a restarted worker regenerates the SAME openings and
+        # move sequence as before (highly correlated duplicate games).
+        seed = args.seed_base + games_done + _launch_salt
         opening_seed = None if args.no_openings else args.opening_seed_base + games_done
         try:
             game = gambit_core.selfplay_game(

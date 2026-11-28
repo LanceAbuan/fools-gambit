@@ -73,6 +73,20 @@ MAX_EXPECTED_WHITE = 0.998
 
 # One search at a time: the champion evaluator is a single model instance.
 _FOOL_LOCK = threading.Lock()
+# Admission control: _FOOL_LOCK serialises the actual MCTS, but an unbounded
+# queue of to_thread callers still parks a default-executor thread each - 20
+# concurrent requests (allowed by the burst limit) starved gameplay, SQLite
+# writes and the reaper. Two in flight, the rest get a fast 503.
+_ANALYZE_SLOTS = 2
+_analyze_semaphore: asyncio.Semaphore | None = None
+
+
+def _semaphore() -> asyncio.Semaphore:
+    """Lazily bind the semaphore to the running loop (module import is loop-free)."""
+    global _analyze_semaphore
+    if _analyze_semaphore is None:
+        _analyze_semaphore = asyncio.Semaphore(_ANALYZE_SLOTS)
+    return _analyze_semaphore
 # One UCI round-trip at a time on the shared warm analysis engine.
 _SF_LOCK = threading.Lock()
 _sf_engine: chess.engine.SimpleEngine | None = None
@@ -498,6 +512,13 @@ def _fool_analyze_sync(board: chess.Board, visits: int, multipv: int) -> dict[st
 async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
     """Fool report for one board; failures become an unavailable entry, never a 500."""
     started = time.perf_counter()
+    sem = _semaphore()
+    try:
+        # Non-blocking admission: if both slots are busy, fail fast instead of
+        # parking another executor thread behind the lock.
+        await asyncio.wait_for(sem.acquire(), timeout=0.05)
+    except asyncio.TimeoutError:
+        return _unavailable_fool("analysis queue is full; retry shortly", _elapsed_ms(started))
     try:
         payload = await asyncio.to_thread(_fool_analyze_sync, board, visits, multipv)
     except _NoChampionError as exc:
@@ -506,6 +527,8 @@ async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str
         log.exception("fool analysis failed")
         detail = str(exc) or exc.__class__.__name__
         return _unavailable_fool(f"fool analysis failed: {detail}", _elapsed_ms(started))
+    finally:
+        sem.release()
     payload["elapsed_ms"] = _elapsed_ms(started)
     return payload
 
