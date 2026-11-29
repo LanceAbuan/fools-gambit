@@ -127,7 +127,6 @@ def test_build_from_spool_filters_worker(tmp_path):
     from training.eval_set import build_from_spool
     from training.rust_workers import write_game_record
 
-    rng = np.random.default_rng(0)
     for worker in ("sf", "w0"):
         policy = np.zeros(4672, dtype=np.float32)
         policy[0] = 1.0

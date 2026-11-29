@@ -37,8 +37,8 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from training.encoder import encode_move, encode_v2  # noqa: E402
-from training.rust_workers import (  # noqa: E402
+from training.encoder import encode_move, encode_v2
+from training.rust_workers import (
     SPOOL_ENCODING,
     SPOOL_SCHEMA_ID,
     write_game_record,
@@ -67,7 +67,7 @@ def _coerce_move(board: chess.Board, move) -> chess.Move | None:
         for parse in (chess.Move.from_uci, board.parse_san):
             try:
                 candidate = parse(move)
-            except Exception:  # noqa: BLE001 - try the next notation
+            except Exception:  # noqa: BLE001, S112 - try the next notation
                 continue
             if candidate in board.legal_moves:
                 return candidate

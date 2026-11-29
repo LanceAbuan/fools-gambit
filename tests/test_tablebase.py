@@ -1,5 +1,4 @@
 """WP8: Syzygy corrector — graceful disable + WDL mapping (mock tablebase)."""
-from types import SimpleNamespace
 
 import chess
 

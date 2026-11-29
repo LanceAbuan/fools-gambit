@@ -25,12 +25,12 @@ state files are kept on disk.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
 import os
 import time
-import contextlib
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -302,7 +302,7 @@ def save_run_state(
     # Only prune once the new state is known to load.
     try:
         torch.load(target, map_location="cpu", weights_only=False)
-    except Exception:  # noqa: BLE001 - a state we cannot reload must not evict old ones
+    except Exception:
         log.exception("[RESUME] new state %s does not reload; keeping older states", target.name)
         with contextlib.suppress(OSError):
             target.unlink()

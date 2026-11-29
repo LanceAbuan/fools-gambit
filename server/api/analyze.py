@@ -517,7 +517,7 @@ async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str
         # Non-blocking admission: if both slots are busy, fail fast instead of
         # parking another executor thread behind the lock.
         await asyncio.wait_for(sem.acquire(), timeout=0.05)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return _unavailable_fool("analysis queue is full; retry shortly", _elapsed_ms(started))
     try:
         payload = await asyncio.to_thread(_fool_analyze_sync, board, visits, multipv)

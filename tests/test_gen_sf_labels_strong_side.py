@@ -55,7 +55,6 @@ def test_only_the_strong_side_is_teachable():
         strong_side=chess.WHITE,
     )
     validate_game_record(record)
-    import base64
 
     white_plies = [ex for i, ex in enumerate(record["examples"]) if i % 2 == 0]
     black_plies = [ex for i, ex in enumerate(record["examples"]) if i % 2 == 1]

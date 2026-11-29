@@ -29,9 +29,9 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from training.ladder import Arena  # noqa: E402
-from training.pipeline import _load_champion  # noqa: E402
-from training.selfplay import ArenaConfig, BatchNNEvaluator  # noqa: E402
+from training.ladder import Arena
+from training.pipeline import _load_champion
+from training.selfplay import ArenaConfig, BatchNNEvaluator
 
 
 def main() -> int:
@@ -52,8 +52,8 @@ def main() -> int:
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     started = time.perf_counter()
-    candidate, cand_tag, cand_cfg = _load_champion(pathlib.Path(args.candidate), device)
-    champion, champ_tag, champ_cfg = _load_champion(pathlib.Path(args.champion), device)
+    candidate, cand_tag, _cand_cfg = _load_champion(pathlib.Path(args.candidate), device)
+    champion, champ_tag, _champ_cfg = _load_champion(pathlib.Path(args.champion), device)
     print(
         f"[gate-verify] candidate {cand_tag} vs champion {champ_tag} | "
         f"{args.games} games, {args.sims} sims, parallel {args.parallel}, "

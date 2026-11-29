@@ -3,7 +3,6 @@ import chess
 
 from scripts.bench_puzzles import gives_mate, play_puzzle
 
-
 SCHOLAR_MATE = [
     "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7",
 ]

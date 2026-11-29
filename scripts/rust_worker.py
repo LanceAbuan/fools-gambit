@@ -94,8 +94,8 @@ def register_cuda_dlls() -> str:
 
 def _torch_lib_dir() -> str | None:
     try:
-        import torch  # noqa: PLC0415 - optional, worker may run without torch
-    except Exception:  # pragma: no cover - torch optional
+        import torch
+    except Exception:  # noqa: BLE001 - torch is optional  # pragma: no cover
         return None
     lib = pathlib.Path(torch.__file__).parent / "lib"
     return str(lib) if lib.is_dir() else None

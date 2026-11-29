@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from training.pipeline import SMOKE_PROFILE, NIGHT_V2_PROFILE, TrainingProfile, _iteration_lr
+from training.pipeline import NIGHT_V2_PROFILE, SMOKE_PROFILE, TrainingProfile, _iteration_lr
 
 
 def _profile(**kwargs):

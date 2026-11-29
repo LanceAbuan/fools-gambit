@@ -29,20 +29,20 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import gambit_core  # noqa: E402
-from training.encoder import encode_state_v2  # noqa: E402
+import gambit_core
+from training.encoder import encode_state_v2
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODEL_PATH = ROOT / "models" / "gambitnet-v2.onnx"
 
-GAME_KWARGS = dict(
-    seed=11,
-    sims=8,
-    max_plies=24,
-    temperature=1.0,
-    temperature_plies=10,
-    weight_version=7,
-)
+GAME_KWARGS = {
+    "seed": 11,
+    "sims": 8,
+    "max_plies": 24,
+    "temperature": 1.0,
+    "temperature_plies": 10,
+    "weight_version": 7,
+}
 
 
 def _find_dylib():
@@ -167,7 +167,7 @@ def test_selfplay_structural_parity_vs_python(selfplay_env):
     torch = pytest.importorskip("torch")  # training.selfplay imports torch
 
     from training.model import value_head_scalar
-    from training.selfplay import SelfPlayConfig, SearchConfig, self_play_game
+    from training.selfplay import SearchConfig, SelfPlayConfig, self_play_game
 
     session = onnxruntime.InferenceSession(
         str(MODEL_PATH), providers=["CPUExecutionProvider"]
