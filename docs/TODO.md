@@ -552,3 +552,59 @@ all read, fixes deployed to `web/dist` and verified on production each round).
 | FB-1 | **Arena gate has an effective N of 2**: `play_match_game` is argmax-deterministic (no root noise, no opening variation) and colors alternate - a "16-game" match is the same two games repeated 8x each. The 0W/16D streaks and the 8W/8D promotion are structurally guaranteed; SPRT over duplicated games is meaningless. Fix: randomized (or book) openings per gate game, balanced across colors - makes SPRT legitimate and lets Elo move. | TODO (training-dev; pipeline change, takes effect next run) |
 | FB-2 | **`champion.json` tag/path divergence**: the writer updates `checkpoint_path` on every save but `tag` only on promotion (currently tag `ckpt-001536-0768`, path -> `ckpt-001728-0864.pt`). The play server's "nn" opponent therefore plays the *newest* checkpoint, not the champion. Decide intended semantics; if "newest" is intentional, rename/document; if not, fix the writer. | TODO (training-dev) |
 | FB-3 | **External SF axis landed**: `scripts/bench_sf.py` - champion vs server Stockfish presets (wandering/curious/enlightened), randomized seeded openings, argmax 128 sims (gate strength), results appended to `data/sf_bench.jsonl`. Baseline (ckpt-001536, 128 sims): 0-1-5 vs wandering, 0-1-11 vs curious, 0-2-10 vs enlightened (~4-8% score everywhere). Self-play ladder Elo (~814) is lineage-relative only; rerun the bench per promotion for the true strength curve. Bench openings are out-of-distribution for a start-position-only self-play run - consider a curated opening book for later runs. Wire into pipeline post-promotion when a restart is acceptable. | tool landed; pipeline wiring TODO |
+
+## 10-persona review sweep — 2026-11-29 (open findings)
+
+Full reports and the triage live in `docs/reviews/2026-11-29/`
+(`00-TRIAGE.md` first). Counts: **11 blocker / 25 high / 18 medium / 7 low**
+across RL correctness, durability, SRE, security, performance, measurement,
+frontend, API contracts, test/QA, chess domain.
+
+### P0 — changes what the next training run means
+
+- [ ] **WDL target cut at `|v| > 0.5` makes every Stockfish value label "draw"**
+      (`training/trainer.py:59-64`, `stockfish_engine.py:287`,
+      `gen_sf_labels.py:138`; SF stores `cp/2000`). Distillation currently
+      trains policy only — verified: `eval_set_sf.npz` values all in
+      `[-0.032, 0.16]`. [report 01]
+- [ ] **Gate statistics cannot resolve what they test**: 16 games at a 0.55
+      threshold (6–36 % false positive), Elo delta ignores `games`
+      (`ladder.py:276`, `:455`, `ledger.py:136`), and
+      `scripts/promote_from_match.py:79,94` fabricates the champion's Elo/RD
+      (`update_elo(champ, champ, …)`, `rd: 60.0`). Proposal in [report 06]:
+      fixed-N 1200 vs a frozen anchor, paired bootstrap → ±20 Elo @95 %.
+- [ ] **Claimed spool games are never re-drained** (`training/rust_workers.py:526`):
+      renamed into `processed/` at claim, ingested minutes-to-hours later, so a
+      trainer kill loses the batch. [report 02]
+- [ ] **Health and watchdogs lie**: `/api/health` returns `{"ok": true}`
+      unconditionally (`server/main.py:79-81`); `watchdog.ps1` has no mutex
+      (`:6,71`) so a manual run can double-start trainer + fleet. [report 03]
+- [ ] **Anonymous engine spawning**: `POST /api/play/new {"opponent":"stockfish"}`
+      spawns one engine per request (`server/api/play.py:44-55`,
+      `stockfish.py:115`); `/api/analyze` with `engines:["stockfish"]` parks
+      unbounded default-executor threads on `_SF_LOCK` (`analyze.py:688-692`).
+      [report 04]
+
+### P1 — correctness and truth
+
+- [ ] Eval set dilution: 1386/2048 frozen rows carry all-zero (PCR-masked)
+      policies, so the `[EVAL]` series is ~0.32× low (`training/eval_set.py:118-123,151`). [01]
+- [ ] MCTS re-expands a leaf picked twice in one wave (`gambit_core/src/mcts.rs:493-529`); the parity test compares batch-1 with batch-1. [01]
+- [ ] `champion.json` and the EMA sidecar are written non-atomically (`pipeline.py:1631`, `:1243`); a torn write restarts Elo lineage or exports a stale shadow. [02]
+- [ ] Session eviction is dead code (`server/engine.py:429` — filters `finished`, not `status`) and the lobby fanout ships every session (`ws.py:64-73`). [04]
+- [ ] Deploy serves the stale React bundle from `web/dist`; the Svelte app is unreachable in prod (`server/main.py:85`, CI never publishes). [07]
+- [ ] Watch grid renders 16 cells for `parallel_games: 32` (`data/metrics.json:67`, `WatchView.svelte:183/461`). [08]
+- [ ] Live boards are not run-scoped; `game_end` drops `run_id`, so a trainer restart can render stale moves as IN PLAY (`journal.py:169-176`, `pipeline.py:858`). [08]
+- [ ] ORT CUDA EP uses all defaults (no graph, no IoBinding) — modelled 40–65 % of iteration wall clock (`gambit_core/src/ort_eval.rs:262`). [05]
+- [ ] The batch-1 decision is confounded by `virtual_loss=1.0`; re-measure at vl≈0.2 before keeping batch 1 forever (`mcts.rs:481`). [05]
+- [ ] `is_game_over(claim_draw=True)` + `outcome()` assert on claimable threefold/fifty: session stays active, history rewinds a ply (`server/engine.py:151-154`). [10]
+- [ ] Oldest-first history passed to a newest-first encoder in `scripts/export_onnx.py:54` and `warmstart_v2.py:97` (wrong order also baked into `tests/fixtures/onnx_parity_v2.npz`). [10]
+- [ ] Vacuous tests: class order (`tests/test_eval_set_class_order.py:39`), gate colour (`test_gate_scoring_colour.py:40`), ladder scoring (`test_training_ladder.py:140`); the watchdog has no tests at all. [09]
+
+### P2 — in the reports
+
+Medium/low items (SF providers hard-coded to 29 planes vs the 104-plane
+pipeline, `backup_run.ps1` reporting ok with zero files when E: is absent,
+`ALERT_FLEET` written and read by nobody, legacy torch ONNX exporter
+deprecation, mixed Elo number grouping, etc.) each have a file:line, a symptom
+and a suggested fix in the corresponding report.
