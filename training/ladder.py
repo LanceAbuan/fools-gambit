@@ -352,9 +352,7 @@ class Arena:
 
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = [pool.submit(play_one, i) for i in range(games)]
-            done = 0
-            for future in as_completed(futures):
-                done += 1
+            for done, future in enumerate(as_completed(futures), start=1):
                 # Heartbeat: the gate is GPU-bound (torch/ORT inference inside
                 # the arena), so process CPU stays low and a log-silence or
                 # CPU-activity watchdog cannot tell "gating" from "hung". One

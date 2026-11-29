@@ -621,7 +621,7 @@ fn select_child_forced(tree: &Tree, node: u32, cfg: &SearchConfig) -> u32 {
         let quota = (cfg.fp_k * child.prior.clamp(0.0, 1.0) * total).sqrt();
         if visits < quota {
             let deficit = quota - visits;
-            if forced.map_or(true, |(_, d)| deficit > d) {
+            if forced.is_none_or(|(_, d)| deficit > d) {
                 forced = Some((c, deficit));
             }
             continue;

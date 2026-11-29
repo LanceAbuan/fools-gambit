@@ -107,7 +107,7 @@ def test_run_training_does_not_shadow_imported_helpers() -> None:
 
 
 def test_eval_scorer_is_a_module_level_import() -> None:
-    import training.pipeline as pipeline
+    from training import pipeline
 
     assert callable(pipeline.score)
     assert pipeline.score.__module__ == "training.eval_set"

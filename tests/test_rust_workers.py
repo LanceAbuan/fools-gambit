@@ -27,10 +27,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import gambit_core  # noqa: E402
-
-from training.pipeline import NIGHT_V2_PROFILE, TrainingProfile  # noqa: E402
-from training.rust_workers import (  # noqa: E402
+import gambit_core
+from training.pipeline import NIGHT_V2_PROFILE, TrainingProfile
+from training.rust_workers import (
     ModelPointerError,
     ModelWatcher,
     RecordError,
@@ -475,15 +474,15 @@ def selfplay_env():
         os.environ["ORT_DYLIB_PATH"] = old
 
 
-RUST_GAME_KWARGS = dict(
-    seed=11,
-    sims=4,
-    max_plies=6,
-    temperature=1.0,
-    temperature_plies=6,
-    opening_seed=4242,
-    weight_version=42,
-)
+RUST_GAME_KWARGS = {
+    "seed": 11,
+    "sims": 4,
+    "max_plies": 6,
+    "temperature": 1.0,
+    "temperature_plies": 6,
+    "opening_seed": 4242,
+    "weight_version": 42,
+}
 
 
 def test_rust_game_spool_roundtrip_bit_exact(selfplay_env, tmp_path):
@@ -537,7 +536,7 @@ def _replay_check(opening_fen, ucis, sans, fens, examples):
 
 def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
     """H6(a): rust spool record vs python self_play_game - schema-identical."""
-    from training.selfplay import SelfPlayConfig, SearchConfig, self_play_game
+    from training.selfplay import SearchConfig, SelfPlayConfig, self_play_game
 
     # python side (stub evaluator: schema is the contract, not trajectories)
     class _StubEvaluator:

@@ -34,9 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from training.encoder import encode_v2  # noqa: E402
-from training.model import GambitNet  # noqa: E402
-from training.pipeline import NIGHT_V2_PROFILE  # noqa: E402
+from training.encoder import encode_v2
+from training.model import GambitNet
+from training.pipeline import NIGHT_V2_PROFILE
 
 
 def probe_planes(n_rows: int, seed: int) -> np.ndarray:
@@ -61,7 +61,7 @@ def probe_planes(n_rows: int, seed: int) -> np.ndarray:
     return np.stack(out).astype(np.float32)
 
 
-def load_checkpoint_model(ckpt_path: Path) -> "GambitNet":
+def load_checkpoint_model(ckpt_path: Path) -> GambitNet:
     """Build a GambitNet from a pipeline checkpoint (config + state dict)."""
     from training.model import ModelConfig
 
@@ -73,7 +73,7 @@ def load_checkpoint_model(ckpt_path: Path) -> "GambitNet":
     return model
 
 
-def export_model(model: "GambitNet", onnx_path: Path) -> None:
+def export_model(model: GambitNet, onnx_path: Path) -> None:
     """Export a (v2-layout) GambitNet to ONNX opset 17, dynamic batch."""
     onnx_path.parent.mkdir(parents=True, exist_ok=True)
     dummy = torch.zeros(1, int(model.config.in_channels), 8, 8)

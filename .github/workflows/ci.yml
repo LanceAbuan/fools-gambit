@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Lint (ruff)
-        run: uv run --no-project --with ruff ruff check .
+        run: uv run --no-project --with "ruff>=0.17,<0.18" ruff check .
 
       - name: Tests (pytest)
         run: |

@@ -282,7 +282,7 @@ def record_to_buffer_examples(record: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> "SelfPlayResult":
+def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPlayResult:
     """Spool record -> a ``SelfPlayResult`` the pipeline consumes unchanged.
 
     The PGN is rendered from the recorded SANs (python-chess importer, with

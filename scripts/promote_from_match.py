@@ -40,8 +40,8 @@ def main() -> int:
 
     import torch
 
-    from training.ledger import ArenaLedger, recompute_elos
     from training.ladder import MatchResult, score_rate, update_elo
+    from training.ledger import ArenaLedger, recompute_elos
     from training.model import ModelConfig
 
     candidate = pathlib.Path(args.candidate).resolve()

@@ -570,3 +570,29 @@ def test_replaced_journal_larger_than_cursor_restarts_at_top(client: TestClient,
         rotated = [f["payload"].get("message") for f in _drain(out, quiet=0.8) if f["type"] == "log"]
         assert "rotated-000" in rotated  # restarted at the new file's TOP
         assert "rotated-059" in rotated
+
+
+def test_reconcile_detects_replacement_when_inode_is_reused(tmp_path: Path):
+    """The regression the CI runner hit: ext4 handed the freed inode straight
+    back, so (st_dev, st_ino) matched the pre-rotation identity, the size had
+    grown past the cursor, and the tail resumed mid-file. The head prefix must
+    catch it on its own.
+    """
+    path = tmp_path / "train_log.jsonl"
+    path.write_text('{"message": "rotated-000"}\n{"message": "rotated-001"}\n', encoding="utf-8")
+    st = path.stat()
+    # Same index as the file the cursor points into, different first bytes.
+    stale_identity = (st.st_dev, st.st_ino, b'{"message": "pre-000"}\n')
+    assert journal_mod._reconciled_cursor(path, 10, stale_identity) == 0
+
+
+def test_reconcile_keeps_cursor_when_a_short_file_simply_grew(tmp_path: Path):
+    """A journal shorter than the head window must not look rotated just
+    because the 64-byte prefix now contains more bytes than when it was read.
+    """
+    path = tmp_path / "train_log.jsonl"
+    path.write_text("x" * 10, encoding="utf-8")
+    st = path.stat()
+    short_identity = (st.st_dev, st.st_ino, b"x" * 10)
+    path.write_text("x" * 10 + "y" * 200, encoding="utf-8")
+    assert journal_mod._reconciled_cursor(path, 10, short_identity) == 10

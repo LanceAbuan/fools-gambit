@@ -99,7 +99,6 @@ def main() -> int:
     import torch
 
     from training.model import GambitNet, ModelConfig
-    from training.pipeline import NIGHT_V2_PROFILE
     from training.selfplay import BatchNNEvaluator, MCTSSearch, SearchConfig
 
     ckpt_path = args.checkpoint or str(

@@ -63,9 +63,9 @@ class _OrtCpuEvaluator:
 
     def evaluate(self, boards):
         import numpy as np
+        import torch
 
         from training.model import value_head_scalar  # re-exported helper
-        import torch
 
         batch = self._encode(boards)
         logits, wdl = self._sess.run(None, {"input": batch})
@@ -75,7 +75,7 @@ class _OrtCpuEvaluator:
 
 
 def bench_python(games: int, sims: int, max_plies: int) -> tuple[float, int]:
-    from training.selfplay import SelfPlayConfig, SearchConfig, self_play_game
+    from training.selfplay import SearchConfig, SelfPlayConfig, self_play_game
 
     evaluator = _OrtCpuEvaluator(MODEL_PATH)
     config = SelfPlayConfig(

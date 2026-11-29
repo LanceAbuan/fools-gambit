@@ -28,9 +28,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .ema import EmaWeights
-from .tablebase import TablebaseCorrector
+from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
+from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
 from .evaluator import QueuedNNEvaluator
 from .glicko import GlickoRating, expected_games_to_accept, match_honesty
 from .hf import upload_checkpoint
@@ -46,7 +46,6 @@ from .ladder import (
     update_match_pair,
 )
 from .ledger import ArenaLedger, LedgerEntry, MetricsWriter, recompute_elos, recompute_glickos
-from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
 from .model import GambitNet, ModelConfig
 from .openings import gate_opening_seed
 from .regimes import RegimeConfig, RunPaths, build_data_provider, create_run, get_regime
@@ -75,6 +74,7 @@ from .selfplay import (
     SelfPlayResult,
     StreamContext,
 )
+from .tablebase import TablebaseCorrector
 from .trainer import TrainingBuffer, wdl_targets
 
 log = logging.getLogger(__name__)
@@ -572,7 +572,7 @@ def _apply_lr_schedule(
 
 
 def _iteration_lr(
-    profile: "TrainingProfile",
+    profile: TrainingProfile,
     steps_done: int,
     iteration: int,
     base_lr: float,
@@ -1093,7 +1093,7 @@ def run_training(
                             "`python -m training.eval_set build`",
                             evalset_path,
                         )
-                except Exception:  # noqa: BLE001 - never kill a run over metrics
+                except Exception:
                     log.exception("[EVAL] scoring failed; continuing without it")
 
             # WP4: one EMA eval copy per iteration - the export, the

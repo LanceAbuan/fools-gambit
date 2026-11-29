@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import argparse
 import pathlib
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 import numpy as np
 
@@ -258,9 +259,11 @@ def main() -> int:
 
     from .pipeline import _load_champion
 
-    ckpt = pathlib.Path(args.checkpoint) if args.checkpoint else sorted(
-        (root / "checkpoints").glob("ckpt-*.pt")
-    )[-1]
+    ckpt = (
+        pathlib.Path(args.checkpoint)
+        if args.checkpoint
+        else max((root / "checkpoints").glob("ckpt-*.pt"))
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loaded = _load_champion(ckpt, device)
     if loaded is None:

@@ -44,7 +44,7 @@ def _register_cuda_dlls() -> str:
             os.add_dll_directory(str(lib))
             os.environ["PATH"] = f"{lib}{os.pathsep}" + os.environ.get("PATH", "")
             added.append(str(lib))
-    except Exception:  # noqa: BLE001 - torch is optional for this script
+    except Exception:  # noqa: BLE001, S110 - torch is optional for this script
         pass
     return ", ".join(added) if added else "none"
 

@@ -64,7 +64,7 @@ class TestTrainingBuffer:
         self.buffer.add(examples)
         batch = self.buffer.sample(64)
         assert batch is not None
-        tensors, policies, values, masks = batch
+        tensors, policies, values, _masks = batch
         assert tensors.shape[0] == 64
         assert policies.shape[0] == 64
         assert len(values) == 64

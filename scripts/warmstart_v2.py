@@ -37,9 +37,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from training.encoder import ENCODER_VERSION, encode_v2  # noqa: E402
-from training.model import GambitNet, ModelConfig  # noqa: E402
-from training.pipeline import NIGHT_V2_PROFILE  # noqa: E402
+from training.encoder import ENCODER_VERSION, encode_v2
+from training.model import GambitNet, ModelConfig
+from training.pipeline import NIGHT_V2_PROFILE
 
 
 def load_v1_model(src: Path) -> tuple[GambitNet, dict]:

@@ -344,7 +344,7 @@ class TestSignatureAdditiveModelKeys:
         assert summary.resumed is True
         # The restored counter (1) continued: one more iteration ran and the
         # NEWEST state file records the resumed total of 2.
-        newest = sorted((runs / "scratch" / "legacy" / "state").glob("state-*.pt"))[-1]
+        newest = max((runs / "scratch" / "legacy" / "state").glob("state-*.pt"))
         resumed_state = torch.load(newest, map_location="cpu", weights_only=False)
         assert int(resumed_state["iterations_completed"]) == 2
 

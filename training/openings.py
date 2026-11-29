@@ -37,7 +37,7 @@ def gate_opening_seed(run_seed: int | None, gate_index: int) -> int:
     ``run_seed=None`` (unseeded profiles) hashes its repr — still deterministic
     per event, shared across seedless runs.
     """
-    payload = f"gambit-gate:{run_seed!s}:{gate_index}".encode("utf-8")
+    payload = f"gambit-gate:{run_seed!s}:{gate_index}".encode()
     digest = hashlib.sha256(payload).digest()
     return int.from_bytes(digest[:8], "big") % (2**31 - 1)
 

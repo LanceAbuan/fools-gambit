@@ -19,6 +19,7 @@ def test_smoke_run_emits_health_metrics(tmp_path):
             "--runs-dir", str(tmp_path / "runs"),
             "--data-dir", str(tmp_path / "data"),
         ],
+        check=False,
         capture_output=True,
         text=True,
         env=env,
