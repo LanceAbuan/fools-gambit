@@ -112,6 +112,9 @@ class Session:
 
 
 _sessions: dict[str, Session] = {}
+# Bounded: archived games are rehydrated on demand; without a cap the dict and
+# the lobby payload built from it grow for the process lifetime.
+MAX_CACHED_SESSIONS = 200
 _lock = threading.Lock()
 
 _PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
@@ -415,6 +418,18 @@ def get_session(gid: str) -> Session:
         if existing is not None:
             return existing
         _sessions[gid] = restored
+        # Bound the cache: archived rows are restored on demand, and without an
+        # eviction the dict (and the lobby payload built from it) grew for the
+        # process lifetime. Keep the newest MAX_CACHED_SESSIONS, dropping the
+        # oldest FINISHED ones first so in-progress games are never evicted.
+        if len(_sessions) > MAX_CACHED_SESSIONS:
+            finished = [
+                key
+                for key, sess in _sessions.items()
+                if key != gid and getattr(sess, "finished", False)
+            ]
+            for key in finished[: max(len(_sessions) - MAX_CACHED_SESSIONS, 0)]:
+                _sessions.pop(key, None)
     return restored
 
 

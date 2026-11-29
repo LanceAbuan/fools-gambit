@@ -127,6 +127,20 @@ def main() -> int:
                             f"[fleet] w{entry['slot']} exhausted {args.max_restarts} restarts; slot down",
                             flush=True,
                         )
+                        # Silent degradation is the dangerous case: the
+                        # supervisor stays alive, so a process-count check looks
+                        # healthy while throughput halves. Leave a marker the
+                        # watchdog (and the operator) can see.
+                        try:
+                            alert = pathlib.Path(args.spool_dir).parent.parent / "ALERT_FLEET"
+                            alert.parent.mkdir(parents=True, exist_ok=True)
+                            alert.write_text(
+                                f"slot w{entry['slot']} exhausted after "
+                                f"{args.max_restarts} restarts at {time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+                                encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
                         continue
                     entry["next_start"] = now + args.restart_backoff
                 if entry["restarts"] <= args.max_restarts and now >= entry["next_start"]:

@@ -293,6 +293,40 @@ commits each slice as it lands, then pushes + opens the PR:
 
 ## Hygiene
 
+## Ops backlog (2026-11-28, from the three-lens review)
+
+- [ ] **1. Worker slot exhaustion must be loud.** `run_rust_workers.py` retires a
+      slot after 10 consecutive failures with one stderr line; the supervisor
+      stays alive, so the watchdog's process count still looks healthy while
+      throughput halves. Fix: write `data/ALERT_FLEET`, exit non-zero when any
+      slot exhausts, so the watchdog restarts the whole fleet.
+- [ ] **2. Crash-loop backoff + alarm.** The watchdog restarts a dead trainer
+      every 5 minutes forever, always exiting 0. Fix: persist a consecutive
+      failure counter; after 3, stop restarting, write `data/ALERT_TRAINER`, and
+      exit 1 so Task Scheduler shows red. Clear it when an iteration advances.
+- [ ] **3. Session cache eviction.** `server/engine.py::_sessions` grows for the
+      process lifetime (archived ids are rehydrated and never dropped; the lobby
+      serialises every session). Fix: LRU/TTL cap, evict finished sessions.
+- [ ] **4. `sf_data` plane-count mismatch.** `--profile night-v2 --regime
+      sf-games` emits 29-plane rows into a 104-plane model and dies in
+      `buffer.sample`. Fix: pick the encoder from `profile.model` / assert shape
+      in `TrainingBuffer.add`.
+- [ ] **5. `/api/health` must mean something.** It returns ok unconditionally;
+      it is the watchdog's only web probe. Fix: check DB `SELECT 1`, champion
+      availability, and free disk, and report degraded with reasons.
+- [ ] **6. Per-route rate limits.** Moves and analysis share one 20-token bucket
+      per IP, so an open analysis panel can 429 a player's move. Fix: separate
+      buckets (`/play/*` vs `/analyze`), send `Retry-After`.
+- [ ] **7. Elo provenance.** Play advertises the max Elo across ALL regimes as
+      the opponent's rating; About infers "training active" from Elo presence;
+      `win_rate` is a match SCORE labelled as a win rate. Fix: expose
+      `{rating, source, checkpoint, as_of}` and render that.
+- [ ] **8. Deploy truth.** CI type-checks/builds `web/` (Svelte) while
+      `web/dist` holds the React bundle, and `web/dist` is gitignored - a clean
+      clone serves no SPA. README still describes the Flask/SSE v1 server. Fix:
+      one client, built in the deploy path; README rewritten to the FastAPI/WS
+      stack.
+
 - [x] **BLOCKER FOUND AND FIXED (2026-11-28): the gate scored White, not the
       candidate.** `Arena.match` counted `result == "1-0"` as a candidate win
       regardless of which colour the candidate played
