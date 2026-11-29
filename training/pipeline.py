@@ -1369,15 +1369,20 @@ def run_training(
                     games = match.games + confirm_match.games
                     wins = match.wins + confirm_match.wins
                     draws = match.draws + confirm_match.draws
-                    score = (wins + 0.5 * draws) / games if games else 0.0
-                    lb = wilson_lower_bound(score, games)
+                    # NOTE: do not name this `score` — the frozen eval-set
+                    # call earlier in this function uses the imported
+                    # `training.eval_set.score`, and a local `score = ...`
+                    # anywhere in `run_training` makes it local for the whole
+                    # body, turning every `[EVAL]` call into UnboundLocalError.
+                    combined_score = (wins + 0.5 * draws) / games if games else 0.0
+                    lb = wilson_lower_bound(combined_score, games)
                     promote = (
-                        score >= profile.ladder.promote_win_rate
+                        combined_score >= profile.ladder.promote_win_rate
                         and lb > profile.ladder.confirm_lower_bound
                     )
                     log.info(
                         "[GATE] %s combined score %.3f over %d games, Wilson LB %.3f -> %s",
-                        tag, score, games, lb, "promote" if promote else "hold",
+                        tag, combined_score, games, lb, "promote" if promote else "hold",
                     )
                 ledger.append(
                     LedgerEntry(
