@@ -71,11 +71,11 @@ _RUN_KEYS: tuple[str, ...] = ("run_id", "run")
 _TS_KEYS: tuple[str, ...] = ("ts", "timestamp", "time")
 
 # Shared tail state (event-loop use only). ``_cursor`` is the byte offset of
-# the next unread journal line; ``_identity`` is the (st_dev, st_ino) of the
-# file that cursor points into, so a rotated/replaced file is detected even
-# when its size already exceeds the stale offset.
+# the next unread journal line; ``_identity`` is the (st_dev, st_ino, head
+# bytes) of the file that cursor points into, so a rotated/replaced file is
+# detected even when its size already exceeds the stale offset.
 _cursor = 0
-_identity: tuple[int, int] | None = None
+_identity: tuple[int, int, bytes] | None = None
 
 
 def _decode(raw: str | bytes) -> str:
@@ -346,29 +346,63 @@ def latest_run_id(path: Path | None = None) -> str | None:
     return None
 
 
-def _file_id(st: os.stat_result) -> tuple[int, int] | None:
-    """(volume, file-index) identity; None where the OS reports no index (FAT, some mounts)."""
-    return (st.st_dev, st.st_ino) if st.st_ino else None
+_HEAD_BYTES = 64
 
 
-def _reconciled_cursor(path: Path, cursor: int, identity: tuple[int, int] | None) -> int:
+def _head_prefix(path: Path) -> bytes:
+    """First bytes of the journal: the rotation discriminator that survives inode reuse."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(_HEAD_BYTES)
+    except OSError:
+        return b""
+
+
+def _file_identity(path: Path, st: os.stat_result | None = None) -> tuple[int, int, bytes] | None:
+    """Identity of the file being tailed: (volume, index, head bytes).
+
+    ``(st_dev, st_ino)`` alone is not enough: several filesystems hand a
+    just-freed index straight back after an unlink (NTFS routinely, ext4/tmpfs
+    as well), so a delete-and-recreate rotation looked like an ordinary append
+    to a size-only check and the tail streamed a garbage slice from the middle
+    of the replacement. Comparing the file's first bytes detects the
+    replacement even when the index is reused or the OS reports none.
+    """
+    if st is None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+    return (st.st_dev, st.st_ino, _head_prefix(path))
+
+
+def _reconciled_cursor(
+    path: Path, cursor: int, identity: tuple[int, int, bytes] | None
+) -> int:
     """``cursor`` after rotation reconciliation: 0 when the file was truncated
     in place (size shrink) or replaced under it (identity change), else unchanged.
 
-    Replacement detection via ``(st_dev, st_ino)`` covers delete-and-recreate
-    rotation even when the replacement already outgrew the old cursor — the
-    case a size-only tail would answer with a garbage mid-file slice. On
-    index-less filesystems this degrades to size-shrink detection alone.
+    Replacement detection is (st_dev, st_ino, head prefix), which covers
+    delete-and-recreate rotation even when the replacement already outgrew the
+    old cursor and the filesystem reused the freed inode — the case a size-only
+    tail answers with a garbage mid-file slice. The head comparison is a
+    prefix test, so a journal that merely grew from shorter than ``_HEAD_BYTES``
+    is not mistaken for a rotation.
     """
     try:
         st = path.stat()
     except OSError:
         return cursor  # vanished mid-tick: the next tick reconciles its successor
-    current = _file_id(st)
-    if identity is not None and current is not None and current != identity:
-        return 0
     if st.st_size < cursor:
         return 0
+    current = _file_identity(path, st)
+    if identity is not None and current is not None:
+        same_index = current[:2] == identity[:2]
+        if not same_index and current[1]:
+            return 0
+        previous_head = identity[2]
+        if previous_head and not current[2].startswith(previous_head):
+            return 0
     return cursor
 
 
@@ -378,7 +412,7 @@ def reset_cursor() -> None:
     target = config.TRAIN_LOG_PATH
     _cursor = size(target)
     try:
-        _identity = _file_id(target.stat())
+        _identity = _file_identity(target)
     except OSError:
         _identity = None  # loop start with no file yet: nothing to reconcile against
 
@@ -396,7 +430,7 @@ def seek_to_now() -> None:
     target = config.TRAIN_LOG_PATH
     _cursor = max(_reconciled_cursor(target, _cursor, _identity), size(target))
     try:
-        _identity = _file_id(target.stat())
+        _identity = _file_identity(target)
     except OSError:
         pass  # vanished mid-tick: keep the last known identity for reconciliation
 
@@ -414,7 +448,7 @@ def delta_from_cursor(path: Path | None = None) -> list[tuple[str, dict[str, Any
     _cursor = _reconciled_cursor(target, _cursor, _identity)
     _cursor, events = delta(target, _cursor)
     try:
-        _identity = _file_id(target.stat())
+        _identity = _file_identity(target)
     except OSError:
         pass  # vanished mid-tick: keep the last known identity for reconciliation
     return events

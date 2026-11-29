@@ -13,13 +13,14 @@ dependencies = [
     "psutil>=7.0",
     "huggingface_hub>=0.36",
     "stockfish>=3.28.0",
+    "onnx>=1.17",
     "torch==2.15.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
-    "ruff>=0.8",
+    "ruff>=0.17,<0.18",
     "httpx>=0.27",
     "maturin>=1.16.0",
 ]

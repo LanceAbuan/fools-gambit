@@ -45,6 +45,10 @@ pub const OPENING_PLIES: usize = 6;
 /// `training/openings.py::_MAX_OPENING_ATTEMPTS_FACTOR` (unique-FEN retry bound).
 const MAX_OPENING_ATTEMPTS_FACTOR: u64 = 200;
 
+/// One in-flight row awaiting its game outcome: (planes, policy, mover-is-white,
+/// policy-was-masked, search root value from the mover's perspective).
+type PendingRow = ([f32; NUM_PLANES_V2 * 64], Vec<f32>, bool, bool, f32);
+
 /// Driver knobs for one game — the rust mirror of python `SelfPlayConfig`
 /// (PUCT path; resign and playout-cap flags stay off — they remain
 /// python-side until C3/C5/C6 land).
@@ -332,7 +336,7 @@ pub fn play_game(
     let mut rng = StdRng::seed_from_u64(params.seed);
     let mut history = GameHistory::empty();
     let mut cur = *opening_root;
-    let mut pending: Vec<([f32; NUM_PLANES_V2 * 64], Vec<f32>, bool, bool, f32)> = Vec::new();
+    let mut pending: Vec<PendingRow> = Vec::new();
     let mut sans: Vec<String> = Vec::new();
     let mut ucis: Vec<String> = Vec::new();
     let mut fens: Vec<String> = Vec::new();
@@ -455,7 +459,7 @@ pub fn play_game(
             SelfPlayExample {
                 planes,
                 policy,
-                value: value as f32,
+                value,
                 policy_masked: masked,
                 root_value,
             }
