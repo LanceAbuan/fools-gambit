@@ -161,6 +161,8 @@ def test_connection_admission_is_per_ip_and_released(monkeypatch):
 
     monkeypatch.setattr(config, "WS_MAX_CONNECTIONS", 10_000)
     monkeypatch.setattr(config, "WS_MAX_CONNECTIONS_PER_IP", 1)
+    monkeypatch.setattr(ws_mod, "_connections_total", 0)
+    monkeypatch.setattr(ws_mod, "_connections_by_ip", {})
     first = ws_mod._admit_connection(_FakeWS())
     assert first == "203.0.113.99"
     assert ws_mod._admit_connection(_FakeWS()) is None
