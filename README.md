@@ -1,251 +1,204 @@
-# Fool's Gambit ♟️🧠
+# Fool's Gambit
 
-> **An AlphaZero-inspired chess AI that learns entirely through self-play, with a live-training dashboard you can watch in real time.**
+> An AlphaZero-inspired chess AI that learns through self-play, with a live
+> training dashboard and a playable web client.
 
-[![Python](https://img.shields.io/badge/Python-3.10+-3fb950?logo=python)](https://python.org)
-[![React](https://img.shields.io/badge/React-18+-58a6ff?logo=react)](https://react.dev)
-[![Mantine](https://img.shields.io/badge/Mantine-7-339af0?logo=mantine)](https://mantine.dev)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c?logo=pytorch)](https://pytorch.org)
+[![Python](https://img.shields.io/badge/Python-3.13-3fb950?logo=python)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi)](https://fastapi.tiangolo.com)
+[![Svelte](https://img.shields.io/badge/Svelte-5-ff3e00?logo=svelte)](https://svelte.dev)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.15-ee4c2c?logo=pytorch)](https://pytorch.org)
 [![License](https://img.shields.io/badge/license-MIT-8b949e)](#license)
 
----
+## What it does
 
-## 🔥 What Is This?
+Fool's Gambit trains a chess network from self-play games. A Rust/PyO3 core
+provides fast move generation, encoding, MCTS, and ONNX Runtime inference.
+A FastAPI backend serves the game API, archive, analysis, metrics, and
+WebSocket streams. The canonical Svelte client lets you play against the
+current champion or watch training activity.
 
-Fool's Gambit is a **chess neural network** that learns by playing against itself — no Grandmaster games, no human data, no supervised learning. It discovers chess entirely from scratch using **Monte Carlo Tree Search** guided by a neural network, the same approach behind DeepMind's AlphaZero.
+The project is local-first: the same machine can run the trainer, worker
+fleet, and web server. A tunnel is optional and should only be enabled after
+the security and admission-control work is complete.
 
-The twist: **you can watch it train live**. The dashboard streams moves, evaluations, training metrics, and even 9 parallel side games in real time via Server-Sent Events.
+## Architecture
 
-**Live at:** [gambit.lanceabuan.tech](https://gambit.lanceabuan.tech)
-
----
-
-## 🏗️ Architecture at a Glance
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                   Flask Backend (Python)                     │
-│  ┌──────────┐  ┌───────────┐  ┌────────┐  ┌────────────┐  │
-│  │ Self-Play │  │   MCTS    │  │ Critic │  │  Trainer   │  │
-│  │  Engine   │←─│  Search   │←─│  Game   │  │ (PyTorch)  │  │
-│  └────┬─────┘  └─────┬─────┘  └────┬───┘  └──────┬─────┘  │
-│       │              │              │              │        │
-│       └──────────────┴──────────────┴──────────────┘        │
-│                          │  BatchEvaluator                   │
-│                          ▼  (GPU batching)                   │
-│  ┌──────────────────────────────────────────────────┐       │
-│  │            ChessNet (NN) — PyTorch                │       │
-│  │  2 Residual Blocks → Policy Head + Value Head     │       │
-│  └──────────────────────────────────────────────────┘       │
-│       │                                                     │
-│       ▼ shared StockfishPlayer (depth 10)                    │
-│  ┌──────────────────────────────────────────────────┐       │
-│  │  Stockfish — leaf eval blending + ELO calibration │       │
-│  └──────────────────────────────────────────────────┘       │
-│                                                             │
-│  SSE Stream ──────▶ ┌───────────────────────────────────┐  │
-│                     │   React Frontend (Vercel)          │  │
-│                     │  ┌──────────────────────────────┐  │  │
-│                     │  │  Live Board + Eval Bar        │  │  │
-│                     │  │  Move List + Analysis Table   │  │  │
-│                     │  │  Metrics Dashboard            │  │  │
-│                     │  │  9 Side Game Mini-Boards      │  │  │
-│                     │  │  Event Log + Recent Games     │  │  │
-│                     │  └──────────────────────────────┘  │  │
-│                     └───────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
+```text
+Browser (Svelte 5)
+    |
+    | HTTP + WebSocket
+    v
+FastAPI (server/)
+    |-- play / archive / analysis APIs
+    |-- SQLite (games, moves, arena ledger)
+    |-- WebSocket hub (lobby, game:{id}, train)
+    |-- champion loader (runs/<regime>/champion.json)
+    |
+    +--> training pipeline (training/)
+            |-- self-play / MCTS
+            |-- PyTorch trainer
+            |-- arena + promotion
+            |-- Rust worker spool
+            +-- ONNX export
+                    |
+                    v
+              gambit_core (Rust/PyO3)
+              movegen · encoder · MCTS · ORT
 ```
 
----
+## Repository layout
 
-## 🧠 Machine Learning Pipeline
+| Path | Purpose |
+|------|---------|
+| `server/` | FastAPI app, WebSocket hub, SQLite, game sessions, analysis |
+| `training/` | Encoder, model, MCTS, self-play, trainer, ladder, resume |
+| `gambit_core/` | Rust/PyO3 movegen, encoder, MCTS, self-play, ORT bindings |
+| `web/` | Canonical Svelte 5 + TypeScript client |
+| `scripts/` | Train, serve, benchmark, export, launcher, and ops entry points |
+| `tests/` | Python and cross-language regression tests |
+| `docs/` | Architecture, research, audits, and execution plans |
+| `models/` | Generated ONNX artifacts |
+| `runs/` | Run state, checkpoints, spool, and champion pointers |
 
-### Neural Network — `ChessNet`
+## Prerequisites
 
-A lightweight **AlphaZero-style** architecture:
+- Python 3.13 (the project pins `>=3.13,<3.14`)
+- [uv](https://docs.astral.sh/uv/) for Python dependency management
+- Node.js 22.12+ for the Svelte client
+- Rust stable toolchain for `gambit_core`
+- Stockfish, optional, for engine opponents and analysis
+- NVIDIA GPU + CUDA, optional but recommended for training/inference
 
-| Component | Details |
-|-----------|---------|
-| **Input** | 16-channel board tensor (8×8×16) — piece positions, castling rights, en passant, side to move |
-| **Residual Tower** | 2 blocks × 32 filters × 3×3 convolutions + batch norm + ReLU |
-| **Policy Head** | 1×1 conv (4 filters) → FC → 4096 logits (one per from→to square pair) |
-| **Value Head** | 1×1 conv (32 filters) → FC(32) → tanh → scalar in [-1, +1] |
-| **Parameters** | ~200K (deliberately small — fast enough for real-time training) |
-
-### Self-Play Loop
-
-```
-┌─────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐
-│ Current │────▶│   MCTS   │────▶│  Policy  │────▶│  Play    │
-│ Position│     │  Search  │     │ + Value  │     │  Move    │
-└─────────┘     └──────────┘     └──────────┘     └────┬─────┘
-       ▲                                                │
-       └────────────────────────────────────────────────┘
-```
-
-1. **MCTS Search** — 500 simulations per move (8 parallel threads)
-   - **Selection:** PUCT algorithm — `score = Q(s,a) + cpuct * P(s,a) * sqrt(N) / (1 + n)`
-   - **Expansion:** NN generates policy priors for new nodes
-   - **Evaluation:** Blend `0.6 × Stockfish(depth=10) + 0.4 × NN value` with Gaussian noise (σ=0.1)
-   - **Backpropagation:** Average value back up the tree
-
-2. **Training Example** — Each position records:
-   - `board_tensor`: 16×8×8 encoded position
-   - `policy`: MCTS visit count distribution (the "improved" policy target)
-   - `value`: Game outcome (+1 win, 0 draw, -1 loss)
-   - `chosen_eval`: Stockfish evaluation of the chosen move
-
-3. **Training Step** — Sample batch from replay buffer → minimize:
-   - `Loss = PolicyCrossEntropy + ValueMSE + L2_regularization`
-
-### Critic Mode (Alternative Training)
-
-In critic mode, the NN picks its own moves while Stockfish evaluates **every legal move** and builds a weighted policy target. This lets the network develop its own style while being guided toward good positions:
-- Stockfish evaluates all legal moves via `evaluate_legal_moves_batch`
-- Target policy = softmax over shifted evaluations
-- NN + small critic bias → move selection
-
-### Training Loop
-
-```
-Every cycle:
-  1. Play N self-play games (or critic games) — collect positions
-  2. Add positions to replay buffer (max 100K)
-  3. Sample mini-batches → train NN
-  4. Every 50 steps: play 10 games vs Stockfish → estimate ELO
-  5. Every 50 steps: push checkpoint to Hugging Face Hub
-```
-
-### ELO Calibration
-
-The network plays **10 games against Stockfish** (depth 10) every 50 training steps:
-- **Base ELO:** 200
-- **Each win:** +400/10 = +40 ELO
-- **Estimate:** `ELO = 200 + win_rate × 400 - 200`
-
----
-
-## 🎯 Move Quality Classification
-
-When Stockfish analyzes a position, it ranks every legal move by centipawn difference from the best move:
-
-| Label | Threshold | Color |
-|-------|-----------|-------|
-| **Best** | ≤ 5 cp diff | `#3fb950` |
-| **Good** | ≤ 15 cp dif | `#58a6ff` |
-| **OK** | ≤ 50 cp dif | `#8b949e` |
-| **Bad** | ≤ 200 cp dif | `#f0883e` |
-| **Blunder** | > 200 cp dif | `#f85149` |
-
----
-
-## ⚙️ Configuration
-
-### Training Hyperparameters
-
-| Parameter | Value |
-|-----------|-------|
-| MCTS Simulations (main) | 500 |
-| MCTS Simulations (side) | 350 |
-| MCTS Threads | 8 |
-| PUCT Constant | 1.0 |
-| Dirichlet Noise (ε/α) | 0.25 / 0.03 |
-| Stockfish Blend | 0.6 SF / 0.4 NN |
-| Stockfish Depth | 10 |
-| Batch Size | 64 |
-| Learning Rate | 1×10⁻³ |
-| Replay Buffer | 100K positions |
-| Policy Loss Weight | 1.0 |
-| Value Loss Weight | 1.0 |
-| L2 Regularization | 1×10⁻⁴ |
-| Resign Threshold | -0.8 NN value |
-| ELO Calibration Interval | 50 steps |
-| Hugging Face Push Interval | 50 steps |
-
----
-
-## 🖥️ Frontend (React + Mantine)
-
-A dark-themed real-time dashboard:
-
-| Component | Description |
-|-----------|-------------|
-| **LiveBoard** | Main chess board (react-chessboard) |
-| **EvalBar** | White/black evaluation bar — flips with board |
-| **PlayerInfoBar** | Player cards with turn indicator |
-| **BoardNav** | Move navigation (first/prev/play/next/last) |
-| **SideBoard (×9)** | Mini boards for parallel side games |
-| **MoveList** | Move history with click-to-navigate |
-| **AnalysisTable** | Stockfish analysis of top moves |
-| **MetricsGrid** | Training metrics (step, games, loss, ELO) |
-| **SSEEventLog** | Real-time event stream |
-| **RecentGames** | Finished games list |
-
-Data flows from backend → browser via **Server-Sent Events** (SSE). The frontend updates in real time with no polling.
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-
-- Python 3.10+ with CUDA-capable GPU (optional but recommended)
-- Stockfish chess engine (`stockfish` in PATH or set `STOCKFISH_PATH`)
-- Node.js 18+
-
-### Backend Setup
+## Installation
 
 ```bash
-# Clone and install
 git clone https://github.com/LanceAbuan/fools-gambit
 cd fools-gambit
-pip install -r requirements.txt
 
-# Set environment
-export STOCKFISH_PATH=/path/to/stockfish   # optional
-export HF_TOKEN=hf_...                      # optional — for model persistence
+# Python environment (uses pyproject.toml + uv.lock)
+uv sync --frozen
 
-# Run training server
-python training/server.py
+# Build the Rust extension into the uv environment
+uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml
+
+# Canonical web client
+cd web
+npm ci
+npm run build
+cd ..
 ```
 
-### Frontend Setup
+`requirements.txt` is intentionally retired; it only points back to the
+supported `uv` path.
+
+## Running locally
 
 ```bash
-cd client
-npm install
+# API with reload on http://127.0.0.1:8000
+uv run python scripts/serve.py --reload
 
-# Development
+# In a second terminal: Svelte/Vite dev server on http://127.0.0.1:5173
+cd web
 npm run dev
+```
 
-# Production build
+For a single-origin production-style run, build the client first
+(`npm --prefix web run build`), then:
+
+```bash
+# API + built Svelte client on http://127.0.0.1:8000
+uv run python scripts/serve.py
+```
+
+On Windows, `scripts\launch_web.cmd` provides the same single-origin launcher.
+It binds `127.0.0.1` unless `--lan` is passed explicitly. The trainer, fleet,
+and feeder launchers are tied to `runs\scratch\second-light-v2`; they create
+`data/` and `runs/`, check their required paths, and write logs under `data/`.
+
+```bash
+# Training (example profile; see scripts/train.py --help)
+uv run python scripts/train.py --profile night-v2 --regime scratch --run-id my-run
+```
+
+## Configuration
+
+The process environment is authoritative; `.env` is not auto-loaded.
+See `.env.example` for the full reference.
+
+#### FastAPI / web server
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `FSG_DB` | `data/gambit.db` | SQLite archive path |
+| `FSG_ADMIN_TOKEN` | empty | Admin token; empty disables protected control routes (503) |
+| `FSG_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated CORS origins |
+| `FSG_METRICS` | `data/metrics.json` | Trainer metrics snapshot |
+| `FSG_CHECKPOINTS` | `data/checkpoints` | Checkpoint listing directory |
+| `FSG_RUNS` | `runs` | Run-lineage root used by the model server |
+| `FSG_TRAIN_LOG` | `data/train_log.jsonl` | Training journal |
+| `FSG_ARENA_LEDGER` | `data/arena.jsonl` | Arena result ledger |
+| `FSG_WEB_DIST` | `web/dist` | Built Svelte client directory |
+| `FSG_GAME_TTL_MIN` | `30` | Idle-game timeout in minutes |
+| `FSG_RATE_CAPACITY` | `20` | Per-IP POST burst capacity |
+| `FSG_RATE_REFILL` | `2.0` | Per-IP POST refill per second |
+| `FSG_STOCKFISH` | auto-detect | Web Stockfish binary; then `tools/`, then `PATH` |
+
+#### Training / Stockfish / Hugging Face
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `STOCKFISH_PATH` | auto-detect | Training/CLI Stockfish binary; then `tools/`, then `PATH` |
+| `HF_TOKEN` | empty | Hugging Face token; empty skips checkpoint uploads |
+| `HF_REPO` | `LanceAbuan/chess-alpha-zero` | Legacy `training.trainer` repo; v2 uses per-regime repos |
+| `MODEL_DIR` | `/tmp/chess-models` | Legacy `training.trainer` checkpoint directory |
+| `CUDA_VISIBLE_DEVICES` | all visible | GPU selection for PyTorch/training |
+
+#### Rust fast path / ONNX Runtime
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `GAMBIT_CORE_FASTPATH` | off | `1`/`true`/`yes`/`on` enables the Rust hot path; read at import |
+| `GAMBIT_ORT_CUDA` | `1` | `0` forces CPU; any other value tries CUDA first |
+| `GAMBIT_ORT_INTRA_THREADS` | `1` | ONNX Runtime compute threads per worker session |
+| `ORT_DYLIB_PATH` | auto-detect | ONNX Runtime DLL; `launch_fleet.cmd` defaults to the uv venv copy |
+
+#### Svelte / Vite
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VITE_API_URL` | auto | Build-time API base override; dev targets `127.0.0.1:8000`, production is same-origin |
+
+## Validation
+
+These commands are documented for an authorized verification window; they
+are not part of the current no-execution implementation pass.
+
+```bash
+# Python lint + tests
+uv run ruff check .
+uv run pytest -q
+
+# Rust
+cargo test --manifest-path gambit_core/Cargo.toml
+cargo clippy --manifest-path gambit_core/Cargo.toml --all-targets -- -D warnings
+
+# Svelte
+cd web
+npm run check
 npm run build
 ```
 
-### Environment Variables
+## Current improvement program
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `STOCKFISH_PATH` | auto-detect | Path to Stockfish binary |
-| `HF_TOKEN` | — | Hugging Face token for model persistence |
-| `HF_REPO` | `LanceAbuan/chess-alpha-zero` | HF repo for checkpoints |
-| `MODEL_DIR` | `/tmp/chess-models` | Local model storage |
-| `CUDA_VISIBLE_DEVICES` | all | GPU selection |
+The active plan is split into:
 
----
+- [High-level execution plan](docs/plans/2026-12-04-high-level.md)
+- [Technical implementation plan](docs/plans/2026-12-04-technical.md)
 
-## 📚 Deep Dives
+The order is training correctness, durability, measurement integrity,
+security/resource bounds, backend/Rust/frontend contracts, reproducible
+delivery, and finally measurement-gated optimization.
 
-- **MCTS Implementation** → `training/selfplay.py`
-- **Critic-Guided Training** → `training/critic_game.py`
-- **Stockfish Integration** → `training/stockfish_engine.py`
-- **Neural Network Architecture** → `training/model.py`
-- **Training Loop & Checkpointing** → `training/trainer.py`
-- **Flask API & SSE Stream** → `training/server.py`
-- **Board Tensor Encoding** → `training/tensorize.py`
+## License
 
----
-
-## 📄 License
-
-MIT
+MIT. See [LICENSE](LICENSE).

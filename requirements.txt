@@ -1,7 +1,8 @@
-Flask>=3.0
-gunicorn>=21.0
-chess>=1.10
-Werkzeug>=3.0
-torch>=2.0
-numpy>=1.24
-psutil>=5.9
+# Legacy v1 requirements were intentionally retired.
+#
+# The supported Fool's Gambit v2 environment is defined by pyproject.toml and
+# uv.lock (Python 3.13, FastAPI, PyTorch, ONNX/ORT). Install it with:
+#
+#     uv sync --frozen
+#
+# Do not use this file to install the old Flask/gunicorn training server.
