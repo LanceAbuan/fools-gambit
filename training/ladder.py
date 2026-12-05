@@ -446,9 +446,18 @@ def update_elo(
     match: MatchResult,
     k_factor: float,
 ) -> tuple[float, float]:
-    """One K-factor Elo update from a match; returns (candidate, champion)."""
+    """One K-factor Elo update from a match; returns (candidate, champion).
+
+    MEAS-002: the update uses the per-game score residual
+    ``wins + 0.5*draws - games*expected`` (summed over the match), not the
+    match-level ``win_rate - expected``. Match size therefore scales the
+    update: a 64-0 shutout moves Elo 64x as much as a 1-0 result. The
+    transfer stays symmetric - the candidate gains exactly what the
+    champion loses.
+    """
     if match.games <= 0:
         return candidate_elo, champion_elo
     expected = 1.0 / (1.0 + 10.0 ** ((champion_elo - candidate_elo) / 400.0))
-    delta = k_factor * (match.win_rate - expected)
+    score = match.wins + 0.5 * match.draws
+    delta = k_factor * (score - match.games * expected)
     return candidate_elo + delta, champion_elo - delta

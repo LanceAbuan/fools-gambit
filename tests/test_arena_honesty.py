@@ -301,11 +301,12 @@ def test_regime_map_attribution_and_values(tmp_path: Path, monkeypatch: pytest.M
     ])
     with _boot(tmp_path, monkeypatch) as client:
         # Replay map (served): ck-x is re-homed to its latest candidate regime
-        # (scratch) and carries the REPLAYED value 784.0 (it lost the ck-y
-        # match as opponent); ck-y stays in smoke at 816.0.
+        # (scratch) and carries the REPLAYED value 768.0 (it lost the ck-y
+        # match as opponent); ck-y stays in smoke at 832.0 (MEAS-002: a
+        # 2-0 match transfers 32 points, not 16).
         assert client.get("/api/metrics").json()["elo_by_regime"] == {
-            "scratch": {"ck-x": 784.0},
-            "smoke": {"ck-y": 816.0},
+            "scratch": {"ck-x": 768.0},
+            "smoke": {"ck-y": 832.0},
         }
         # Mirror map (db utility): the old last-claim-per-(regime, ckpt) view,
         # where ck-x legitimately appears under every regime it candidated in.
