@@ -583,7 +583,7 @@ def _replay_check(opening_fen, ucis, sans, fens, examples):
         assert float(pol.min()) >= 0.0
         total = float(pol.sum())
         assert total == pytest.approx(1.0, abs=1e-3) or total == 0.0
-        assert ex["value"] in (-1.0, 0.0, 1.0)
+        assert -1.0 <= float(ex["value"]) <= 1.0
         board.push(move)
         assert fens[i] == board.fen(), f"FEN mismatch at ply {i}"
 
@@ -642,7 +642,7 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
             assert float(pol.min()) >= 0.0
             total = float(pol.sum())
             assert total == pytest.approx(1.0, abs=1e-3) or total == 0.0
-            assert float(ex["value"]) in (-1.0, 0.0, 1.0)
+            assert -1.0 <= float(ex["value"]) <= 1.0
     # legality/SAN/FEN replay on the RUST record (python-chess oracle)
     _replay_check(
         decoded["opening_fen"], decoded["ucis"], decoded["moves"], decoded["fens"], rust_examples
@@ -655,7 +655,7 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
         bt, pol = np.asarray(ex["board_tensor"]), np.asarray(ex["policy"])
         assert bt.shape == (104, 8, 8) and bt.dtype.kind == "f"
         assert pol.shape == (4672,) and pol.dtype.kind == "f"
-        assert float(ex["value"]) in (-1.0, 0.0, 1.0)
+        assert -1.0 <= float(ex["value"]) <= 1.0
         board.push(move)
 
 

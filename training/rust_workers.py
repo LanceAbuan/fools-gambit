@@ -278,7 +278,8 @@ def record_to_buffer_examples(record: dict[str, Any]) -> list[dict[str, Any]]:
     """Spool record -> the exact ``TrainingBuffer.add`` payload shape.
 
     Mirrors the python self-play path (pipeline.py): board tensor, policy,
-    value, and the PCR policy mask.
+    value, and the PCR policy mask. Dropping the mask here would silently
+    re-enable policy training on value-only rows.
     """
     return [
         {
