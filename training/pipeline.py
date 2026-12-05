@@ -295,6 +295,7 @@ NIGHT_V2_PROFILE = replace(
         NIGHT_PROFILE.ladder,
         min_games=32,
         min_decisive_games=8,
+        arena=replace(NIGHT_PROFILE.ladder.arena, games=32),
     ),
     parallel_games=32,
     sims=600,
