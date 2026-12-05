@@ -147,6 +147,15 @@ def test_regime_config_flows_into_run(tmp_path):
     assert get_regime("hybrid").data_source == "hybrid"
 
 
+def test_temperature_plies_is_a_bounded_profile_field():
+    from training.pipeline import NIGHT_V2_PROFILE, SMOKE_PROFILE, TrainingProfile
+
+    assert NIGHT_V2_PROFILE.temperature_plies == 30
+    assert min(SMOKE_PROFILE.temperature_plies, SMOKE_PROFILE.max_plies) == SMOKE_PROFILE.max_plies
+    with pytest.raises(ValueError, match="temperature_plies"):
+        TrainingProfile(name="bad", model=SMOKE_PROFILE.model, temperature_plies=-1)
+
+
 class TestWPAThroughputKnobs:
     """WP-A: night-v2 profile + resume-stable step-decay LR schedule."""
 
@@ -439,3 +448,58 @@ class TestWPCValueHead:
         iteration_events = [e for e in events if e["kind"] == "iteration"]
         assert iteration_events
         assert all(e["value_loss"] is not None for e in iteration_events)
+
+
+class TestTRN007AtomicCheckpoint:
+    """TRN-007: checkpoint writes are atomic (temp sibling) and reload-verified."""
+
+    def test_checkpoint_write_uses_temp_sibling_and_reloads(self, tmp_path, monkeypatch):
+        from training.pipeline import _save_checkpoint
+
+        model = GambitNet(MODEL_TINY)
+        ckpt = tmp_path / "checkpoints" / "ckpt-000001-0001.pt"
+        seen: dict[str, object] = {}
+        real_save = torch.save
+
+        def spy_save(payload, fh, *args, **kwargs):
+            seen["tmp_name"] = getattr(fh, "name", None)
+            return real_save(payload, fh, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "save", spy_save)
+        _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 1, 1)
+
+        tmp = ckpt.with_name(ckpt.name + ".tmp")
+        assert Path(str(seen["tmp_name"])) == tmp
+        assert ckpt.is_file()
+        assert not tmp.exists()
+        data = torch.load(ckpt, map_location="cpu", weights_only=False)
+        assert data["tag"] == ckpt.stem
+        assert data["step"] == 1 and data["games"] == 1
+
+        # A torn write must be rejected by reload verification and removed,
+        # never left at the final checkpoint path.
+        def torn_save(payload, fh, *args, **kwargs):
+            fh.write(b"torn")
+
+        monkeypatch.setattr(torch, "save", torn_save)
+        with pytest.raises(Exception):
+            _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 2, 2)
+        assert not ckpt.exists()
+        assert not tmp.exists()
+
+    def test_champion_pointer_write_is_atomic(self, tmp_path):
+        from training.pipeline import _save_champion
+
+        model = GambitNet(MODEL_TINY)
+        ckpt = tmp_path / "checkpoints" / "ckpt-000001-0001.pt"
+        pointer = tmp_path / "champion.json"
+        _save_champion(
+            pointer,
+            model,
+            tag=ckpt.stem,
+            elo=812.5,
+            run_id="run",
+            checkpoint_path=ckpt,
+        )
+        assert json.loads(pointer.read_text(encoding="utf-8"))["tag"] == ckpt.stem
+        assert not pointer.with_name(pointer.name + ".tmp").exists()

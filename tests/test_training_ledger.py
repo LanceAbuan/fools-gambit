@@ -87,7 +87,21 @@ class TestRecomputeElos:
         rows = [{"checkpoint": "ck2", "opponent": "ck1", "games": 10, "wins": 9, "draws": 1}]
         elos = recompute_elos(rows, base_elo=800.0, k_factor=32.0)
         expected = 1.0 / (1.0 + 10.0 ** 0.0)
-        assert abs(elos["ck2"] - (800.0 + 32.0 * (0.95 - expected))) < 1e-9
+        residual = (9.0 + 0.5) - 10.0 * expected
+        assert abs(elos["ck2"] - (800.0 + 32.0 * residual)) < 1e-9
+        assert abs(elos["ck1"] - (800.0 - 32.0 * residual)) < 1e-9
+
+    def test_match_size_scales_the_update(self):
+        """MEAS-002: a 1-0 match and a 64-0 match are not the same evidence."""
+        one_game = [{"checkpoint": "ck2", "opponent": "ck1", "games": 1, "wins": 1, "draws": 0}]
+        shutout = [{"checkpoint": "ck2", "opponent": "ck1", "games": 64, "wins": 64, "draws": 0}]
+        one = recompute_elos(one_game, base_elo=800.0, k_factor=32.0)
+        many = recompute_elos(shutout, base_elo=800.0, k_factor=32.0)
+        assert one["ck2"] - 800.0 == 16.0
+        assert many["ck2"] - 800.0 == 1024.0
+        assert many["ck2"] - 800.0 == 64.0 * (one["ck2"] - 800.0)
+        assert one["ck1"] == 800.0 - (one["ck2"] - 800.0)
+        assert many["ck1"] == 800.0 - (many["ck2"] - 800.0)
 
     def test_empty_ledger_gives_empty_map(self):
         assert recompute_elos([]) == {}
@@ -112,11 +126,12 @@ class TestMetricsWriter:
         assert data["custom_key"] == "keep-me"
         assert data["elo"] == 850.0
 
-    def test_none_values_are_not_written(self, tmp_path):
+    def test_none_values_retract_stale_metrics(self, tmp_path):
         writer = MetricsWriter(tmp_path / "metrics.json")
-        writer.update(elo=None, games_played=5)
+        writer.update(elo=800.0, games_played=5)
+        writer.update(elo=None)
         data = writer.read()
-        assert "elo" not in data
+        assert data["elo"] is None
         assert data["games_played"] == 5
 
     def test_file_is_valid_json_after_each_write(self, tmp_path):

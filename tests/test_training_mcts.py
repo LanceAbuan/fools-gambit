@@ -214,6 +214,26 @@ class TestTemperatureSampling:
         assert move in legal.values()
 
 
+class TestSeededRootNoise:
+    def test_seeded_puct_uses_its_own_generator(self):
+        """Parallel self-play must not depend on the global NumPy stream."""
+        cfg = SearchConfig(num_simulations=4, root_noise=True)
+        board = chess.Board()
+        a = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        b = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        assert np.array_equal(a.search(board).visit_counts, b.search(board).visit_counts)
+
+    def test_seeded_puct_does_not_touch_global_numpy_rng(self):
+        cfg = SearchConfig(num_simulations=2, root_noise=True)
+        board = chess.Board()
+        np.random.seed(999)
+        before = np.random.get_state()
+        MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(7)).search(board)
+        after = np.random.get_state()
+        assert np.array_equal(before[1], after[1])
+        assert before[2:] == after[2:]
+
+
 class TestLegacySignAndResignFixes:
     """§10 fixes applied to the legacy classes too (failing-then-passing)."""
 
@@ -281,6 +301,19 @@ class TestSelfPlayDriver:
             assert example.value in (-1.0, 0.0, 1.0)
         assert result.result in ("1-0", "0-1", "1/2-1/2")
         assert "1." in result.pgn
+
+    def test_capped_games_use_per_ply_root_values(self):
+        """Max-ply truncation is censored, not a synthetic draw (Rust soft-Z)."""
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=4, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+        )
+        result = self_play_game(StubEvaluator(value=0.5), config, rng=np.random.default_rng(5))
+        assert result.ply_count == 4
+        assert result.result == "1/2-1/2"
+        assert len(result.examples) == 4
+        assert all(example.value == 0.5 for example in result.examples)
 
     def test_policy_targets_are_distributions_over_4672(self):
         config = SelfPlayConfig(

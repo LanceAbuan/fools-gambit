@@ -18,7 +18,7 @@ from training.model import (
     masked_policy_softmax,
     value_head_scalar,
 )
-from training.trainer import wdl_targets, wdl_value_loss
+from training.trainer import wdl_distributions, wdl_targets, wdl_value_loss
 
 
 class TestModelConfig:
@@ -186,7 +186,7 @@ class TestValueHeadScalar:
 
 
 class TestWDLLoss:
-    """WP-C: cross-entropy on the one-hot game result for the wdl head."""
+    """TRN-001: soft WDL targets for continuous values, one-hot at terminals."""
 
     def test_wdl_targets_mapping(self):
         values = torch.tensor([1.0, 0.0, -1.0])
@@ -196,6 +196,55 @@ class TestWDLLoss:
         """fp16 replay-buffer round-trips must never flip a label class."""
         values = torch.tensor([0.999, -0.999, 0.001, -0.001, 0.5, -0.5])
         assert wdl_targets(values).tolist() == [0, 2, 1, 1, 1, 1]
+
+    def test_wdl_distributions_exact_terminals_are_one_hot(self):
+        values = torch.tensor([1.0, 0.0, -1.0])
+        expected = torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        assert torch.equal(wdl_distributions(values), expected)
+
+    def test_wdl_distributions_continuous_values_are_non_degenerate(self):
+        values = torch.tensor([0.5, -0.5])
+        expected = torch.tensor([
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.5],
+        ])
+        dist = wdl_distributions(values)
+        assert torch.equal(dist, expected)
+        assert (dist > 0.0).sum(dim=-1).tolist() == [2, 2]
+        assert bool((dist < 1.0).all())
+
+    def test_wdl_distributions_are_valid_probabilities(self):
+        values = torch.linspace(-1.5, 1.5, steps=31)
+        dist = wdl_distributions(values)
+        assert dist.shape == (31, 3)
+        assert bool((dist >= 0.0).all())
+        assert torch.allclose(dist.sum(dim=-1), torch.ones_like(values))
+
+    def test_wdl_distributions_preserve_expected_score(self):
+        values = torch.tensor([-1.0, -0.75, -0.5, 0.0, 0.5, 0.75, 1.0])
+        dist = wdl_distributions(values)
+        expected_score = dist[:, 0] + 0.5 * dist[:, 1]
+        assert torch.allclose(expected_score, (values + 1.0) / 2.0)
+
+    def test_soft_loss_prefers_matching_distribution(self):
+        values = torch.tensor([0.5, -0.5])
+        matching_logits = wdl_distributions(values).clamp_min(1e-12).log()
+        inverted_logits = wdl_distributions(-values).clamp_min(1e-12).log()
+        assert float(wdl_value_loss(matching_logits, values)) < float(
+            wdl_value_loss(inverted_logits, values)
+        )
+
+    def test_soft_loss_matches_hard_ce_on_exact_results(self):
+        """TRN-001 must not change exact terminal-result training."""
+        torch.manual_seed(0)
+        logits = torch.randn(6, 3)
+        values = torch.tensor([1.0, 0.0, -1.0, 1.0, 0.0, -1.0])
+        hard = torch.nn.functional.cross_entropy(logits, wdl_targets(values))
+        assert float(wdl_value_loss(logits, values)) == pytest.approx(float(hard))
 
     def test_perfect_predictions_zero_loss(self):
         logits = torch.tensor([[100.0, 0.0, -100.0], [0.0, 100.0, 0.0], [-100.0, 0.0, 100.0]])
