@@ -121,7 +121,10 @@ try {
         $manifest | ConvertTo-Json -Depth 5 |
             Set-Content -Path (Join-Path $Dest 'manifest.json') -Encoding utf8
     }
-    $bytes = ($manifest.files | Measure-Object -Property bytes -Sum).Sum
+    $bytes = 0
+    foreach ($entry in $manifest.files) {
+        if ($entry.bytes) { $bytes += [int64]$entry.bytes }
+    }
     Write-Log ("backup ok: run={0} files={1} bytes={2} dry_run={3}" -f `
         $RunId, $manifest.files.Count, $bytes, [bool]$DryRun)
     exit 0
