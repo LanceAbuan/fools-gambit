@@ -55,6 +55,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -165,13 +166,8 @@ def game_record_from_rust(
         ],
     }
 
-def validate_game_record(record: dict[str, Any]) -> None:
-    """Raise RecordError unless ``record`` is a well-formed schema-v1 game.
-
-    Structural + range validation only (shapes, dtypes, value domain,
-    list-length agreement): values MAY legitimately differ between backends
-    (H6(a) compares schema, not trajectories).
-    """
+def _validate_record_metadata(record: dict[str, Any]) -> None:
+    """Structural + range checks that do not require tensor decoding."""
     if not isinstance(record, dict):
         raise RecordError("record must be a JSON object")
     if record.get("schema") not in SPOOL_SCHEMA_IDS:
@@ -219,10 +215,32 @@ def validate_game_record(record: dict[str, Any]) -> None:
         # hard {-1, 0, 1} check quarantined every soft-Z game (silent data loss).
         if not isinstance(value, (int, float)) or not (-1.0 <= float(value) <= 1.0):
             raise RecordError(f"examples[{i}].value must be in [-1, 1], got {value!r}")
+
+
+def _decode_example_tensors(
+    record: dict[str, Any],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Decode each example's board/policy tensors exactly once."""
+    decoded: list[tuple[np.ndarray, np.ndarray]] = []
+    for i, ex in enumerate(record["examples"]):
         planes = _b64_decode_f32(
             ex["board_tensor_b64"], (BOARD_PLANES, 8, 8), f"examples[{i}].board_tensor"
         )
         policy = _b64_decode_f32(ex["policy_b64"], (POLICY_MOVES,), f"examples[{i}].policy")
+        decoded.append((planes, policy))
+    return decoded
+
+
+def _validate_decoded_tensors(
+    record: dict[str, Any], decoded: Sequence[tuple[np.ndarray, np.ndarray]]
+) -> None:
+    if len(decoded) != len(record["examples"]):
+        raise RecordError("decoded tensor count does not match examples")
+    for i, (planes, policy) in enumerate(decoded):
+        if planes.shape != (BOARD_PLANES, 8, 8):
+            raise RecordError(f"examples[{i}].board_tensor has shape {planes.shape}")
+        if policy.shape != (POLICY_MOVES,):
+            raise RecordError(f"examples[{i}].policy has shape {policy.shape}")
         if not np.isfinite(planes).all():
             raise RecordError(f"examples[{i}].board_tensor has non-finite values")
         if not np.isfinite(policy).all() or float(policy.min()) < 0.0:
@@ -234,21 +252,59 @@ def validate_game_record(record: dict[str, Any]) -> None:
             )
 
 
-def read_game_record(path: Path) -> dict[str, Any]:
-    """Read + validate one spool JSONL file; tensors decoded to numpy."""
+def validate_game_record(
+    record: dict[str, Any],
+    *,
+    decoded: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Raise RecordError unless ``record`` is a well-formed schema-v1 game.
+
+    Structural + range validation only (shapes, dtypes, value domain,
+    list-length agreement): values MAY legitimately differ between backends
+    (H6(a) compares schema, not trajectories). Returns the decoded tensors so
+    ingestion can reuse them instead of decoding the same base64 twice.
+    """
+    _validate_record_metadata(record)
+    if decoded is None:
+        decoded = _decode_example_tensors(record)
+    _validate_decoded_tensors(record, decoded)
+    return list(decoded)
+
+
+def decode_game_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Validate a parsed record and attach its decoded tensors in place."""
+    decoded = validate_game_record(record)
+    for ex, (planes, policy) in zip(record["examples"], decoded, strict=True):
+        ex["board_tensor"] = planes
+        ex["policy"] = policy
+        ex.pop("board_tensor_b64", None)
+        ex.pop("policy_b64", None)
+    return record
+
+
+def read_game_record_header(path: Path) -> dict[str, Any]:
+    """Parse one spool JSONL file without decoding tensor payloads."""
     try:
         record = json.loads(Path(path).read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise RecordError(f"invalid JSON in {path}: {exc}") from exc
-    validate_game_record(record)
-    for i, ex in enumerate(record["examples"]):
-        ex["board_tensor"] = _b64_decode_f32(
-            ex.pop("board_tensor_b64"), (BOARD_PLANES, 8, 8), f"examples[{i}].board_tensor"
+    if not isinstance(record, dict):
+        raise RecordError("record must be a JSON object")
+    if record.get("schema") not in SPOOL_SCHEMA_IDS:
+        raise RecordError(
+            f"unsupported schema {record.get('schema')!r} "
+            f"(expected one of {sorted(SPOOL_SCHEMA_IDS)})"
         )
-        ex["policy"] = _b64_decode_f32(
-            ex.pop("policy_b64"), (POLICY_MOVES,), f"examples[{i}].policy"
+    if not isinstance(record.get("weight_version"), int):
+        raise RecordError(
+            f"weight_version must be an integer, got {record.get('weight_version')!r}"
         )
     return record
+
+
+def read_game_record(path: Path) -> dict[str, Any]:
+    """Read + validate one spool JSONL file; tensors decoded once to numpy."""
+    return decode_game_record(read_game_record_header(path))
 
 
 # --- spool directory I/O -----------------------------------------------------
@@ -631,7 +687,15 @@ def collect_from_spool(
             if len(games) >= want:
                 break
             try:
-                record = read_game_record(path)
+                # Parse once, skip stale payloads by their JSON version, then
+                # decode tensors once for validation + ingestion.
+                raw = read_game_record_header(path)
+                if (
+                    min_weight_version is not None
+                    and raw["weight_version"] < min_weight_version
+                ):
+                    continue
+                record = decode_game_record(raw)
             except RecordError as exc:
                 log.error("[RUST-SPOOL] rejecting %s: %s", path.name, exc)
                 with contextlib.suppress(OSError):

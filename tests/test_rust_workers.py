@@ -116,6 +116,46 @@ def test_profile_rejects_unknown_backend():
 # --- spool record schema (versioned) -----------------------------------------
 
 
+def test_read_game_record_decodes_each_tensor_once(tmp_path, monkeypatch):
+    """PERF-004: validation and ingestion share one decoded payload."""
+    from training import rust_workers as rw
+
+    calls: list[str] = []
+    real_decode = rw._b64_decode_f32
+
+    def spy(payload, shape, what):
+        calls.append(what)
+        return real_decode(payload, shape, what)
+
+    monkeypatch.setattr(rw, "_b64_decode_f32", spy)
+    record = _fake_record(ply_count=3)
+    decoded = read_game_record(write_game_record(tmp_path, record))
+    assert len(decoded["examples"]) == 3
+    assert len(calls) == 6, f"expected one decode per tensor, got {calls}"
+
+
+def test_collect_skips_json_stale_record_without_decoding(tmp_path, monkeypatch):
+    """PERF-004: a stale JSON weight_version is skipped before tensor decode."""
+    from training import rust_workers as rw
+
+    spool = tmp_path / "spool"
+    record = _fake_record(weight_version=1)
+    # Filename claims a fresh version; the JSON payload is the source of truth.
+    path = write_game_record(spool, record)
+    fresh_name = path.with_name("game-w0-9-deadbeef.jsonl")
+    path.replace(fresh_name)
+
+    def fail_decode(_record):
+        raise AssertionError("stale record was tensor-decoded")
+
+    monkeypatch.setattr(rw, "decode_game_record", fail_decode)
+    games = collect_from_spool(
+        spool, want=1, timeout_s=0.2, poll_s=0.05, min_weight_version=2
+    )
+    assert games == []
+    assert fresh_name.exists(), "stale record must remain for a future horizon"
+
+
 def test_record_roundtrip_is_bit_exact(tmp_path):
     record = _fake_record()
     path = write_game_record(tmp_path, record)
