@@ -108,10 +108,11 @@ def test_metrics_elo_by_regime_map(client: TestClient, tmp_path: Path):
     )
     elo_map = client.get("/api/metrics").json()["elo_by_regime"]
     # Ledger replay (§5.1 per-checkpoint Elo computed from the ledger), NOT the
-    # recorded elo claims: ckpt-a finishes 822.90 after ckpt-b's 0/1/3 reply.
+    # recorded elo claims. MEAS-002 per-game residual: ckpt-a's 3.5/4 scores
+    # +48, then ckpt-b's 0.5/4 reply moves another ~30.75 back.
     assert elo_map == {
-        "scratch": {"ckpt-a": pytest.approx(822.8965137687414),
-                    "ckpt-b": pytest.approx(777.1034862312586)},
+        "scratch": {"ckpt-a": pytest.approx(878.752853111892),
+                    "ckpt-b": pytest.approx(721.247146888108)},
         "finetune": {"ckpt-f": 800.0},  # seeded at base by its baseline row
     }
     # Agreement by construction: identical to the trainer's own recompute
@@ -148,8 +149,8 @@ def test_metrics_elo_by_regime_updates_without_restart(client: TestClient, tmp_p
     )
     elo_map = client.get("/api/metrics").json()["elo_by_regime"]
     assert set(elo_map["scratch"]) == {"ckpt-a", "ckpt-b"}
-    assert elo_map["scratch"]["ckpt-a"] == pytest.approx(784.0)  # 800 - 32*(1.0-0.5)
-    assert elo_map["scratch"]["ckpt-b"] == pytest.approx(816.0)
+    assert elo_map["scratch"]["ckpt-a"] == pytest.approx(768.0)  # 800 - 32*(2-2*0.5)
+    assert elo_map["scratch"]["ckpt-b"] == pytest.approx(832.0)
 
 
 def test_db_mirror_keeps_recorded_claims(client: TestClient, tmp_path: Path):

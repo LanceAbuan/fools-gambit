@@ -16,8 +16,9 @@ The writer is read-modify-write with an atomic replace so a concurrent reader
 never sees a torn file.
 
 Per-checkpoint Elo is recomputed from the ledger itself (§5.1: "per-checkpoint
-Elo computed from the ledger") with a simple symmetric K-factor update per
-match; U9 adds the same replay for Glicko-2 records (`recompute_glickos`),
+Elo computed from the ledger") with a symmetric K-factor update from the
+per-game score residual (MEAS-002); U9 adds the same replay for Glicko-2
+records (`recompute_glickos`),
 which also applies the one-period RD decay to every lineage a row's rating
 period leaves inactive.
 """
