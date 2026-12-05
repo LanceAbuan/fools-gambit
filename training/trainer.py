@@ -29,6 +29,11 @@ torch.backends.cudnn.benchmark = True
 from .model import ChessNet
 from .selfplay import SelfPlayGame
 from .tensorize import board_to_tensor, move_to_idx
+from .value_targets import (
+    wdl_class_targets,
+    wdl_distributions,
+    wdl_soft_cross_entropy,
+)
 
 log = logging.getLogger(__name__)
 log.setLevel(logging.INFO)
@@ -58,49 +63,19 @@ LEARNING_RATE = 1e-3
 # ---------------------------------------------------------------------------
 
 
-def wdl_distributions(values: torch.Tensor) -> torch.Tensor:
-    """Scalar values -> soft ``(B, 3)`` W/D/L probabilities.
-
-    Class order is ``[win, draw, loss]``. Inputs are clamped to ``[-1, 1]``
-    before constructing the distribution. For non-negative ``v`` the row is
-    ``[v, 1 - v, 0]``; for negative ``v`` it is ``[0, 1 + v, -v]``. Thus
-    ``p_win - p_loss == v`` and the expected score
-    ``p_win + 0.5 * p_draw`` equals ``(v + 1) / 2``. Exact values ``+1``, ``0``
-    and ``-1`` produce the one-hot rows ``[1, 0, 0]``, ``[0, 1, 0]`` and
-    ``[0, 0, 1]`` respectively.
-    """
-    values = values.clamp(-1.0, 1.0)
-    win = values.clamp(min=0.0)
-    loss = (-values).clamp(min=0.0)
-    draw = 1.0 - win - loss
-    return torch.stack((win, draw, loss), dim=-1)
-
-
 def wdl_targets(values: torch.Tensor) -> torch.Tensor:
-    """Scalar game results -> W/D/L class indices (0=win, 1=draw, 2=loss).
+    """Hard W/D/L class indices for metrics/compatibility (0=win, 1=draw, 2=loss).
 
-    This is the hard-class compatibility/metric helper. WDL training uses
-    :func:`wdl_distributions` so continuous values are not thresholded away.
-
-    `values`: (B,) floats from the mover's perspective. Exactly {-1, 0, 1} on
-    real self-play data; the thresholds tolerate float noise (fp16 buffer
-    round-trips) without ever mislabelling a draw as a decisive result.
+    WDL training uses :func:`wdl_distributions` so continuous values are not
+    thresholded away. This helper remains for metric call sites and for
+    compatibility with pre-TRN-001 tests.
     """
-    targets = torch.ones(values.shape, dtype=torch.long, device=values.device)
-    return torch.where(
-        values > 0.5,
-        torch.zeros_like(targets),
-        torch.where(values < -0.5, torch.full_like(targets, 2), targets),
-    )
+    return wdl_class_targets(values)
 
 
 def wdl_value_loss(pred_value_logits: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     """Soft cross-entropy of (B, 3) W/D/L logits against scalar game results."""
-    target_probs = wdl_distributions(values).to(
-        device=pred_value_logits.device, dtype=pred_value_logits.dtype
-    )
-    log_probs = torch.nn.functional.log_softmax(pred_value_logits, dim=-1)
-    return -(target_probs * log_probs).sum(dim=-1).mean()
+    return wdl_soft_cross_entropy(pred_value_logits, values)
 
 
 def push_to_hf(model_path, metadata=None):
