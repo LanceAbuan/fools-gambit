@@ -3,47 +3,130 @@
     Off-drive backup of the run's irreplaceable files.
 
 .DESCRIPTION
-    Everything that matters lives on D:. This copies the champion pointer, the
-    newest resume states and the arena ledger to a second drive, so a disk
-    failure costs one checkpoint instead of the whole lineage.
+    Everything that matters lives on D:. This copies the champion pointers, the
+    newest resume states and the arena ledger to a second drive, verifies the
+    copies, and writes a manifest. A missing destination, copy failure, or hash
+    mismatch is a hard failure (non-zero exit), never a false success.
 
     Registered as the scheduled task ``FoolsGambitBackup`` (daily). Read-only
     with respect to the run: it never deletes or moves anything under runs/.
 #>
-$ErrorActionPreference = 'Continue'
+param(
+    [string]$RunId = 'second-light-v2',
+    [string]$Destination = 'E:\foolsgambit-backup',
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Run = Join-Path $Root 'runs\scratch\second-light-v2'
-$Dest = 'E:\foolsgambit-backup'
+$Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
+$Dest = $Destination
 $Log = Join-Path $Root 'data\backup.log'
 
-New-Item -ItemType Directory -Force -Path $Dest, (Join-Path $Dest 'state'), (Join-Path $Dest 'data') | Out-Null
-
 function Write-Log([string]$Message) {
-    Add-Content -Path $Log -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding utf8
+    $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Add-Content -Path $Log -Value $line -Encoding utf8
+    Write-Output $line
 }
 
-# 1) Champion pointer (both levels) - the smallest, most critical file.
-foreach ($p in @((Join-Path $Root 'runs\scratch\champion.json'), (Join-Path $Run 'champion.json'))) {
-    if (Test-Path $p) { Copy-Item $p (Join-Path $Dest 'champion.json') -Force }
+function Get-Sha256([string]$Path) {
+    (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
 }
-Copy-Item (Join-Path $Root 'data\arena.jsonl') (Join-Path $Dest 'data\arena.jsonl') -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $Root 'data\metrics.json') (Join-Path $Dest 'data\metrics.json') -Force -ErrorAction SilentlyContinue
 
-# 2) The two newest resume states (~0.7 GB each) - enough to resume from.
-$states = Get-ChildItem (Join-Path $Run 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
-    Sort-Object Name | Select-Object -Last 2
-foreach ($s in $states) {
-    $target = Join-Path $Dest ('state\' + $s.Name)
-    if (-not (Test-Path $target) -or (Get-Item $target).Length -ne $s.Length) {
-        Copy-Item $s.FullName $target -Force
+function Copy-Verified([string]$Source, [string]$Target) {
+    if (-not (Test-Path $Source)) { return $null }
+    if ($DryRun) {
+        Write-Log ("DRYRUN copy {0} -> {1}" -f $Source, $Target)
+        return @{ name = Split-Path $Target -Leaf; source = $Source; dry_run = $true }
     }
+    Copy-Item $Source $Target -Force -ErrorAction Stop
+    $src = Get-Item $Source
+    $dst = Get-Item $Target
+    if ($src.Length -ne $dst.Length) {
+        throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $src.Length, $dst.Length)
+    }
+    $srcHash = Get-Sha256 $Source
+    $dstHash = Get-Sha256 $Target
+    if ($srcHash -ne $dstHash) {
+        throw ("hash mismatch after copy: {0}" -f $Source)
+    }
+    return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $dstHash }
 }
-# Keep the backup directory from growing without bound.
-Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' |
-    Sort-Object Name | Select-Object -SkipLast 4 |
-    Remove-Item -Force -ErrorAction SilentlyContinue
 
-$freed = [math]::Round((Get-PSDrive E -ErrorAction SilentlyContinue).Free / 1GB, 1)
-Write-Log ("backup ok: champion={0} states={1} E: free {2} GB" -f `
-    (Test-Path (Join-Path $Dest 'champion.json')), $states.Count, $freed)
-exit 0
+try {
+    foreach ($dir in @($Dest, (Join-Path $Dest 'state'), (Join-Path $Dest 'data'))) {
+        if (-not (Test-Path $dir)) {
+            if ($DryRun) {
+                Write-Log ("DRYRUN create directory {0}" -f $dir)
+            }
+            else {
+                New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+            }
+        }
+    }
+
+    $manifest = @{
+        run_id = $RunId
+        created_at = (Get-Date).ToString('o')
+        dry_run = [bool]$DryRun
+        files = @()
+    }
+
+    # Champion pointers: keep the regime-level and run-level files distinct.
+    $regimeChampion = Join-Path $Root 'runs\scratch\champion.json'
+    $runChampion = Join-Path $Run 'champion.json'
+    if (Test-Path $regimeChampion) {
+        $entry = Copy-Verified $regimeChampion (Join-Path $Dest 'champion-regime.json')
+        if ($entry) { $manifest.files += $entry }
+    }
+    if (Test-Path $runChampion) {
+        $entry = Copy-Verified $runChampion (Join-Path $Dest 'champion-run.json')
+        if ($entry) { $manifest.files += $entry }
+    }
+
+    # Small data files.
+    foreach ($name in @('arena.jsonl', 'metrics.json')) {
+        $source = Join-Path $Root ("data\{0}" -f $name)
+        if (Test-Path $source) {
+            $entry = Copy-Verified $source (Join-Path $Dest ("data\{0}" -f $name))
+            if ($entry) { $manifest.files += $entry }
+        }
+    }
+
+    # Newest resume states (~0.7 GB each) - enough to resume from.
+    $states = Get-ChildItem (Join-Path $Run 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
+        Sort-Object Name | Select-Object -Last 2
+    foreach ($state in $states) {
+        $entry = Copy-Verified $state.FullName (Join-Path $Dest ("state\{0}" -f $state.Name))
+        if ($entry) { $manifest.files += $entry }
+    }
+
+    if ($manifest.files.Count -eq 0) {
+        throw "no backup artifacts found for run $RunId"
+    }
+
+    # Bound backup retention only after every copy verified.
+    $oldStates = Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
+        Sort-Object Name | Select-Object -SkipLast 4
+    foreach ($old in $oldStates) {
+        if ($DryRun) {
+            Write-Log ("DRYRUN prune {0}" -f $old.FullName)
+        }
+        else {
+            Remove-Item $old.FullName -Force -ErrorAction Stop
+            Write-Log ("pruned old backup state {0}" -f $old.Name)
+        }
+    }
+
+    if (-not $DryRun) {
+        $manifest | ConvertTo-Json -Depth 5 |
+            Set-Content -Path (Join-Path $Dest 'manifest.json') -Encoding utf8
+    }
+    $bytes = ($manifest.files | Measure-Object -Property bytes -Sum).Sum
+    Write-Log ("backup ok: run={0} files={1} bytes={2} dry_run={3}" -f `
+        $RunId, $manifest.files.Count, $bytes, [bool]$DryRun)
+    exit 0
+}
+catch {
+    Write-Log ("backup FAILED: {0}" -f $_.Exception.Message)
+    exit 1
+}
