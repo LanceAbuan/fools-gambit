@@ -93,30 +93,30 @@ if ($trainer.Count -eq 0) {
             $lastHeartbeat.run_id, $lastHeartbeat.iteration)
     }
     else {
-    # Crash-loop guard: a trainer that cannot START (bad import, unreadable
-    # state) used to be restarted every 5 minutes forever, always exiting 0.
-    $counterPath = Join-Path $Root 'data\watchdog.restarts'
-    $logPath = Join-Path $Root 'data\train.err.log'
-    $count = 0
-    if (Test-Path $counterPath) {
-        $count = [int]((Get-Content $counterPath -Raw -ErrorAction SilentlyContinue) -replace '\D', '')
-    }
-    # Progress since the last attempt clears the counter.
-    if ($count -gt 0 -and (Test-Path $logPath) -and
-        (Get-Item $logPath).LastWriteTime -gt (Get-Item $counterPath).LastWriteTime) {
+        # Crash-loop guard: a trainer that cannot START (bad import, unreadable
+        # state) used to be restarted every 5 minutes forever, always exiting 0.
+        $counterPath = Join-Path $Root 'data\watchdog.restarts'
+        $logPath = Join-Path $Root 'data\train.err.log'
         $count = 0
-    }
-    if ($count -ge 3) {
-        Write-Log 'ACTION trainer missing 3 times with no progress -> NOT restarting (see data\ALERT_TRAINER)'
-        Set-Content -Path (Join-Path $Root 'data\ALERT_TRAINER') -Encoding utf8 -Value `
-            ("trainer failed to start 3 times in a row at {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-        $operatorAlert = $true
-    }
-    else {
-        Set-Content -Path $counterPath -Value ($count + 1) -Encoding utf8
-        Write-Log ("ACTION trainer not running -> starting (attempt {0})" -f ($count + 1))
-        Start-Hidden $trainerCmd
-    }
+        if (Test-Path $counterPath) {
+            $count = [int]((Get-Content $counterPath -Raw -ErrorAction SilentlyContinue) -replace '\D', '')
+        }
+        # Progress since the last attempt clears the counter.
+        if ($count -gt 0 -and (Test-Path $logPath) -and
+            (Get-Item $logPath).LastWriteTime -gt (Get-Item $counterPath).LastWriteTime) {
+            $count = 0
+        }
+        if ($count -ge 3) {
+            Write-Log 'ACTION trainer missing 3 times with no progress -> NOT restarting (see data\ALERT_TRAINER)'
+            Set-Content -Path (Join-Path $Root 'data\ALERT_TRAINER') -Encoding utf8 -Value `
+                ("trainer failed to start 3 times in a row at {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+            $operatorAlert = $true
+        }
+        else {
+            Set-Content -Path $counterPath -Value ($count + 1) -Encoding utf8
+            Write-Log ("ACTION trainer not running -> starting (attempt {0})" -f ($count + 1))
+            Start-Hidden $trainerCmd
+        }
     }
 }
 else {
