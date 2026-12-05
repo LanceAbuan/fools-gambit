@@ -935,6 +935,16 @@ mod tests {
     }
 
     #[test]
+    fn fifty_move_claim_stays_at_100_while_automatic_rule_is_150() {
+        // Same legal rook position as the Position threshold test: the
+        // history-independent automatic rule is clock >= 150, but the MCTS
+        // claim-aware adjudicator must still treat clock >= 100 as a draw.
+        let pos = Position::from_fen("8/8/8/8/8/1k6/8/1K1R4 w - - 100 80").unwrap();
+        assert!(!pos.is_terminal());
+        assert!(is_game_over_claim_draw(&pos, &GameHistory::empty()));
+    }
+
+    #[test]
     fn forced_move_shortcut() {
         let mut ev = StubEvaluator::new(0.0);
         let cfg = SearchConfig { num_simulations: 10, ..SearchConfig::default() };

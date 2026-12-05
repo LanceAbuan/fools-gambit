@@ -395,8 +395,8 @@ impl Position {
             .collect())
     }
 
-    /// True when the game is over: no legal moves (checkmate/stalemate),
-    /// fifty-move rule, or insufficient material.
+    /// True when the game is over by an automatic rule: no legal moves
+    /// (checkmate/stalemate), the 75-move rule (halfmove clock >= 150), or insufficient material.
     ///
     /// Matches python-chess `is_game_over()` for the history-independent
     /// conditions; threefold/fivefold repetition (which needs the move stack)
@@ -405,8 +405,8 @@ impl Position {
         if MoveGen::new_legal(&self.board).next().is_none() {
             return true; // checkmate or stalemate (these take precedence)
         }
-        if self.halfmove_clock >= 100 {
-            return true; // python-chess is_fifty_moves() (mate already excluded)
+        if self.halfmove_clock >= 150 {
+            return true; // automatic 75-move rule: python-chess is_seventyfive_moves()
         }
         self.is_insufficient_material()
     }
@@ -428,7 +428,7 @@ impl Position {
             }
             return Some("1/2-1/2"); // stalemate
         }
-        Some("1/2-1/2") // fifty-move or insufficient material
+        Some("1/2-1/2") // 75-move or insufficient material
     }
 
     /// Exact port of python-chess `Board.is_insufficient_material()`.
@@ -790,5 +790,18 @@ mod tests {
         let pos = pos.make_move_uci("e2e4").unwrap();
         assert_eq!(pos.halfmove_clock(), 0); // pawn move zeroes
         assert_eq!(pos.fullmove_number(), 2);
+    }
+
+    #[test]
+    fn automatic_seventyfive_move_rule_starts_at_clock_150() {
+        // Legal position with a rook, so neither mate/stalemate nor
+        // insufficient material can mask the 75-move threshold. Clock 100 is
+        // only a fifty-move CLAIM (the MCTS layer keeps that logic).
+        for (clock, expected) in [(0, false), (100, false), (149, false), (150, true)] {
+            let fen = format!("8/8/8/8/8/1k6/8/1K1R4 w - - {clock} 80");
+            let pos = Position::from_fen(&fen).unwrap();
+            assert_eq!(pos.is_terminal(), expected, "halfmove clock {clock}");
+            assert_eq!(pos.outcome().is_some(), expected, "halfmove clock {clock}");
+        }
     }
 }
