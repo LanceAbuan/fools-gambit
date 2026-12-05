@@ -308,12 +308,27 @@ class TestSelfPlayDriver:
             search=SearchConfig(num_simulations=4, root_noise=False),
             max_plies=4,
             temperature_plies=0,
+            censored_value_policy="root",
         )
         result = self_play_game(StubEvaluator(value=0.5), config, rng=np.random.default_rng(5))
         assert result.ply_count == 4
         assert result.result == "1/2-1/2"
         assert len(result.examples) == 4
-        assert all(example.value == 0.5 for example in result.examples)
+        # The stub evaluates the side to move AFTER each root move at +0.5,
+        # so the root (its opponent) sees -0.5. The point is that the label is
+        # the per-ply root value, not a synthetic 0.0 draw.
+        assert all(example.value == -0.5 for example in result.examples)
+
+        legacy = self_play_game(
+            StubEvaluator(value=0.5),
+            SelfPlayConfig(
+                search=SearchConfig(num_simulations=4, root_noise=False),
+                max_plies=4,
+                temperature_plies=0,
+            ),
+            rng=np.random.default_rng(5),
+        )
+        assert all(example.value == 0.0 for example in legacy.examples)
 
     def test_policy_targets_are_distributions_over_4672(self):
         config = SelfPlayConfig(

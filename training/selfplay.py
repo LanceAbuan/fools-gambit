@@ -1381,10 +1381,20 @@ class SelfPlayConfig:
     # `encode_state_v2` with move-stack history). Default 1 keeps every
     # pre-WP-D profile bit-identical.
     encoder_version: int = 1
+    # TRN-004: value target for a game stopped by the ply cap (no terminal
+    # outcome). "draw" is the legacy label and keeps direct SelfPlayConfig
+    # callers bit-identical; "root" uses each recorded ply's MCTS root value
+    # (Rust soft-Z parity). TrainingProfile defaults to "root" for real runs.
+    censored_value_policy: Literal["draw", "root"] = "draw"
 
     def __post_init__(self) -> None:
         if self.encoder_version not in (1, 2):
             raise ValueError(f"encoder_version must be 1 or 2, got {self.encoder_version}")
+        if self.censored_value_policy not in ("draw", "root"):
+            raise ValueError(
+                "censored_value_policy must be 'draw' or 'root', "
+                f"got {self.censored_value_policy!r}"
+            )
         if self.playout_randomization and self.search.search_kind != "puct":
             raise ValueError(
                 "playout cap randomization applies to the PUCT search path only "
@@ -1573,13 +1583,14 @@ def self_play_game(
 
     outcome, result_str = game_outcome(board, resigned_side)
 
-    # A max-ply truncation has no terminal outcome. Match the Rust backend's
-    # soft-Z policy: each recorded ply keeps its own root value (mover's
-    # perspective) instead of being labeled as a draw. Genuine terminal draws
-    # (stalemate, insufficient material, claimable repetition) still use the
-    # shared outcome path.
+    # A max-ply truncation has no terminal outcome. With the "root" policy
+    # (Rust soft-Z parity) each recorded ply keeps its own root value from the
+    # mover's perspective; "draw" is the legacy label and the default for
+    # direct SelfPlayConfig callers so flag-off golden games stay bit-identical.
+    # Genuine terminal draws (stalemate, insufficient material, claimable
+    # repetition) always use the shared outcome path.
     censored = resigned_side is None and not board.is_game_over(claim_draw=True)
-    if censored:
+    if censored and config.censored_value_policy == "root":
         examples = [
             TrainingExample(planes=planes, policy=policy, value=root_value)
             for planes, policy, _color, root_value in pending

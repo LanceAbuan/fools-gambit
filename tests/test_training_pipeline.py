@@ -5,6 +5,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import json
+import pickle
 from pathlib import Path
 
 import pytest
@@ -476,15 +477,17 @@ class TestTRN007AtomicCheckpoint:
         assert data["tag"] == ckpt.stem
         assert data["step"] == 1 and data["games"] == 1
 
-        # A torn write must be rejected by reload verification and removed,
-        # never left at the final checkpoint path.
+        # A torn write must be rejected by reload verification before it can
+        # replace the last valid checkpoint. The old artifact survives.
+        original = ckpt.read_bytes()
+
         def torn_save(payload, fh, *args, **kwargs):
             fh.write(b"torn")
 
         monkeypatch.setattr(torch, "save", torn_save)
-        with pytest.raises((ValueError, RuntimeError, EOFError)):
+        with pytest.raises((ValueError, RuntimeError, EOFError, pickle.UnpicklingError)):
             _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 2, 2)
-        assert not ckpt.exists()
+        assert ckpt.read_bytes() == original
         assert not tmp.exists()
 
     def test_champion_pointer_write_is_atomic(self, tmp_path):

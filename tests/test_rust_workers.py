@@ -612,7 +612,13 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
     )
     assert py.ply_count == len(py.examples) > 0
     py_examples = [
-        {"board_tensor": ex.planes, "policy": ex.policy, "value": ex.value} for ex in py.examples
+        {
+            "board_tensor": ex.planes,
+            "policy": ex.policy,
+            "value": ex.value,
+            "policy_mask": ex.policy_mask,
+        }
+        for ex in py.examples
     ]
 
     # rust side: same seed/config, through the SPOOL (what the trainer eats)
@@ -631,8 +637,13 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
     decoded = read_game_record(write_game_record(tmp_path, record))
     rust_examples = record_to_buffer_examples(decoded)
 
-    # identical record schema on both sides
-    assert set(rust_examples[0]) == set(py_examples[0]) == {"board_tensor", "policy", "value"}
+    # identical record schema on both sides (including the PCR policy mask)
+    assert set(rust_examples[0]) == set(py_examples[0]) == {
+        "board_tensor",
+        "policy",
+        "value",
+        "policy_mask",
+    }
     assert len(rust_examples) == len(py_examples)
     for examples in (rust_examples, py_examples):
         for ex in examples:

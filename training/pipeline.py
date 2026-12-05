@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
 import torch
@@ -148,6 +148,10 @@ class TrainingProfile:
     # its entire length. Smoke's max_plies=8 keeps its historical behavior via
     # the min() at the call site; real profiles get a finite exploration window.
     temperature_plies: int = 30
+    # TRN-004: value target for ply-capped games. Real training uses the
+    # per-ply MCTS root value (Rust soft-Z parity); direct SelfPlayConfig
+    # callers default to the legacy "draw" label for bit-identity.
+    censored_value_policy: Literal["draw", "root"] = "root"
     sims: int = 2
     train_steps: int = 2
     batch_size: int = 8
@@ -231,6 +235,11 @@ class TrainingProfile:
         if self.temperature_plies < 0:
             raise ValueError(
                 f"temperature_plies must be >= 0, got {self.temperature_plies!r}"
+            )
+        if self.censored_value_policy not in ("draw", "root"):
+            raise ValueError(
+                "censored_value_policy must be 'draw' or 'root', "
+                f"got {self.censored_value_policy!r}"
             )
 
 
@@ -423,7 +432,7 @@ def _atomic_write_bytes(path: Path, write_fn: Callable[[BinaryIO], None]) -> Non
     The previous file at `path` (if any) is untouched until the replace, so a
     failed write/fsync/replace leaves the last valid artifact in place and the
     temp file is removed. Callers that need the new artifact to be *readable*
-    (checkpoints) verify it after the replace.
+    (checkpoints) verify the temp file before the replace.
     """
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -447,13 +456,12 @@ def _save_checkpoint(
     step: int,
     games: int,
 ) -> None:
-    """Write a checkpoint atomically, then prove it reloads.
+    """Write a checkpoint atomically, verify it, then publish it.
 
-    The temp+fsync+replace sequence means a kill mid-write can never leave a
-    truncated file at the final checkpoint path. Reload verification runs
-    BEFORE this function returns, and `_save_champion` is only called after a
-    successful return, so a bad artifact can never become the published
-    champion (the previous champion.json and its Elo lineage survive).
+    The temp file is written, fsynced, and reload-verified BEFORE
+    ``os.replace`` moves it into place. A torn/corrupt write therefore cannot
+    destroy the previous valid checkpoint, and ``_save_champion`` (called only
+    after a successful return) can never publish an unreadable artifact.
     """
     resolved = Path(path)
     resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -475,20 +483,28 @@ def _save_checkpoint(
         "value_head": model.config.value_head,
         "ts": time.time(),
     }
-    _atomic_write_bytes(resolved, lambda fh: torch.save(payload, fh))
-    # Reload verification: a checkpoint that cannot be read back must never be
-    # published. fork_rng keeps the random init of the verification model from
-    # perturbing the training RNG stream.
+    tmp = resolved.with_name(resolved.name + ".tmp")
     try:
-        data = torch.load(resolved, map_location="cpu", weights_only=False)
+        with open(tmp, "wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Reload verification on the TEMP sibling: a bad artifact must never
+        # replace the last good checkpoint. fork_rng keeps the verification
+        # model's random init from perturbing the training RNG stream.
+        data = torch.load(tmp, map_location="cpu", weights_only=False)
         config = ModelConfig.from_dict(data["config"])
         with torch.random.fork_rng(devices=[]):
             reloaded = GambitNet(config)
             reloaded.load_state_dict(data["model_state"])
-    except Exception:
+        os.replace(tmp, resolved)
+    except BaseException:
         with contextlib.suppress(OSError):
-            resolved.unlink()
-        log.exception("[CKPT] %s failed reload verification; removed", resolved)
+            tmp.unlink()
+        log.exception(
+            "[CKPT] %s failed write/reload verification; previous artifact preserved",
+            resolved,
+        )
         raise
     log.info("[CKPT] saved %s", resolved)
 
@@ -895,9 +911,11 @@ def run_training(
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
         # Resume must restore the staleness horizon too: otherwise the first
-        # post-resume drain accepts arbitrarily old spool games.
+        # post-resume drain accepts arbitrarily old spool games. A fresh run
+        # has no pointer yet, which means "no horizon" rather than a crash.
         try:
-            current_weight_version = read_model_pointer(onnx_dir).weight_version
+            pointer = read_model_pointer(onnx_dir)
+            current_weight_version = pointer.weight_version if pointer is not None else -1
         except ModelPointerError:
             current_weight_version = -1
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
@@ -930,6 +948,7 @@ def run_training(
                 ),
                 max_plies=profile.max_plies,
                 temperature_plies=min(profile.temperature_plies, profile.max_plies),
+                censored_value_policy=profile.censored_value_policy,
                 playout_randomization=regime.playout_randomization,
                 playout_cap_full_prob=regime.playout_cap_full_prob,
                 playout_cap_fast_fraction=regime.playout_cap_fast_fraction,

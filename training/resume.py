@@ -93,6 +93,7 @@ def profile_signature(profile: object) -> dict[str, object]:
         "games_per_iteration": profile.games_per_iteration,
         "max_plies": profile.max_plies,
         "temperature_plies": profile.temperature_plies,
+        "censored_value_policy": profile.censored_value_policy,
         "sims": profile.sims,
         "train_steps": profile.train_steps,
         "batch_size": profile.batch_size,
