@@ -376,6 +376,23 @@ class Hub:
                 topic,
             )
 
+    async def close(self) -> None:
+        """Drop every subscriber and cancel its pump (app shutdown).
+
+        The hub is process-global, so without this an app instance that ends
+        with a live subscription leaks it into the next instance (tests, or an
+        embedded server restart): telemetry would keep broadcasting to a dead
+        socket and idle checks would never see zero subscribers.
+        """
+        async with self._lock:
+            subscribers = [
+                sub for connections in self._subs.values() for sub in connections.values()
+            ]
+            self._subs.clear()
+        for sub in subscribers:
+            if sub.task is not None:
+                sub.task.cancel()
+
 
 hub = Hub()
 

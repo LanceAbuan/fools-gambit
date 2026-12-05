@@ -254,6 +254,24 @@ def test_seq_counter_survives_last_unsubscribe():
     asyncio.run(scenario())
 
 
+def test_close_drops_every_subscriber():
+    """App shutdown clears the process-global hub so a later app instance
+    cannot inherit dead sockets and broadcast into them."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        first, second = _EagerSocket(), _EagerSocket()
+        await hub.subscribe("train", first)
+        await hub.subscribe_snapshot("lobby", second, "lobby", {"active_games": []})
+        assert hub.subscriber_count("train") == 1
+        assert hub.subscriber_count("lobby") == 1
+        await hub.close()
+        assert hub.subscriber_count("train") == 0
+        assert hub.subscriber_count("lobby") == 0
+
+    asyncio.run(scenario())
+
+
 def test_send_error_drops_subscriber_without_breaking_fanout():
     """A dying transport (disconnect mid-flight) is unsubscribed by its pump;
     hub.send itself never raises."""
