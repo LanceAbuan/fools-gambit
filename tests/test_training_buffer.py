@@ -120,3 +120,12 @@ class TestTrainingBuffer:
     def test_default_max_size(self):
         default_buffer = TrainingBuffer()
         assert default_buffer.buffer.maxlen == 100000
+
+    def test_ring_random_access_matches_logical_order(self):
+        """PERF-002: O(1) indexing preserves deque's oldest-to-newest order."""
+        buf = TrainingBuffer(max_size=100)
+        buf.add([self._make_example(value=float(i)) for i in range(250)])
+        logical = list(buf.buffer)
+        assert [ex["value"] for ex in logical] == [float(i) for i in range(150, 250)]
+        for index in (0, 1, 50, 99, -1, -100):
+            assert buf.buffer[index] is logical[index]

@@ -17,7 +17,6 @@ import os
 import shutil
 import threading
 import time
-from collections import deque
 from datetime import datetime
 
 import numpy as np
@@ -134,9 +133,60 @@ def download_from_hf():
         return False
 
 
+class _RingBuffer:
+    """Fixed-capacity indexable ring with deque-compatible logical order.
+
+    `deque[i]` is O(n); replay sampling indexes random positions on every
+    training step. The ring keeps append/evict O(1) and makes random access
+    O(1) while preserving the exact oldest-to-newest order that resume and
+    eviction tests rely on. ``maxlen`` mirrors the deque attribute.
+    """
+
+    __slots__ = ("_data", "_len", "_start", "maxlen")
+
+    def __init__(self, maxlen: int) -> None:
+        if maxlen <= 0:
+            raise ValueError("maxlen must be positive")
+        self.maxlen = int(maxlen)
+        self._data: list[object | None] = [None] * self.maxlen
+        self._start = 0
+        self._len = 0
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self):
+        for index in range(self._len):
+            yield self._data[(self._start + index) % self.maxlen]
+
+    def __getitem__(self, index: int):
+        if index < 0:
+            index += self._len
+        if index < 0 or index >= self._len:
+            raise IndexError("ring buffer index out of range")
+        return self._data[(self._start + index) % self.maxlen]
+
+    def append(self, item: object) -> None:
+        if self._len < self.maxlen:
+            self._data[(self._start + self._len) % self.maxlen] = item
+            self._len += 1
+            return
+        self._data[self._start] = item
+        self._start = (self._start + 1) % self.maxlen
+
+    def extend(self, items) -> None:
+        for item in items:
+            self.append(item)
+
+    def clear(self) -> None:
+        self._data = [None] * self.maxlen
+        self._start = 0
+        self._len = 0
+
+
 class TrainingBuffer:
     def __init__(self, max_size=MAX_BUFFER_SIZE):
-        self.buffer = deque(maxlen=max_size)
+        self.buffer = _RingBuffer(max_size)
         self._lock = threading.Lock()
 
     def add(self, examples):
@@ -144,12 +194,13 @@ class TrainingBuffer:
             self.buffer.extend(examples)
 
     def sample(self, batch_size):
-        if len(self.buffer) == 0:
-            return None
-        # Adaptive: use whatever is available, up to batch_size
-        actual_size = min(len(self.buffer), batch_size)
-        indices = np.random.choice(len(self.buffer), actual_size, replace=False)
-        batch = [self.buffer[i] for i in indices]
+        with self._lock:
+            if len(self.buffer) == 0:
+                return None
+            # Adaptive: use whatever is available, up to batch_size
+            actual_size = min(len(self.buffer), batch_size)
+            indices = np.random.choice(len(self.buffer), actual_size, replace=False)
+            batch = [self.buffer[i] for i in indices]
         tensors = torch.stack([torch.FloatTensor(ex['board_tensor']) for ex in batch])
         policies = torch.stack([torch.FloatTensor(ex['policy']) for ex in batch])
         values = torch.FloatTensor([ex['value'] for ex in batch])
@@ -158,10 +209,12 @@ class TrainingBuffer:
         return tensors, policies, values, masks
 
     def __len__(self):
-        return len(self.buffer)
+        with self._lock:
+            return len(self.buffer)
 
     def clear(self):
-        self.buffer.clear()
+        with self._lock:
+            self.buffer.clear()
 
 
 class Trainer:
