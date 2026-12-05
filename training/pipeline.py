@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -93,6 +94,8 @@ log = logging.getLogger(__name__)
 _eval_cache: dict[str, object] = {}
 
 CHAMPION_FILENAME = "champion.json"
+# OPS-001: background heartbeat cadence while a stage is in progress.
+HEARTBEAT_INTERVAL_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -868,21 +871,38 @@ def run_training(
         resumed=state is not None,
     )
     heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
+    heartbeat_state = {"stage": "starting", "iteration": iteration_start}
+    heartbeat_lock = threading.Lock()
+    heartbeat_stop = threading.Event()
 
     def _beat(stage: str, *, iteration: int = 0, **extra: object) -> None:
         """Best-effort liveness heartbeat; a full disk must not kill training."""
+        heartbeat_state["stage"] = stage
+        heartbeat_state["iteration"] = iteration
         try:
-            write_heartbeat(
-                heartbeat_path,
-                run_id=resolved_run_id,
-                stage=stage,
-                iteration=iteration,
-                step=summary.steps,
-                games=summary.games_played,
-                extra=dict(extra),
-            )
+            with heartbeat_lock:
+                write_heartbeat(
+                    heartbeat_path,
+                    run_id=resolved_run_id,
+                    stage=stage,
+                    iteration=iteration,
+                    step=summary.steps,
+                    games=summary.games_played,
+                    extra=dict(extra),
+                )
         except Exception:
             log.warning("[HEARTBEAT] could not write %s", heartbeat_path, exc_info=True)
+
+    def _heartbeat_worker() -> None:
+        # Stage boundaries alone are not enough: a rust-worker collection can
+        # block for spool_timeout_s and a gate can run for tens of minutes.
+        # Refresh the timestamp so the watchdog sees a live process while the
+        # stage label continues to describe the current phase.
+        while not heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            _beat(
+                str(heartbeat_state["stage"]),
+                iteration=int(heartbeat_state["iteration"]),
+            )
 
     _beat("starting", iteration=iteration_start)
     last_snapshot_minute = 0.0
@@ -940,7 +960,12 @@ def run_training(
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
     queued_evaluator: QueuedNNEvaluator | None = None
     provider = build_data_provider(regime)
+    heartbeat_thread: threading.Thread | None = None
     try:
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat_worker, name="trainer-heartbeat", daemon=True
+        )
+        heartbeat_thread.start()
         if rust_backend:
             pass  # collection needs no in-process NN evaluator (workers run ort)
         elif effective_parallel > 1:
@@ -1740,6 +1765,9 @@ def run_training(
                     },
                 )
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=5.0)
         if queued_evaluator is not None:
             queued_evaluator.close()
         provider.close()
