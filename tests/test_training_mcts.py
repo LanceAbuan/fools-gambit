@@ -214,6 +214,26 @@ class TestTemperatureSampling:
         assert move in legal.values()
 
 
+class TestSeededRootNoise:
+    def test_seeded_puct_uses_its_own_generator(self):
+        """Parallel self-play must not depend on the global NumPy stream."""
+        cfg = SearchConfig(num_simulations=4, root_noise=True)
+        board = chess.Board()
+        a = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        b = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        assert np.array_equal(a.search(board).visit_counts, b.search(board).visit_counts)
+
+    def test_seeded_puct_does_not_touch_global_numpy_rng(self):
+        cfg = SearchConfig(num_simulations=2, root_noise=True)
+        board = chess.Board()
+        np.random.seed(999)
+        before = np.random.get_state()
+        MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(7)).search(board)
+        after = np.random.get_state()
+        assert np.array_equal(before[1], after[1])
+        assert before[2:] == after[2:]
+
+
 class TestLegacySignAndResignFixes:
     """§10 fixes applied to the legacy classes too (failing-then-passing)."""
 
