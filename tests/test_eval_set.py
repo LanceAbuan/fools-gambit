@@ -44,6 +44,8 @@ def test_build_and_load_roundtrip(tmp_path):
     assert data["planes"].shape == (8, 104, 8, 8)
     assert data["policies"].shape == (8, 4672)
     assert data["values"].shape == (8,)
+    assert data["policy_masks"].shape == (8,)
+    assert np.all(data["policy_masks"] == 1.0)
 
 
 def test_build_is_deterministic_and_strided(tmp_path):
@@ -56,6 +58,20 @@ def test_build_is_deterministic_and_strided(tmp_path):
 def test_build_rejects_empty():
     with pytest.raises(ValueError, match="zero examples"):
         build_eval_set([], "unused.npz")
+
+
+def test_policy_metrics_exclude_masked_rows(tmp_path):
+    examples = [_example(i) for i in range(6)]
+    examples[0]["policy"][:] = 0.0
+    examples[0]["policy_mask"] = 0.0
+    examples[1]["policy"][:] = 0.0
+    examples[1]["policy_mask"] = 0.0
+    data = load_eval_set(build_eval_set(examples, tmp_path / "masked.npz", count=6))
+    scores = score(_tiny_model(), data, torch.device("cpu"))
+    assert scores["eval_n"] == 6
+    assert scores["eval_policy_n"] == 4
+    assert np.isfinite(scores["eval_policy_ce"])
+    assert np.isfinite(scores["eval_policy_top1"])
 
 
 def test_score_returns_finite_proper_metrics(tmp_path):
