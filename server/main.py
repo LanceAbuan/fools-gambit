@@ -58,6 +58,33 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         model_server.shutdown()
 
 
+def _svelte_bundle_ready() -> bool:
+    """True only when web/dist is the canonical Svelte build.
+
+    The old React bundle also has an index.html; serving it would silently
+    ship a different application than the one CI builds. Require the Svelte
+    mount element and (when present) a matching build manifest.
+    """
+    index = config.WEB_DIST / "index.html"
+    try:
+        html = index.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if 'id="app"' not in html and "id='app'" not in html:
+        return False
+    manifest = config.WEB_DIST / "build-manifest.json"
+    if manifest.is_file():
+        try:
+            import json
+
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if data.get("client") != "svelte":
+            return False
+    return True
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="The Fool's Gambit", version="2.0.0", lifespan=lifespan)
     # Rate limit sits inside CORS so 429s carry CORS headers for the dev origin.
@@ -82,9 +109,14 @@ def create_app() -> FastAPI:
 
     # FS-9: single-origin serving of the built web client when it exists (CORS
     # above stays for the Vite dev server). Mounted last so /api + /ws win.
-    if config.WEB_DIST.is_dir():
-        if (config.WEB_DIST / "assets").is_dir():
-            app.mount("/assets", StaticFiles(directory=str(config.WEB_DIST / "assets")), name="assets")
+    # Only the canonical Svelte artifact is served; a stale React/other bundle
+    # must not silently become the production UI.
+    if (
+        config.WEB_DIST.is_dir()
+        and (config.WEB_DIST / "assets").is_dir()
+        and _svelte_bundle_ready()
+    ):
+        app.mount("/assets", StaticFiles(directory=str(config.WEB_DIST / "assets")), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def spa_fallback(full_path: str) -> FileResponse:
@@ -98,7 +130,12 @@ def create_app() -> FastAPI:
                 return FileResponse(candidate)
             return FileResponse(config.WEB_DIST / "index.html")
 
-        log.info("serving web client from %s", config.WEB_DIST)
+        log.info("serving Svelte web client from %s", config.WEB_DIST)
+    else:
+        log.warning(
+            "web client not mounted: expected a Svelte build with id=\"app\" in %s",
+            config.WEB_DIST,
+        )
 
     return app
 

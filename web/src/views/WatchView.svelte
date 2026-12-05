@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { Chess } from 'chess.js';
   import Board from '../lib/components/Board.svelte';
   import Tip from '../lib/components/Tip.svelte';
@@ -83,6 +84,7 @@
   // ---- live telemetry: WS `train` topic (§14.0) with REST one-shot fallback ----
   let conn = $state<SocketStatus>('connecting');
   let liveMetrics = $state<MetricsSnapshot | null>(null);
+  const metricsUnavailable = $derived(liveMetrics?.available === false);
 
   function clockTime(ts: string): string {
     const d = new Date(ts);
@@ -148,11 +150,13 @@
   // ---- live games grid (FS-6c): `live` frames on the train topic -------------
   // Contract (server/telemetry.py + FS-6c correction): payload {game, ply,
   // move(uci), fen, run_id, ts} = position AFTER the move; newest per game;
-  // NEVER replayed on subscribe (every join is mid-stream). `game` ids are
-  // RUN-UNIQUE (iteration i owns [i*16, (i+1)*16); ids never repeat within a
-  // run), so cells are addressed by `game % gridSize` and refill only when a
-  // NEW game id maps to them; newest-fen-wins per CELL resolves any overlap.
-  // game_end marks the occupying cell for ~5s, then its game entry is dropped.
+  // NEVER replayed on subscribe (every join is mid-stream).
+  //
+  // Identity is (run_id, game), never `game` alone: a trainer restart reuses
+  // game ids, so the first frame of a different run prunes every slot from the
+  // old one, and a game_end is only allowed to end a slot from its own run.
+  // Cells are assigned collision-free (see assignCell) so every parallel game
+  // renders at once.
   const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
   const END_TTL_MS = 5000;
   const MOVE_LIST_CAP = 160;
@@ -164,7 +168,9 @@
     san: string | null;
   }
   interface LiveSlot {
+    key: string; // `${run_id}:${game}` — run-scoped identity
     game: number;
+    cell: number; // stable, collision-free grid cell
     fen: string;
     ply: number;
     lastUci: string | null;
@@ -175,13 +181,41 @@
     moves: LiveMove[];
   }
 
+  function slotKey(runId: string | null, game: number): string {
+    return `${runId ?? ''}:${game}`;
+  }
+
+  /** Adopt a run id, clearing any slots from a previous run first. */
+  function adoptRun(runId: string | null): void {
+    if (!runId) return;
+    if (activeRunId === runId) return;
+    const hadSlots = Object.keys(liveSlots).length > 0;
+    activeRunId = runId;
+    if (hadSlots) {
+      // A trainer restart reuses game ids; never merge the new run into the
+      // old run's board state.
+      resetLiveSlots();
+      activeRunId = runId;
+    }
+  }
+
   // Plain record (not a Map): Svelte 5 deep-proxy tracks property writes
   // reliably; Map iteration in $derived proved not to invalidate here.
-  let liveSlots = $state<Record<number, LiveSlot>>({});
+  // Keyed by (run_id, game): a trainer restart reuses game ids, so `game` alone
+  // would merge the new run's moves into the old run's slot.
+  let liveSlots = $state<Record<string, LiveSlot>>({});
+  let activeRunId: string | null = null; // run currently owning the board wall
   let sawLive = $state(false);
-  let featured = $state<number | null>(null);
-  let gridSize = $state(16); // desktop 4×4; shrinks on narrow viewports
-  const endTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  let featured = $state<string | null>(null); // slot key, not a bare game id
+  let viewportGrid = $state(16); // desktop 4×4; shrinks on narrow viewports
+  // Metrics' parallel_games is the concurrency contract: at 32 the wall needs
+  // 32 cells or two concurrent games would share one modulo cell.
+  const parallelGames = $derived.by(() => {
+    const n = liveMetrics?.parallel_games;
+    return typeof n === 'number' && Number.isFinite(n) && n >= 1 ? Math.round(n) : null;
+  });
+  const gridSize = $derived(Math.max(viewportGrid, parallelGames ?? 0));
+  const endTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   // ---- gate-aware panel states (three-state LIVE GAMES) ----------------------
   // Arena gates (title matches) stream NO per-ply frames, so while a gate runs
@@ -248,12 +282,36 @@
 
   $effect(() => {
     const onResize = (): void => {
-      gridSize = window.innerWidth >= 900 ? 16 : window.innerWidth >= 560 ? 9 : 6;
+      viewportGrid = window.innerWidth >= 900 ? 16 : window.innerWidth >= 560 ? 9 : 6;
     };
     onResize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   });
+
+  /**
+   * Stable cell for a newly seen game. Starts at the nominal modulo cell and
+   * probes forward, so two concurrent games can never share a cell even when
+   * run-unique ids span more than one grid width (64 games/iteration at
+   * parallel_games=32). Overflow past the nominal grid beats hiding a game.
+   */
+  function assignCell(game: number): number {
+    const size = Math.max(1, gridSize);
+    const home = ((game % size) + size) % size;
+    const used = new Set<number>();
+    for (const s of Object.values(liveSlots)) used.add(s.cell);
+    let cell = home;
+    while (used.has(cell)) {
+      cell += 1;
+      if (cell >= size) cell = 0;
+      if (cell === home) break; // every nominal cell is taken
+    }
+    if (used.has(cell)) {
+      cell = size;
+      while (used.has(cell)) cell += 1;
+    }
+    return cell;
+  }
 
   /** UCI → SAN via the position the move was played from. The first move seen
    *  for a late-joined game has no known pre-move position — it stays UCI. */
@@ -277,18 +335,24 @@
     const game = p.game;
     const fen = p.fen;
     if (typeof game !== 'number' || !Number.isInteger(game) || typeof fen !== 'string' || fen.length === 0) return;
+    const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
+    adoptRun(runId);
+    const effectiveRun = runId ?? activeRunId;
+    const key = slotKey(effectiveRun, game);
     const ply = typeof p.ply === 'number' ? p.ply : 0;
     const uci = typeof p.move === 'string' ? p.move : '';
-    const prev = liveSlots[game];
+    const prev = liveSlots[key];
     if (prev && prev.fen === fen && prev.ply === ply) return; // duplicate frame — skip re-render
     const san = sanFor(prev ? prev.fen : null, ply, uci);
-    liveSlots[game] = {
+    liveSlots[key] = {
+      key,
       game,
+      cell: prev ? prev.cell : assignCell(game),
       fen,
       ply,
       lastUci: uci || null,
       lastSan: san,
-      runId: typeof p.run_id === 'string' && p.run_id ? p.run_id : (prev?.runId ?? null),
+      runId: effectiveRun,
       updated: Date.now(),
       ended: null,
       moves: [...(prev?.moves ?? []), { ply, uci, san }].slice(-MOVE_LIST_CAP),
@@ -301,39 +365,48 @@
     // stream. The journal panel treats these arrivals as its pulse.
     liveArrivals = [...liveArrivals, Date.now()].slice(-240);
     // Memory safety net: drop the stalest game when the store grows past MAX_STORE.
-    const ids = Object.keys(liveSlots).map(Number);
-    if (ids.length > MAX_STORE) {
-      let stalestId = ids[0];
-      for (const id of ids) {
-        if (liveSlots[id].updated < liveSlots[stalestId].updated) stalestId = id;
+    const keys = Object.keys(liveSlots);
+    if (keys.length > MAX_STORE) {
+      let stalestKey = keys[0];
+      for (const k of keys) {
+        if (liveSlots[k].updated < liveSlots[stalestKey].updated) stalestKey = k;
       }
-      delete liveSlots[stalestId];
-      if (featured === stalestId) featured = null;
+      delete liveSlots[stalestKey];
+      if (featured === stalestKey) featured = null;
     }
   }
 
   function onGameEnd(p: Record<string, unknown>): void {
+    const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
+    // A terminal frame from a previous trainer run must not finish a game in
+    // the current run's board wall.
+    if (runId && activeRunId && runId !== activeRunId) return;
     // FS-6d: every terminal frame feeds the finishes ticker — even for a game
     // whose live frames we never saw (the end event itself is authoritative).
     pushFinish(p);
     markRunFrame('game_end'); // a game_end proves the run exists even when the slot is unknown
     const game = p.game;
     if (typeof game !== 'number' || !Number.isInteger(game)) return;
-    const slot = liveSlots[game];
+    adoptRun(runId);
+    // Slot lookup is run-scoped: once a run is known, a terminal frame with no
+    // run_id cannot be attributed safely (the server must send it on game_end).
+    if (runId === null && activeRunId !== null) return;
+    const key = slotKey(runId ?? activeRunId, game);
+    const slot = liveSlots[key];
     if (!slot) return; // never saw this game — nothing to mark
     const result = typeof p.result === 'string' && p.result ? p.result : '—';
     slot.ended = { result };
-    const prior = endTimers.get(game);
+    const prior = endTimers.get(key);
     if (prior) clearTimeout(prior);
     endTimers.set(
-      game,
+      key,
       setTimeout(() => {
-        endTimers.delete(game);
-        // ids are run-unique: the entry is simply dropped; its cell refills
-        // only when a NEW game id maps to it via modulo.
-        if (liveSlots[game]) {
-          delete liveSlots[game];
-          if (featured === game) featured = null;
+        endTimers.delete(key);
+        // The slot is dropped; its cell refills only when a NEW game id maps
+        // to it via the grid.
+        if (liveSlots[key]) {
+          delete liveSlots[key];
+          if (featured === key) featured = null;
         }
       }, END_TTL_MS),
     );
@@ -342,6 +415,7 @@
   /** The server never replays live frames: every (re)connect is a fresh join. */
   function resetLiveSlots(): void {
     liveSlots = {};
+    activeRunId = null;
     sawLive = false;
     featured = null;
     liveArrivals = []; // fresh join: the pulse re-anchors (no replay exists)
@@ -417,12 +491,15 @@
   // Heartbeat while anything time-based is on screen: refreshes the finishes'
   // relative times, flags the fade window, prunes expired entries, and drives
   // the gate-quiet clock. Stops itself only when none of that can matter.
+  // One interval for the component lifetime. The old effect re-armed whenever
+  // `recentEnds` changed (every game_end), so a busy stream could starve the
+  // tick entirely and freeze relative ages/TTL pruning.
   $effect(() => {
-    if (recentEnds.length === 0 && !sawRunFrame) return;
     const t = setInterval(() => {
       nowTick = Date.now();
-      if (recentEnds.some((e) => nowTick - e.at >= FINISHES_TTL_MS)) {
-        recentEnds = recentEnds.filter((e) => nowTick - e.at < FINISHES_TTL_MS);
+      const current = untrack(() => recentEnds);
+      if (current.some((e) => nowTick - e.at >= FINISHES_TTL_MS)) {
+        recentEnds = current.filter((e) => nowTick - e.at < FINISHES_TTL_MS);
       }
     }, 1000);
     return () => clearInterval(t);
@@ -431,8 +508,8 @@
   const TIP_FINISHES =
     'These are practice games — The Fool playing reps against itself while it trains, thousands of which are thrown away after the lesson. They are not the arena ledger: a title match is the gauntlet a newly trained version must win to take over, and only those matches are recorded there.';
 
-  function toggleFeatured(game: number): void {
-    featured = featured === game ? null : game;
+  function toggleFeatured(key: string): void {
+    featured = featured === key ? null : key;
   }
 
   /** Escape anywhere collapses the featured view (Tip's own Escape stops propagation). */
@@ -451,19 +528,11 @@
     return { from: uci.slice(0, 2), to: uci.slice(2, 4) };
   }
 
-  // Cell model (FS-6c correction): cell c is occupied by the game with the
-  // most recent frame among those with `game % gridSize === c` — newest-fen-
-  // wins per CELL resolves any overlap between iteration blocks. Cells render
-  // in cell-index order; only occupied cells render.
-  const liveList = $derived.by(() => {
-    const byCell = new Map<number, LiveSlot>();
-    for (const s of Object.values(liveSlots)) {
-      const cell = ((s.game % gridSize) + gridSize) % gridSize;
-      const cur = byCell.get(cell);
-      if (!cur || s.updated > cur.updated) byCell.set(cell, s);
-    }
-    return [...byCell.entries()].sort((a, b) => a[0] - b[0]).map(([, s]) => s);
-  });
+  // Cells are assigned collision-free at first sight (see assignCell), so the
+  // wall renders every known game; no newest-wins grouping can hide one.
+  const liveList = $derived.by(() =>
+    Object.values(liveSlots).sort((a, b) => a.cell - b.cell || a.game - b.game),
+  );
   // Honest chip: real count of games in progress (may exceed visible cells
   // during a rare iteration overlap — the tooltip explains the count).
   const liveInPlay = $derived(Object.values(liveSlots).filter((s) => s.ended === null).length);
@@ -545,7 +614,9 @@
       elo: num(o.elo),
       loss: num(o.loss),
       win_rate: num(o.win_rate),
-      games_played: typeof o.games_played === 'number' ? o.games_played : 0,
+      games_played: typeof o.games_played === 'number' ? o.games_played : null,
+      available: o.available === true,
+      source: typeof o.source === 'string' ? o.source : undefined,
       regime: typeof o.regime === 'string' ? o.regime : null,
       champion: typeof o.champion === 'string' ? o.champion : null,
       arena_games: num(o.arena_games) ?? undefined,
@@ -553,6 +624,7 @@
       elo_by_regime: mapOfRegimeElo(o.elo_by_regime),
       regime_elo: mapOfNumbers(o.regime_elo),
       checkpoints: mapOfNumbers(o.checkpoints),
+      parallel_games: num(o.parallel_games) ?? undefined,
       updated_at: num(o.updated_at) ?? undefined,
       // Gate visibility (additive, post-deploy servers): the server's own
       // title-match flag is the PRIMARY panel signal; absent → false and the
@@ -751,9 +823,11 @@
       : 'The training feed is not connected right now, so this page shows sample numbers. When a run is live, this chip lights up and the page updates itself every couple of seconds.',
   );
   const telemetryTip = $derived(
-    liveMetrics !== null
-      ? 'These numbers come straight from the live training run — they update on their own.'
-      : 'The bot is not connected right now, so these are sample numbers showing what the panel looks like. Real figures appear as soon as training telemetry arrives.',
+    metricsUnavailable
+      ? 'The server is reachable but no training metrics file exists yet, so there are no real numbers to show.'
+      : liveMetrics !== null
+        ? 'These numbers come straight from the live training run — they update on their own.'
+        : 'The bot is not connected right now, so these are sample numbers showing what the panel looks like. Real figures appear as soon as training telemetry arrives.',
   );
   const chartTip = $derived(
     chartData.real
@@ -807,22 +881,42 @@
   });
 
   // Live values when the backend reports them; illustrative numbers otherwise.
-  const eloText = $derived(liveMetrics?.elo != null ? Math.round(liveMetrics.elo).toLocaleString('en-US') : '1,625');
-  const lossText = $derived(liveMetrics?.loss != null ? liveMetrics.loss.toFixed(3) : '0.384');
+  const eloText = $derived(
+    liveMetrics?.elo != null
+      ? Math.round(liveMetrics.elo).toLocaleString('en-US')
+      : metricsUnavailable
+        ? '—'
+        : '1,625',
+  );
+  const lossText = $derived(
+    liveMetrics?.loss != null ? liveMetrics.loss.toFixed(3) : metricsUnavailable ? '—' : '0.384',
+  );
   const winRateText = $derived(
     liveMetrics?.win_rate != null
       ? `${((liveMetrics.win_rate <= 1 ? liveMetrics.win_rate * 100 : liveMetrics.win_rate)).toFixed(1)}%`
-      : '54.7%',
+      : metricsUnavailable
+        ? '—'
+        : '54.7%',
   );
   const gamesText = $derived(
-    liveMetrics?.games_played != null ? liveMetrics.games_played.toLocaleString('en-US') : '12,482',
+    liveMetrics?.games_played != null
+      ? liveMetrics.games_played.toLocaleString('en-US')
+      : metricsUnavailable
+        ? '—'
+        : '12,482',
   );
   // Honesty (F-B): the BEST STREAK stat was removed — no server code path ever
   // writes `best_streak` (verified: absent from data/metrics.json and unwritten
   // in training/), so the tile could only ever show a dead "—". The field stays
   // in the typed metrics contract below so a backend that adds it later lights
   // the stat back up without a client change.
-  const telemetryLabel = $derived(liveMetrics !== null ? 'LIVE TELEMETRY' : 'ILLUSTRATIVE DATA');
+  const telemetryLabel = $derived(
+    metricsUnavailable
+      ? 'TELEMETRY UNAVAILABLE'
+      : liveMetrics !== null
+        ? 'LIVE TELEMETRY'
+        : 'ILLUSTRATIVE DATA',
+  );
   const regimeText = $derived(liveMetrics?.regime ?? null);
   // ---- journal heartbeat (production-reality fix) ---------------------------
   // During self-play the wire is ~all live/game_end frames; `log` frames
@@ -968,15 +1062,15 @@
           </div>
         {/if}
         <div class="live-grid">
-          {#each liveList as s (s.game)}
+          {#each liveList as s (s.key)}
             <button
               type="button"
               class="live-cell"
               class:ended={s.ended !== null}
-              class:active={featured === s.game}
+              class:active={featured === s.key}
               aria-label={slotLabel(s)}
-              aria-pressed={featured === s.game}
-              onclick={() => toggleFeatured(s.game)}
+              aria-pressed={featured === s.key}
+              onclick={() => toggleFeatured(s.key)}
             >
               <span class="live-tag">#{String(s.game).padStart(2, '0')}</span>
               {#if s.ended}<span class="live-result">{s.ended.result}</span>{/if}

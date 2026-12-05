@@ -1,6 +1,6 @@
 import { Chess, type Move, type Square } from 'chess.js';
 import * as api from './api/http';
-import type { GameState, Opponent } from './api/http';
+import type { Color, GameState, Opponent } from './api/http';
 
 /**
  * 'finished' is a server-decided ending the FEN alone cannot express (F-11):
@@ -10,6 +10,17 @@ import type { GameState, Opponent } from './api/http';
  */
 export type Status = 'playing' | 'checkmate' | 'stalemate' | 'draw' | 'finished';
 export type Mode = 'demo' | 'live';
+
+interface StartRequest {
+  color: Color;
+  opponent: Opponent;
+  strength: string;
+}
+
+/** A failed live-game start. Kept until a retry/new game, never auto-dismissed. */
+export interface StartFailure extends StartRequest {
+  message: string;
+}
 
 const VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 
@@ -27,7 +38,15 @@ export class GameStore {
   private engine: Chess = new Chess();
   private demoTimer: ReturnType<typeof setTimeout> | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastLive: { color: 'white' | 'black'; opponent: Opponent; strength: string } | null = null;
+  private lastLive: StartRequest | null = null;
+
+  /** Frozen identity of the current game (dropdown changes must not relabel it). */
+  opponent = $state<Opponent>('fool');
+  strength = $state('curious');
+  /** False until a game is actually created (live or local demo). */
+  gameStarted = $state(false);
+  /** Persistent start failure; `notice` remains the transient in-game channel. */
+  startError = $state<StartFailure | null>(null);
 
   fen = $state(new Chess().fen());
   lastMove = $state<{ from: string; to: string } | null>(null);
@@ -46,6 +65,8 @@ export class GameStore {
   mode = $state<Mode>('demo');
   backendUp = $state<boolean | null>(null);
   gameId = $state<string | null>(null);
+  /** Capability token for this game's mutations (never persisted to disk). */
+  playToken = $state<string | null>(null);
   notice = $state<string | null>(null);
   /** The color the human plays in this game (flip() may change `orientation` only). */
   playColor = $state<'white' | 'black'>('white');
@@ -122,6 +143,11 @@ export class GameStore {
       const mv = this.engine.move({ from, to, promotion });
       if (!mv) return false;
       this.afterMove();
+      if (!this.gameStarted) {
+        // The board is a local demo until a live game is created.
+        this.gameStarted = true;
+        this.opponent = 'fool';
+      }
       this.scheduleDemo();
       return true;
     } catch {
@@ -153,16 +179,21 @@ export class GameStore {
     if (!this.over && this.turn === this.engineColor) this.scheduleDemo();
   }
 
-  /** Start a game: live backend when reachable, demo fallback when not. */
-  async startGame(color: 'white' | 'black', opponent: Opponent, strength: string): Promise<void> {
-    this.cancelDemo();
-    this.lastLive = { color, opponent, strength };
+  /** Only NetworkError may fall back to the local demo. */
+  async startGame(color: Color, opponent: Opponent, strength: string): Promise<void> {
+    this.startError = null;
     try {
       const created = await api.newGame(color, opponent, strength);
       const snap = await api.getState(created.game_id);
+      this.cancelDemo();
+      this.lastLive = { color, opponent, strength };
       this.mode = 'live';
       this.backendUp = true;
       this.gameId = created.game_id;
+      this.playToken = created.play_token ?? null;
+      this.opponent = opponent;
+      this.strength = strength;
+      this.gameStarted = true;
       this.playColor = created.orientation;
       this.orientation = created.orientation;
       this.resigned = false;
@@ -171,21 +202,48 @@ export class GameStore {
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
-      this.backendUp = err instanceof api.ApiError;
-      this.mode = 'demo';
-      this.gameId = null;
-      this.newGame(color);
-      this.setNotice(err instanceof api.ApiError ? `BACKEND ERROR · ${err.message}` : 'OFFLINE · DEMO MODE');
+      if (err instanceof api.NetworkError) {
+        this.backendUp = false;
+        this.startLocal(color, 'fool', strength);
+        this.setNotice('OFFLINE · DEMO MODE');
+        return;
+      }
+      if (err instanceof api.ApiError) this.backendUp = true;
+      this.startError = {
+        color,
+        opponent,
+        strength,
+        message: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
-  newGame(color: 'white' | 'black' = this.playColor): void {
+  newGame(color: Color = this.playColor): void {
     if (this.mode === 'live' && this.lastLive) {
       void this.startGame(this.lastLive.color, this.lastLive.opponent, this.lastLive.strength);
       return;
     }
+    this.startLocal(color, 'fool', this.strength);
+  }
+
+  /** Re-run the exact failed start, even if the setup dropdowns have moved on. */
+  async retryStart(): Promise<void> {
+    const failure = this.startError;
+    if (!failure) return;
+    await this.startGame(failure.color, failure.opponent, failure.strength);
+  }
+
+  /** Create a local-demo game and freeze its honest identity (the demo is Fool). */
+  private startLocal(color: Color, opponent: Opponent, strength: string): void {
     this.cancelDemo();
     this.engine = new Chess();
+    this.mode = 'demo';
+    this.gameId = null;
+    this.playToken = null;
+    this.gameStarted = true;
+    this.opponent = opponent;
+    this.strength = strength;
+    this.startError = null;
     this.resigned = false;
     this.endReason = null;
     this.snapWinner = null;
@@ -275,7 +333,7 @@ export class GameStore {
     if (this.turn !== (this.playColor === 'white' ? 'w' : 'b')) return false;
     this.thinking = true;
     try {
-      const snap = await api.move(this.gameId, from, to, promotion);
+      const snap = await api.move(this.gameId, from, to, promotion, this.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
       return true;
@@ -326,7 +384,7 @@ export class GameStore {
   private async liveUndo(): Promise<void> {
     if (!this.gameId || this.thinking) return;
     try {
-      const snap = await api.undo(this.gameId); // 200 = take-back accepted
+      const snap = await api.undo(this.gameId, this.playToken); // 200 = take-back accepted
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
@@ -348,7 +406,7 @@ export class GameStore {
     this.resigned = true;
     this.thinking = false;
     try {
-      const snap = await api.resign(this.gameId);
+      const snap = await api.resign(this.gameId, this.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
