@@ -11,6 +11,16 @@ import type { Color, GameState, Opponent } from '../api/http';
 export type Status = 'playing' | 'checkmate' | 'stalemate' | 'draw' | 'finished';
 export type Mode = 'demo' | 'live';
 
+export interface StartRequest {
+  color: Color;
+  opponent: Opponent;
+  strength: string;
+}
+
+export interface StartFailure extends StartRequest {
+  message: string;
+}
+
 const VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 
 export interface GameSnapshot {
@@ -35,6 +45,12 @@ export interface GameSnapshot {
   endReason: string | null;
   /** Server-authoritative winner, normalized. Legacy snapshots leave it null. */
   snapWinner: 'w' | 'b' | 'draw' | null;
+  /** Frozen identity of the active game (dropdown changes must not relabel it). */
+  opponent: Opponent;
+  strength: string;
+  gameStarted: boolean;
+  /** Persistent start failure; retry uses this exact config. */
+  startError: StartFailure | null;
 }
 
 /**
@@ -72,6 +88,10 @@ class GameStore {
     playColor: 'white',
     endReason: null,
     snapWinner: null,
+    opponent: 'fool',
+    strength: 'curious',
+    gameStarted: false,
+    startError: null,
   };
 
   // ---- external store plumbing -------------------------------------------
@@ -152,6 +172,9 @@ class GameStore {
       const mv = this.engine.move({ from, to, promotion });
       if (!mv) return false;
       this.afterMove();
+      if (!this.state.gameStarted) {
+        this.set({ gameStarted: true, opponent: 'fool' });
+      }
       this.scheduleDemo();
       return true;
     } catch {
@@ -180,13 +203,14 @@ class GameStore {
     if (!this.over && this.state.turn === this.engineColor) this.scheduleDemo();
   }
 
-  /** Start a game: live backend when reachable, demo fallback when not. */
+  /** Start a game: live backend when reachable, demo only for network failure. */
   async startGame(color: Color, opponent: Opponent, strength: string): Promise<void> {
-    this.cancelDemo();
-    this.lastLive = { color, opponent, strength };
+    this.set({ startError: null });
     try {
       const created = await api.newGame(color, opponent, strength);
       const snap = await api.getState(created.game_id);
+      this.cancelDemo();
+      this.lastLive = { color, opponent, strength };
       this.set({
         mode: 'live',
         backendUp: true,
@@ -196,28 +220,48 @@ class GameStore {
         resigned: false,
         endReason: null,
         snapWinner: null,
+        opponent,
+        strength,
+        gameStarted: true,
+        startError: null,
       });
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
+      if (err instanceof api.NetworkError) {
+        this.set({ backendUp: false });
+        this.startLocal(color, 'fool', strength);
+        this.setNotice('OFFLINE · DEMO MODE');
+        return;
+      }
       this.set({
-        backendUp: err instanceof api.ApiError,
-        mode: 'demo',
-        gameId: null,
+        backendUp: err instanceof api.ApiError ? true : this.state.backendUp,
+        startError: {
+          color,
+          opponent,
+          strength,
+          message: err instanceof Error ? err.message : String(err),
+        },
       });
-      this.newGame(color);
-      this.setNotice(err instanceof api.ApiError ? `BACKEND ERROR · ${err.message}` : 'OFFLINE · DEMO MODE');
     }
   }
 
-  newGame(color: Color = this.state.playColor): void {
-    if (this.state.mode === 'live' && this.lastLive) {
-      void this.startGame(this.lastLive.color, this.lastLive.opponent, this.lastLive.strength);
-      return;
-    }
+  async retryStart(): Promise<void> {
+    const failure = this.state.startError;
+    if (!failure) return;
+    await this.startGame(failure.color, failure.opponent, failure.strength);
+  }
+
+  private startLocal(color: Color, opponent: Opponent, strength: string): void {
     this.cancelDemo();
     this.engine = new Chess();
     this.set({
+      mode: 'demo',
+      gameId: null,
+      gameStarted: true,
+      opponent,
+      strength,
+      startError: null,
       resigned: false,
       endReason: null,
       snapWinner: null,
@@ -226,6 +270,14 @@ class GameStore {
     });
     this.afterMove();
     if (color === 'black') this.scheduleDemo();
+  }
+
+  newGame(color: Color = this.state.playColor): void {
+    if (this.state.mode === 'live' && this.lastLive) {
+      void this.startGame(this.lastLive.color, this.lastLive.opponent, this.lastLive.strength);
+      return;
+    }
+    this.startLocal(color, 'fool', this.state.strength);
   }
 
   flip(): void {
