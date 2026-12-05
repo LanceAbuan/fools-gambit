@@ -25,7 +25,9 @@
 //! inside a wave apply virtual loss (pending visits + pessimistic effective
 //! Q) so concurrent paths diverge; leaves of a wave are evaluated in ONE
 //! evaluator call per wave — the pattern C3's python callback will drive
-//! (mirroring how `BatchNNEvaluator` aggregates). `batch_size = 1` reduces to
+//! (mirroring how `BatchNNEvaluator` aggregates). A leaf selected twice in one
+//! wave is evaluated once and both in-flight paths are backed up; an already
+//! expanded node is never expanded again. `batch_size = 1` reduces to
 //! python-sequential semantics exactly, which is the C6 deterministic parity
 //! mode. Threaded execution of a wave (the tree work itself is GIL-free and
 //! arena-partitioned) lands with C3/WP-H.
@@ -395,34 +397,52 @@ pub fn search(
     cfg: &SearchConfig,
     evaluator: &mut dyn Evaluator,
 ) -> SearchResult {
+    search_impl(root, history, cfg, evaluator).0
+}
+
+/// Search implementation returning the final arena as well, so tests can pin
+/// structural invariants (one child list per expanded node) that the public
+/// visit-count contract cannot see.
+fn search_impl(
+    root: &Position,
+    history: &GameHistory,
+    cfg: &SearchConfig,
+    evaluator: &mut dyn Evaluator,
+) -> (SearchResult, Tree) {
     let zeros = || vec![0f32; POLICY_MOVES];
     let legal_pairs = root.legal_moves_python_order();
     let plain: Vec<chess::ChessMove> = legal_pairs.iter().map(|(_, m)| *m).collect();
+    let mut tree = Tree::new();
 
     if plain.is_empty() {
-        return SearchResult {
-            visit_counts: zeros(),
-            visit_counts_raw: zeros(),
-            root_value: terminal_value(root),
-            chosen_move: None,
-            visited_root: false,
-        };
+        return (
+            SearchResult {
+                visit_counts: zeros(),
+                visit_counts_raw: zeros(),
+                root_value: terminal_value(root),
+                chosen_move: None,
+                visited_root: false,
+            },
+            tree,
+        );
     }
 
-    let mut tree = Tree::new();
     let mut seq = Seq::new(history);
     seq.push_path(root, history.root_move);
 
     // Root expansion (python `_evaluate_and_expand(root, add_root_noise=True)`).
     if is_game_over_claim(&seq, root, &plain) {
         let tv = terminal_value(root);
-        return SearchResult {
-            visit_counts: zeros(),
-            visit_counts_raw: zeros(),
-            root_value: tv,
-            chosen_move: None,
-            visited_root: false,
-        };
+        return (
+            SearchResult {
+                visit_counts: zeros(),
+                visit_counts_raw: zeros(),
+                root_value: tv,
+                chosen_move: None,
+                visited_root: false,
+            },
+            tree,
+        );
     }
     let root_path = seq.full_path();
     let (logits, values) =
@@ -442,13 +462,16 @@ pub fn search(
     if plain.len() == 1 {
         let mut counts = zeros();
         counts[legal_pairs[0].0] = cfg.num_simulations as f32;
-        return SearchResult {
-            visit_counts: counts.clone(),
-            visit_counts_raw: counts,
-            root_value: tree.node(tree.root()).value_mean(),
-            chosen_move: Some(plain[0]),
-            visited_root: true,
-        };
+        return (
+            SearchResult {
+                visit_counts: counts.clone(),
+                visit_counts_raw: counts,
+                root_value: tree.node(tree.root()).value_mean(),
+                chosen_move: Some(plain[0]),
+                visited_root: true,
+            },
+            tree,
+        );
     }
 
     // Simulations in waves.
@@ -456,8 +479,8 @@ pub fn search(
     let batch = cfg.batch_size.max(1);
     while remaining > 0 {
         let wave = (remaining as usize).min(batch);
-        // (path, leaf position, node) per in-wave leaf; terminals are backed
-        // up immediately.
+        // (path, leaf position, node, history path) per in-wave leaf;
+        // terminals are backed up immediately.
         let mut wave_leaves: Vec<(Vec<u32>, Position, u32, Vec<Position>)> =
             Vec::with_capacity(wave);
         for _ in 0..wave {
@@ -490,11 +513,19 @@ pub fn search(
             if n.terminal {
                 let v = n.terminal_value;
                 tree.backup(&path, v);
-            } else if wave_leaves.iter().any(|(_, _, id, _)| *id == node) {
+            } else if let Some(queued_idx) = wave_leaves
+                .iter()
+                .position(|(_, _, id, _)| *id == node)
+            {
                 // Selected twice within one wave (virtual loss did not fully
-                // deter it): python-sequential semantics expand immediately —
-                // do the single eval inline.
+                // deter it). Remove the queued entry so the batch phase cannot
+                // evaluate/expand it again, evaluate this leaf once now, and
+                // settle BOTH in-flight paths — each selection applied its own
+                // virtual loss and must be balanced by a backup.
+                let (queued_path, _, queued_node, _) = wave_leaves.remove(queued_idx);
+                debug_assert_eq!(queued_node, node);
                 let value = expand_leaf(&mut tree, node, &pos, cfg, evaluator);
+                tree.backup(&queued_path, value);
                 tree.backup(&path, value);
             } else if is_game_over_claim(&seq, &pos, &pos.legal_moves()) {
                 let tv = terminal_value(&pos);
@@ -575,13 +606,14 @@ pub fn search(
         }
     }
 
-    SearchResult {
+    let result = SearchResult {
         visit_counts: counts,
         visit_counts_raw: raw_counts,
         root_value: tree.node(tree.root()).value_mean(),
         chosen_move: best.map(|(_, mv)| mv),
         visited_root: true,
-    }
+    };
+    (result, tree)
 }
 
 /// PUCT child selection (python `_select_child`), over effective (virtual
@@ -675,6 +707,10 @@ fn expand_leaf_with_logits(
 
 /// Create children for `node` from its legal moves (python-chess order) with
 /// softmax priors over the legal logits, optionally mixed with root noise.
+///
+/// Idempotent: an already-expanded node keeps its existing child list. The
+/// wave collision path removes its queued entry before expanding, but this
+/// guard keeps any stale/duplicate queued entry from cloning the subtree.
 fn expand(
     tree: &mut Tree,
     node: u32,
@@ -683,6 +719,9 @@ fn expand(
     noise: Option<&[f64]>,
     cfg: &SearchConfig,
 ) {
+    if tree.node(node).expanded {
+        return;
+    }
     let raw: Vec<f64> = legal_pairs.iter().map(|(idx, _)| logits[*idx] as f64).collect();
     let max = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let exps: Vec<f64> = raw.iter().map(|r| (r - max).exp()).collect();
@@ -754,6 +793,9 @@ mod tests {
     const MATE_IN_1: &str = "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1";
     const MATED: &str = "3R2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1";
     const SINGLE_MOVE: &str = "7k/5K2/8/8/8/8/8/6R1 b - - 0 1";
+    /// Black to move with exactly two legal king moves (Kg8 / Kh7); the white
+    /// rook keeps the position non-terminal, so a 3-wide wave must collide.
+    const TWO_MOVES: &str = "7k/8/5K2/8/8/8/8/R7 b - - 0 1";
 
     /// Uniform priors, constant value: the deterministic test double.
     struct StubEvaluator {
@@ -775,6 +817,27 @@ mod tests {
             (
                 vec![0.0f32; batch.len() * POLICY_MOVES],
                 vec![self.value; batch.len()],
+            )
+        }
+    }
+
+    /// Records the exact evaluator-call shape and positions, so a wave test can
+    /// prove a collided leaf is neither re-evaluated nor expanded twice.
+    #[derive(Default)]
+    struct RecordingEvaluator {
+        calls: usize,
+        batch_sizes: Vec<usize>,
+        positions: Vec<String>,
+    }
+
+    impl Evaluator for RecordingEvaluator {
+        fn evaluate(&mut self, batch: &[Position]) -> (Vec<f32>, Vec<f32>) {
+            self.calls += 1;
+            self.batch_sizes.push(batch.len());
+            self.positions.extend(batch.iter().map(|p| p.to_fen()));
+            (
+                vec![0.0f32; batch.len() * POLICY_MOVES],
+                vec![0.0f32; batch.len()],
             )
         }
     }
@@ -910,6 +973,85 @@ mod tests {
         );
         assert!(result.visited_root);
         assert_eq!(ev.calls, 5); // root eval + 4 single-leaf waves
+    }
+
+    #[test]
+    fn wave_collision_expands_once_and_backs_up_both_paths() {
+        let root = Position::from_fen(TWO_MOVES).expect("valid test fen");
+        let cfg = SearchConfig {
+            num_simulations: 3,
+            batch_size: 3,
+            root_noise: false,
+            ..SearchConfig::default()
+        };
+        let mut ev = RecordingEvaluator::default();
+        let (result, tree) = search_impl(&root, &GameHistory::empty(), &cfg, &mut ev);
+
+        assert!(result.visited_root);
+        assert_eq!(result.visit_counts.iter().sum::<f32>(), 3.0);
+
+        // Root eval, one inline eval for the collided leaf, then one residual
+        // wave batch. The old code queued the collided leaf as well, so its
+        // final batch had two rows and evaluated that leaf a second time.
+        assert_eq!(ev.calls, 3);
+        assert_eq!(ev.batch_sizes, vec![1, 1, 1]);
+        assert_eq!(ev.positions.len(), 3, "each selected leaf is evaluated once");
+        let mut unique = ev.positions.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 3, "no leaf may appear in two eval rows");
+
+        let root_idx = tree.root();
+        let root_children = tree.node(root_idx).children.clone();
+        assert_eq!(root_children.len(), 2);
+        assert_eq!(tree.node(root_idx).visit_count, 3);
+        assert_eq!(tree.node(root_idx).pending, 0);
+
+        let mut expected_nodes = 1 + root_children.len();
+        for (i, &child) in root_children.iter().enumerate() {
+            let node = tree.node(child);
+            assert!(node.expanded, "root child {i} must be expanded");
+            let child_pos = root.make(node.mv.expect("root child has a move"));
+            let expected_children = child_pos.legal_moves_python_order().len();
+            assert_eq!(
+                node.children.len(),
+                expected_children,
+                "root child {i} must have exactly one child per legal move"
+            );
+            expected_nodes += expected_children;
+        }
+        assert_eq!(tree.len(), expected_nodes, "no duplicated subtree");
+
+        // Selection order on this position is first child, second child, first
+        // child again. The collision must back up both first-child paths and
+        // clear both virtual-loss pendings; the second child is backed up once.
+        let first = tree.node(root_children[0]);
+        assert_eq!(first.visit_count, 2);
+        assert_eq!(first.pending, 0);
+        let second = tree.node(root_children[1]);
+        assert_eq!(second.visit_count, 1);
+        assert_eq!(second.pending, 0);
+    }
+
+    #[test]
+    fn expand_already_expanded_node_is_noop() {
+        let pos = Position::from_fen(TWO_MOVES).expect("valid test fen");
+        let legal = pos.legal_moves_python_order();
+        let logits = vec![0.0f32; POLICY_MOVES];
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new();
+        let root = tree.root();
+
+        expand(&mut tree, root, &legal, &logits, None, &cfg);
+        let children = tree.node(root).children.clone();
+        let node_count = tree.len();
+        assert_eq!(children.len(), legal.len());
+
+        // Defensive guard: a stale/duplicate expansion request must not append
+        // a second copy of the child list.
+        expand(&mut tree, root, &legal, &logits, None, &cfg);
+        assert_eq!(tree.node(root).children, children);
+        assert_eq!(tree.len(), node_count);
     }
 
     #[test]
