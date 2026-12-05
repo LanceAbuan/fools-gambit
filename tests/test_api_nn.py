@@ -7,9 +7,11 @@ device-agnostic (cuda when available, else cpu).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import chess
@@ -175,3 +177,23 @@ def test_resolve_prefers_newest_pointer(tmp_path: Path, monkeypatch: pytest.Monk
     assert newest is not None
     assert newest[0].parent.name == "finetune"
     assert newest[1] > older[1]
+
+def test_shutdown_does_not_delete_frozen_champion_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Champion is a frozen dataclass: shutdown drops the snapshot, not fields."""
+    server = model_server.ModelServer()
+    server._champion = model_server.Champion(
+        model=object(),
+        evaluator=object(),
+        device=SimpleNamespace(type="cpu"),
+        tag="frozen-test",
+        elo=800.0,
+        regime="scratch",
+        mtime=0.0,
+    )
+    with caplog.at_level(logging.INFO, logger="server.model_server"):
+        server.shutdown()
+    assert server.loaded is None
+    assert "champion model released" in caplog.text
+    assert "champion cleanup failed" not in caplog.text

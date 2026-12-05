@@ -221,3 +221,24 @@ def test_undo_abandoned_game_conflicts(client, monkeypatch: pytest.MonkeyPatch):
     row = _row(gid)
     assert row["status"] == "finished"
     assert row["winner"] == "black"
+
+def test_claimable_threefold_draw_finishes_without_assert(client):
+    """A claimable repetition is a finished draw, not an outcome() assert crash.
+
+    is_game_over(claim_draw=True) is True as soon as the side to move may claim
+    threefold, while board.outcome() without claim_draw is None for that state;
+    _finish_if_over must use the same claim_draw semantics for both calls.
+    """
+    gid = client.post("/api/play/new", json={"color": "white", "opponent": "fool"}).json()["game_id"]
+    session = engine.get_session(gid)
+    for raw in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:  # back to the start, twice
+        engine._push(session, chess.Move.from_uci(raw))
+    assert session.board.can_claim_draw()  # precondition the old code crashed on
+    engine._finish_if_over(session)
+    assert session.status == "finished"
+    assert session.winner == "draw"
+    assert session.reason == "threefold_repetition"
+    snap = client.get(f"/api/play/{gid}").json()
+    assert snap["status"] == "finished"
+    assert snap["winner"] == "draw"
+    assert snap["reason"] == "threefold_repetition"

@@ -393,3 +393,22 @@ def test_restore_layer_self_migrates_legacy_db(tmp_path: Path, monkeypatch: pyte
         assert "strength" in {str(r[1]) for r in conn.execute("PRAGMA table_info(games)")}
     db.reset_for_tests()
     engine.reset_for_tests()
+
+def test_lazy_restore_evicts_finished_sessions_before_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The bounded session cache evicts by status: finished games go first."""
+    with _boot(tmp_path, monkeypatch, "evict.db") as client:
+        keep = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+        done = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+        assert client.post(f"/api/play/{done}/resign").status_code == 200
+        evict_me = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+
+        # Force the lazy-restore path for a third session over a tiny cap.
+        with engine._lock:
+            engine._sessions.pop(evict_me)
+        monkeypatch.setattr(engine, "MAX_CACHED_SESSIONS", 2)
+
+        assert client.get(f"/api/play/{evict_me}").status_code == 200
+        assert set(engine._sessions) == {keep, evict_me}
+        assert done not in engine._sessions  # the finished cache entry was evicted
