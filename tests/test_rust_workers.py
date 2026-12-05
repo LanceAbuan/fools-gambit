@@ -255,6 +255,28 @@ def test_prune_processed_keeps_recent_and_newest(tmp_path):
     assert len(list(processed.glob("game-*.jsonl"))) == 2
 
 
+def test_prune_processed_enforces_byte_cap_even_for_recent(tmp_path):
+    """TRN-008: a byte ceiling can reach files inside the count/age windows."""
+    import os
+
+    from training.rust_workers import prune_processed_games
+
+    processed = tmp_path / "inbox" / "processed"
+    processed.mkdir(parents=True)
+    base = time.time() - 60
+    for i in range(5):
+        path = processed / f"game-w0-{i}-h.jsonl"
+        path.write_text("0123456789", encoding="utf-8")
+        os.utime(path, (base + i, base + i))
+
+    # 5 x 10 bytes = 50 bytes; cap 25 -> keep only the newest two (20 bytes),
+    # even though keep=5 and every file is recent.
+    assert prune_processed_games(tmp_path, keep=5, keep_hours=48.0, max_bytes=25) == 3
+    remaining = sorted(processed.glob("game-*.jsonl"))
+    assert len(remaining) == 2
+    assert [p.name for p in remaining] == ["game-w0-3-h.jsonl", "game-w0-4-h.jsonl"]
+
+
 def test_collect_claims_and_quarantines(tmp_path):
     write_game_record(tmp_path, _fake_record(weight_version=1))
     time.sleep(0.02)  # distinct mtimes -> deterministic drain order

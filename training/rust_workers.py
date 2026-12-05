@@ -389,44 +389,62 @@ def prune_processed_games(
     spool_dir: Path | str,
     keep: int = 20_000,
     keep_hours: float = 48.0,
+    max_bytes: int = 100_000_000_000,
 ) -> int:
     """Bound the disk footprint of ``inbox/processed`` (retention).
 
     Claimed games are kept only for replay/debugging, but at GPU-speed self-play
     (~500 games/hr x ~5 MB) an unpruned archive grows ~60 GB/day. Keep the newest
     ``keep`` files OR anything younger than ``keep_hours``, whichever is more
-    generous, and delete the rest. Runs are idempotent and cheap (a single
-    directory scan) so the drain can call it every iteration.
+    generous, and delete the rest.
+
+    TRN-008 adds a hard byte ceiling. Count/time retention alone can still fill
+    the system drive when every file is recent (the 2026-12 audit found a
+    ~123 GB processed tree). When ``max_bytes > 0`` is exceeded, the oldest
+    files are removed even if they are inside the count/time windows. The
+    policy is oldest-first so a recent file does not protect older files, and
+    it never touches ``claimed/`` or ``rejected/``.
     """
     processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
     if not processed.is_dir():
         return 0
     files = [(p, p.stat().st_mtime, p.stat().st_size) for p in processed.glob("game-*.jsonl")]
-    if len(files) <= keep:
+    if not files:
+        return 0
+    total_bytes = sum(size for _, _, size in files)
+    byte_cap = max_bytes if max_bytes > 0 else None
+    if len(files) <= keep and (byte_cap is None or total_bytes <= byte_cap):
         return 0
     cutoff = time.time() - keep_hours * 3600.0
-    # newest-first: everything beyond the ``keep`` window is a candidate, but
-    # recent files are protected regardless of count.
-    files.sort(key=lambda item: item[1], reverse=True)
+    # Oldest-first: recent files must not protect older ones, and a byte-cap
+    # overflow must be able to reach the protected newest-count window too.
+    files.sort(key=lambda item: item[1])
     removed = 0
     freed = 0
-    for path, mtime, size in files[keep:]:
-        if mtime >= cutoff:
-            # `continue`, not `break`: files are newest-first, so a recent file
-            # does not mean every older one is recent too. `break` made the
-            # retention a no-op whenever >`keep` files sat inside the window,
-            # i.e. exactly when the disk was filling.
+    remaining = len(files)
+    for index, (path, mtime, size) in enumerate(files):
+        over_count = remaining > keep
+        over_bytes = byte_cap is not None and total_bytes > byte_cap
+        if not over_count and not over_bytes:
+            break
+        protected_by_count = index >= len(files) - keep
+        if protected_by_count and not over_bytes:
+            continue
+        if mtime >= cutoff and not over_bytes:
             continue
         with contextlib.suppress(OSError):
             path.unlink()
             removed += 1
             freed += size
+            remaining -= 1
+            total_bytes -= size
     if removed:
         log.info(
-            "[RUST-SPOOL] pruned %d processed games (%.1f GB), kept %d",
+            "[RUST-SPOOL] pruned %d processed games (%.1f GB), kept %d / %.1f GB",
             removed,
             freed / 1e9,
-            keep,
+            remaining,
+            total_bytes / 1e9,
         )
     return removed
 
