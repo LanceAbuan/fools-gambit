@@ -128,6 +128,13 @@ class TestArena:
         assert match.games == 4
         assert match.wins + match.draws + match.losses == 4
 
+    def test_match_reports_progress_per_game(self):
+        """OPS-001: the watchdog heartbeat callback fires once per game."""
+        seen: list[tuple[int, int]] = []
+        arena = Arena(self._stub(0.0), self._stub(0.0), ArenaConfig(games=4, num_simulations=2, max_plies=4))
+        arena.match("cand", "champ", on_progress=lambda done, total: seen.append((done, total)))
+        assert seen == [(1, 4), (2, 4), (3, 4), (4, 4)]
+
     def test_stronger_candidate_wins_the_match(self):
         """A value-biased candidate vs a passive champion: structural correctness.
 
