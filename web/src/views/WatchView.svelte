@@ -169,6 +169,7 @@
   interface LiveSlot {
     key: string; // `${run_id}:${game}` — run-scoped identity
     game: number;
+    cell: number; // stable, collision-free grid cell
     fen: string;
     ply: number;
     lastUci: string | null;
@@ -287,6 +288,30 @@
     return () => window.removeEventListener('resize', onResize);
   });
 
+  /**
+   * Stable cell for a newly seen game. Starts at the nominal modulo cell and
+   * probes forward, so two concurrent games can never share a cell even when
+   * run-unique ids span more than one grid width (64 games/iteration at
+   * parallel_games=32). Overflow past the nominal grid beats hiding a game.
+   */
+  function assignCell(game: number): number {
+    const size = Math.max(1, gridSize);
+    const home = ((game % size) + size) % size;
+    const used = new Set<number>();
+    for (const s of Object.values(liveSlots)) used.add(s.cell);
+    let cell = home;
+    while (used.has(cell)) {
+      cell += 1;
+      if (cell >= size) cell = 0;
+      if (cell === home) break; // every nominal cell is taken
+    }
+    if (used.has(cell)) {
+      cell = size;
+      while (used.has(cell)) cell += 1;
+    }
+    return cell;
+  }
+
   /** UCI → SAN via the position the move was played from. The first move seen
    *  for a late-joined game has no known pre-move position — it stays UCI. */
   function sanFor(prevFen: string | null, ply: number, uci: string): string | null {
@@ -321,6 +346,7 @@
     liveSlots[key] = {
       key,
       game,
+      cell: prev ? prev.cell : assignCell(game),
       fen,
       ply,
       lastUci: uci || null,
@@ -361,6 +387,9 @@
     const game = p.game;
     if (typeof game !== 'number' || !Number.isInteger(game)) return;
     adoptRun(runId);
+    // Slot lookup is run-scoped: once a run is known, a terminal frame with no
+    // run_id cannot be attributed safely (the server must send it on game_end).
+    if (runId === null && activeRunId !== null) return;
     const key = slotKey(runId ?? activeRunId, game);
     const slot = liveSlots[key];
     if (!slot) return; // never saw this game — nothing to mark
@@ -498,19 +527,11 @@
     return { from: uci.slice(0, 2), to: uci.slice(2, 4) };
   }
 
-  // Cell model (FS-6c correction): cell c is occupied by the game with the
-  // most recent frame among those with `game % gridSize === c` — newest-fen-
-  // wins per CELL resolves any overlap between iteration blocks. Cells render
-  // in cell-index order; only occupied cells render.
-  const liveList = $derived.by(() => {
-    const byCell = new Map<number, LiveSlot>();
-    for (const s of Object.values(liveSlots)) {
-      const cell = ((s.game % gridSize) + gridSize) % gridSize;
-      const cur = byCell.get(cell);
-      if (!cur || s.updated > cur.updated) byCell.set(cell, s);
-    }
-    return [...byCell.entries()].sort((a, b) => a[0] - b[0]).map(([, s]) => s);
-  });
+  // Cells are assigned collision-free at first sight (see assignCell), so the
+  // wall renders every known game; no newest-wins grouping can hide one.
+  const liveList = $derived.by(() =>
+    Object.values(liveSlots).sort((a, b) => a.cell - b.cell || a.game - b.game),
+  );
   // Honest chip: real count of games in progress (may exceed visible cells
   // during a rare iteration overlap — the tooltip explains the count).
   const liveInPlay = $derived(Object.values(liveSlots).filter((s) => s.ended === null).length);
