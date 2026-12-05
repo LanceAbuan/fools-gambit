@@ -401,6 +401,18 @@ async def opening_reply_snapshot(session: Session) -> PersistenceSnapshot:
         return session.persistence_snapshot()
 
 
+async def discard_session(session: Session) -> None:
+    """Remove a partially initialized session after a failed creation.
+
+    Stops any UCI process that may have been started for the opening reply,
+    then drops the session so it cannot consume admission slots or appear in
+    the lobby.
+    """
+    await stockfish.stop(session)
+    with _lock:
+        _sessions.pop(session.id, None)
+
+
 async def capture_persistence_snapshot(session: Session) -> PersistenceSnapshot:
     """Capture the current durable state without mutating the game."""
     async with session.lock:
