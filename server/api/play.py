@@ -68,6 +68,7 @@ async def new_game(body: NewGameIn, response: Response) -> dict:
     try:
         session = engine.create_game(body.color, body.opponent, body.strength)
         persisted = await engine.opening_reply_snapshot(session)
+        await _persist(persisted)
     except engine.GameError as exc:
         if session is not None:
             await engine.discard_session(session)
@@ -76,7 +77,6 @@ async def new_game(body: NewGameIn, response: Response) -> dict:
         if session is not None:
             await engine.discard_session(session)
         raise
-    await _persist(persisted)
     snap = persisted.state()
     await hub.send(f"game:{session.id}", "state", snap)
     await hub.send("lobby", "lobby", {"active_games": lobby_state()})

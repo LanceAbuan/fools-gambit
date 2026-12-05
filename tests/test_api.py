@@ -51,6 +51,16 @@ def test_failed_opening_reply_discards_session(client, monkeypatch):
     assert engine.all_sessions() == []
 
 
+def test_failed_initial_persist_discards_session(client, monkeypatch):
+    def boom(_snapshot):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(db, "persist_session", boom)
+    with pytest.raises(RuntimeError, match="db down"):
+        _new_game(client, color="black")
+    assert engine.all_sessions() == []
+
+
 def test_active_game_cap_rejects_new_sessions(client, monkeypatch):
     monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS", 1)
     assert _new_game(client).status_code == 200
