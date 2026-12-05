@@ -37,8 +37,9 @@ Execution order is binding until the plan is re-triaged:
 
 Additional hardening now carried by the integration branch: atomic WebSocket
 sequence allocation/enqueue, hub shutdown cleanup, per-IP/global connection
-caps, per-socket topic caps, inbound frame-size limits, and same-origin
-WebSocket admission.
+caps, per-socket topic caps, inbound frame-size limits, same-origin WebSocket
+admission, continuous trainer heartbeats with progress-gated watchdog recovery,
+and an indexable ring replay buffer.
 
 The owner has directed implementation to proceed without running project code,
 tests, builds, servers, or training on the development PC. Changes must be
