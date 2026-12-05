@@ -32,6 +32,13 @@ Execution order is binding until the plan is re-triaged:
 - #246 — Rust search, FFI, and ORT contract correctness.
 - #247 — backend lifecycle, persistence, admission, and capability tokens.
 - #248 — combined integration branch for CI validation.
+- #249 — watchdog heartbeat gating, single-instance mutex, and fleet-alert
+  consumption (depends on the trainer heartbeat in #244).
+
+Additional hardening now carried by the integration branch: atomic WebSocket
+sequence allocation/enqueue, hub shutdown cleanup, per-IP/global connection
+caps, per-socket topic caps, inbound frame-size limits, and same-origin
+WebSocket admission.
 
 The owner has directed implementation to proceed without running project code,
 tests, builds, servers, or training on the development PC. Changes must be
