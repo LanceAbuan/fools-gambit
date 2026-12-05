@@ -20,7 +20,13 @@ from server import config, db, engine, model_server
 from server.main import create_app
 
 
-def _write_champion(runs_dir: Path, tag: str = "tiny-0001", seed: int = 0, regime: str = "scratch") -> Path:
+def _write_champion(
+    runs_dir: Path,
+    tag: str = "tiny-0001",
+    seed: int = 0,
+    regime: str = "scratch",
+    elo: float | None = 800.0,
+) -> Path:
     """Save a tiny random GambitNet checkpoint + champion pointer; returns the .pt path."""
     import torch
 
@@ -50,7 +56,7 @@ def _write_champion(runs_dir: Path, tag: str = "tiny-0001", seed: int = 0, regim
             {
                 "tag": tag,
                 "checkpoint_path": str(ckpt),
-                "elo": 800.0,
+                "elo": elo,
                 "run_id": "testrun",
                 "model_config": MODEL_TINY.to_dict(),
                 "updated_at": time.time(),
@@ -86,6 +92,22 @@ def test_sims_ladder_matches_spec():
     sims = list(model_server.NN_SIMS.values())
     assert sims == sorted(sims) == [32, 96, 256]
     assert model_server.NN_SIMS["curious"] == 96
+
+
+def test_null_elo_defaults_to_base(client: TestClient, tmp_path: Path):
+    """A champion.json with `elo: null` loads at the 800 base instead of crashing."""
+    _write_champion(tmp_path / "runs", elo=None)
+    champion = model_server.current()
+    assert champion is not None
+    assert champion.elo == pytest.approx(800.0)
+
+
+def test_zero_elo_is_preserved(client: TestClient, tmp_path: Path):
+    """A real 0.0 Elo is a value, not a missing field."""
+    _write_champion(tmp_path / "runs", elo=0.0)
+    champion = model_server.current()
+    assert champion is not None
+    assert champion.elo == 0.0
 
 
 def test_no_champion_503(client: TestClient):
