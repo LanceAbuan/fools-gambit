@@ -316,6 +316,27 @@ def test_cache_short_circuits_identical_calls(client: TestClient, monkeypatch: p
     assert calls["n"] == 2
 
 
+def test_cache_key_includes_champion_identity(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    calls = {"n": 0}
+    current = {"champion": type("Champ", (), {"tag": "a", "mtime": 1.0})()}
+
+    async def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+        calls["n"] += 1
+        return {"available": True, "elapsed_ms": None}
+
+    monkeypatch.setattr(analyze, "_fool_entry", fake_fool)
+    monkeypatch.setattr(analyze.model_server, "current", lambda: current["champion"])
+    body = {"fen": START_FEN, "engines": ["fool"], "visits": 8, "multipv": 1}
+
+    assert client.post("/api/analyze", json=body).status_code == 200
+    assert client.post("/api/analyze", json=body).status_code == 200
+    assert calls["n"] == 1
+
+    current["champion"] = type("Champ", (), {"tag": "b", "mtime": 2.0})()
+    assert client.post("/api/analyze", json=body).status_code == 200
+    assert calls["n"] == 2
+
+
 def test_cache_never_stores_errors(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     calls = {"n": 0}
 

@@ -122,7 +122,7 @@ async def _run_analysis(func: Callable[..., dict[str, Any]], *args: Any) -> dict
 _SF_LOCK = threading.Lock()
 _sf_engine: chess.engine.SimpleEngine | None = None
 
-CacheKey = tuple[str, tuple[str, ...], int, int, int]
+CacheKey = tuple[str, tuple[str, ...], int, int, int, str]
 
 
 class _NoChampionError(RuntimeError):
@@ -792,7 +792,21 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     board = _parse_fen(body.fen)
     fen = board.fen()
     engines = tuple(sorted(body.engines))  # stable engine order (and cache identity)
-    cache_key: CacheKey = (fen, engines, body.visits, body.depth, body.multipv)
+    # Fool analysis depends on the loaded champion, so a promotion must not
+    # serve the previous champion's cached best moves/Elo for the TTL window.
+    champion_token = "fool=none"
+    if "fool" in engines:
+        champion = model_server.current()
+        if champion is not None:
+            champion_token = f"{champion.tag}:{champion.mtime}"
+    cache_key: CacheKey = (
+        fen,
+        engines,
+        body.visits,
+        body.depth,
+        body.multipv,
+        champion_token,
+    )
     cached = _CACHE.get(cache_key)
     if cached is not None:
         log.debug("analyze cache hit: %s", fen)
