@@ -979,8 +979,9 @@ class MCTSSearch:
     ) -> None:
         self.evaluator = evaluator
         self.config = config
-        # U1: only gumbel draws consume this generator; the PUCT path and the
-        # global-rng Dirichlet draw are untouched so seeded runs reproduce.
+        # Seeded PUCT root noise and Gumbel draws both use this generator, so
+        # parallel self-play is reproducible. Unseeded searches retain the
+        # legacy global-NumPy stream.
         self._rng = rng
 
     def search(self, board: chess.Board, num_simulations: int | None = None) -> MCTSResult:
@@ -1129,7 +1130,19 @@ class MCTSSearch:
 
         priors = probs
         if add_root_noise and len(legal_indices) > 1:
-            noise = np.random.dirichlet([self.config.dirichlet_alpha] * len(legal_indices))
+            # Seeded searches must use their own generator. The old global
+            # np.random call made parallel self-play depend on thread scheduling
+            # and broke resume reproducibility even though a per-game rng was
+            # supplied. Keep the global stream only for explicitly unseeded
+            # legacy construction.
+            if self._rng is not None:
+                noise = self._rng.dirichlet(
+                    [self.config.dirichlet_alpha] * len(legal_indices)
+                )
+            else:
+                noise = np.random.dirichlet(
+                    [self.config.dirichlet_alpha] * len(legal_indices)
+                )
             priors = (
                 (1.0 - self.config.dirichlet_epsilon) * probs
                 + self.config.dirichlet_epsilon * noise
