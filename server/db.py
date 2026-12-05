@@ -12,9 +12,18 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from . import config
+from .persistence import PersistenceSnapshot
+
+
+class _SnapshotSource(Protocol):
+    """A live session that can produce its own persistence snapshot."""
+
+    def persistence_snapshot(self) -> PersistenceSnapshot:
+        ...
+
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +74,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts
 
 _conn: sqlite3.Connection | None = None
 _lock = threading.Lock()
+# Highest snapshot version written per game in this process. Guarded by
+# ``_lock`` (the same lock as every tx) so a stale snapshot can never land
+# after a newer one has committed.
+_persist_versions: dict[str, int] = {}
 
 
 def _iso(ts: float) -> str:
@@ -94,17 +107,28 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return _conn
 
 
-def tx(operation: Callable[[sqlite3.Connection], Any]) -> Any:
-    """Run operation(conn) under the lock; commit on success, rollback on error."""
+def tx(
+    operation: Callable[[sqlite3.Connection], Any],
+    *,
+    on_commit: Callable[[Any], None] | None = None,
+) -> Any:
+    """Run operation(conn) under the lock; commit on success, rollback on error.
+
+    ``on_commit`` runs after the commit while the lock is still held, so a
+    caller can publish in-memory bookkeeping (e.g. a per-game version) in the
+    same critical section as the durable write.
+    """
     with _lock:
         conn = connect()
         try:
             result = operation(conn)
             conn.commit()
-            return result
         except Exception:
             conn.rollback()
             raise
+        if on_commit is not None:
+            on_commit(result)
+        return result
 
 
 def ping() -> bool:
@@ -117,39 +141,153 @@ def ping() -> bool:
         return False
 
 
-def persist_session(session: Any) -> None:
-    """Idempotent write-through of a live game session (header + all moves)."""
+def persisted_version(gid: str) -> int:
+    """Highest snapshot version written for ``gid`` in this process (0 if none)."""
+    with _lock:
+        return _persist_versions.get(gid, 0)
 
-    def _op(conn: sqlite3.Connection) -> None:
-        conn.execute(
-            "INSERT OR REPLACE INTO games"
-            " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-            " status, winner, reason, pgn)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                session.id,
-                session.kind,
-                _iso(session.created_at),
-                _iso(time.time()),
-                session.orientation,
-                session.opponent,
-                session.strength,
-                session.status,
-                session.winner,
-                session.reason,
-                session.pgn if session.status == "finished" else None,
-            ),
-        )
-        conn.execute("DELETE FROM moves WHERE game_id = ?", (session.id,))
+
+def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
+    """Insert or update the games row in place (never delete+replace it).
+
+    The conflict target is intentionally omitted: on the canonical schema the
+    ``id`` primary key drives the update; on legacy tables without a unique
+    ``id`` this degrades to the old insert behavior instead of raising a
+    "does not match" error. Unlike ``INSERT OR REPLACE`` this does not delete
+    the old row, so FK ``ON DELETE CASCADE`` cannot wipe move rows and the
+    rowid stays stable.
+    """
+    conn.execute(
+        "INSERT INTO games"
+        " (id, kind, created_at, updated_at, orientation, opponent, strength,"
+        " status, winner, reason, pgn)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT DO UPDATE SET"
+        " kind = excluded.kind,"
+        " created_at = excluded.created_at,"
+        " updated_at = excluded.updated_at,"
+        " orientation = excluded.orientation,"
+        " opponent = excluded.opponent,"
+        " strength = excluded.strength,"
+        " status = excluded.status,"
+        " winner = excluded.winner,"
+        " reason = excluded.reason,"
+        " pgn = excluded.pgn",
+        (
+            snap.game_id,
+            snap.kind,
+            _iso(snap.created_at),
+            _iso(snap.updated_at),
+            snap.orientation,
+            snap.opponent,
+            snap.strength,
+            snap.status,
+            snap.winner,
+            snap.reason,
+            snap.pgn,
+        ),
+    )
+
+
+def _sync_moves(
+    conn: sqlite3.Connection, gid: str, moves: tuple[tuple[str, str, str], ...]
+) -> None:
+    """Append new move rows and truncate only rows removed by undo.
+
+    In the common case the stored rows are a prefix of ``moves`` (a move) or
+    vice versa (an undo), so one count + one indexed probe decides the work.
+    A full common-prefix scan is the fallback for a diverged history.
+    """
+    stored_count = int(
+        conn.execute("SELECT COUNT(*) FROM moves WHERE game_id = ?", (gid,)).fetchone()[0]
+    )
+    probe = min(stored_count, len(moves)) - 1
+    matches = False
+    if probe >= 0:
+        row = conn.execute(
+            "SELECT san, uci, fen_after FROM moves WHERE game_id = ? AND ply = ?",
+            (gid, probe),
+        ).fetchone()
+        matches = row is not None and (
+            str(row["san"]),
+            str(row["uci"]),
+            str(row["fen_after"]),
+        ) == tuple(moves[probe])
+    elif stored_count == 0:
+        matches = True
+
+    if stored_count <= len(moves) and (stored_count == 0 or matches):
+        prefix = stored_count
+    elif stored_count > len(moves) and (not moves or matches):
+        # Undo: the stored tail is exactly the set of removed plies.
+        conn.execute("DELETE FROM moves WHERE game_id = ? AND ply >= ?", (gid, len(moves)))
+        return
+    else:
+        # Divergent history (undo followed by a different line before the
+        # next persist, or a legacy row): find the shared prefix and rewrite
+        # only the suffix.
+        stored = [
+            (str(row["san"]), str(row["uci"]), str(row["fen_after"]))
+            for row in conn.execute(
+                "SELECT san, uci, fen_after FROM moves WHERE game_id = ? ORDER BY ply", (gid,)
+            )
+        ]
+        prefix = 0
+        for existing, incoming in zip(stored, moves):
+            if existing != tuple(incoming):
+                break
+            prefix += 1
+        if prefix < stored_count:
+            conn.execute("DELETE FROM moves WHERE game_id = ? AND ply >= ?", (gid, prefix))
+
+    if prefix < len(moves):
         conn.executemany(
             "INSERT INTO moves (game_id, ply, san, uci, fen_after) VALUES (?,?,?,?,?)",
-            [
-                (session.id, ply, san, uci, fen)
-                for ply, (san, uci, fen) in enumerate(session.record())
-            ],
+            [(gid, ply, *moves[ply]) for ply in range(prefix, len(moves))],
         )
 
-    tx(_op)
+
+def persist_session(session: PersistenceSnapshot | _SnapshotSource) -> bool:
+    """Write a snapshot and reject stale writers.
+
+    Accepts the lock-captured :class:`PersistenceSnapshot` or, for backward
+    compatibility with existing callers, a live ``Session`` (captured here).
+    Returns True when the snapshot was applied. A snapshot whose version is
+    not newer than the last one committed for the game is a stale racing
+    writer (or an idempotent retry) and is skipped without touching SQLite.
+    """
+    if isinstance(session, PersistenceSnapshot):
+        snapshot = session
+    else:
+        capture = getattr(session, "persistence_snapshot", None)
+        if not callable(capture):
+            raise TypeError("persist_session expects a PersistenceSnapshot or Session")
+        snapshot = capture()
+
+    def _op(conn: sqlite3.Connection) -> bool:
+        current = _persist_versions.get(snapshot.game_id, 0)
+        if snapshot.version <= current:
+            log.info(
+                "persist: stale snapshot for %s skipped (version %d <= %d)",
+                snapshot.game_id,
+                snapshot.version,
+                current,
+            )
+            return False
+        _upsert_game(conn, snapshot)
+        _sync_moves(conn, snapshot.game_id, snapshot.moves)
+        return True
+
+    def _committed(applied: bool) -> None:
+        if applied:
+            _persist_versions[snapshot.game_id] = snapshot.version
+
+    return bool(tx(_op, on_commit=_committed))
+
+
+def persist_snapshot(snapshot: PersistenceSnapshot | _SnapshotSource) -> bool:
+    """Alias for :func:`persist_session`."""
+    return persist_session(snapshot)
 
 
 def list_games(kind: str | None, limit: int) -> list[dict[str, Any]]:
@@ -389,6 +527,7 @@ def reset_for_tests() -> None:
         if _conn is not None:
             _conn.close()
             _conn = None
+        _persist_versions.clear()
 
 
 # ---------------------------------------------------------------------------

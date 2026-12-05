@@ -37,19 +37,19 @@ def _load(gid: str) -> Session:
         raise HTTPException(status_code=404, detail=str(exc)) from None
 
 
-async def _persist(session: Session) -> None:
-    await asyncio.to_thread(db.persist_session, session)
+async def _persist(snapshot: engine.PersistenceSnapshot) -> None:
+    await asyncio.to_thread(db.persist_session, snapshot)
 
 
 @router.post("/play/new")
 async def new_game(body: NewGameIn) -> dict:
     try:
         session = engine.create_game(body.color, body.opponent, body.strength)
-        await engine.opening_reply(session)
+        persisted = await engine.opening_reply_snapshot(session)
     except engine.GameError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-    await _persist(session)
-    snap = session.snapshot()
+    await _persist(persisted)
+    snap = persisted.state()
     await hub.send(f"game:{session.id}", "state", snap)
     await hub.send("lobby", "lobby", {"active_games": lobby_state()})
     return {"game_id": session.id, "fen": snap["fen"], "orientation": session.orientation}
@@ -64,11 +64,13 @@ async def game_state(gid: str) -> dict:
 async def move(gid: str, body: MoveIn) -> dict:
     session = _load(gid)
     try:
-        await engine.player_move(session, body.from_sq, body.to_sq, body.promotion)
+        persisted = await engine.player_move_snapshot(
+            session, body.from_sq, body.to_sq, body.promotion
+        )
     except engine.GameError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-    await _persist(session)
-    snap = session.snapshot()
+    await _persist(persisted)
+    snap = persisted.state()
     await hub.send(
         f"game:{gid}",
         "position",
@@ -78,7 +80,7 @@ async def move(gid: str, body: MoveIn) -> dict:
             "move_number": (len(snap["moves"]) + 1) // 2,
         },
     )
-    if session.status == "finished":
+    if persisted.status == "finished":
         await hub.send(f"game:{gid}", "state", snap)
     return snap
 
@@ -88,13 +90,13 @@ async def undo(gid: str) -> dict:
     session = _load(gid)
     was_finished = session.status != "active"  # take-back resumes it -> lobby changes
     try:
-        await engine.undo(session)
+        persisted = await engine.undo_snapshot(session)
     except engine.GameError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-    await _persist(session)  # the cleared result state is what rehydrate trusts
-    snap = session.snapshot()
+    await _persist(persisted)  # the cleared result state is what rehydrate trusts
+    snap = persisted.state()
     await hub.send(f"game:{gid}", "state", snap)
-    if was_finished and session.status == "active":
+    if was_finished and persisted.status == "active":
         await hub.send("lobby", "lobby", {"active_games": lobby_state()})
     return snap
 
@@ -103,11 +105,11 @@ async def undo(gid: str) -> dict:
 async def resign(gid: str) -> dict:
     session = _load(gid)
     try:
-        await engine.resign(session)
+        persisted = await engine.resign_snapshot(session)
     except engine.GameError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-    await _persist(session)
-    snap = session.snapshot()
+    await _persist(persisted)
+    snap = persisted.state()
     await hub.send(f"game:{gid}", "state", snap)
     await hub.send("lobby", "lobby", {"active_games": lobby_state()})
     return snap
