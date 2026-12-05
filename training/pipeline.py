@@ -188,6 +188,9 @@ class TrainingProfile:
     # WP-H H4: worker spool directory override. None -> "<run root>/spool"
     # (per-run lineage dir; workers get the same path from the launcher).
     spool_dir: str | None = None
+    # M3: enable the Rust board/encoder fast path for this profile. Off by
+    # default so existing profiles keep their exact Python semantics.
+    use_fastpath: bool = False
     # WP-H H4: how long one iteration blocks for worker games before
     # proceeding with a shortfall (the min_examples guard skips training
     # until the buffer is viable). Not part of the resume signature.
@@ -295,6 +298,7 @@ NIGHT_V2_PROFILE = replace(
     ),
     parallel_games=32,
     sims=600,
+    use_fastpath=True,
     # GPU utilisation fix (2026-11-24): a 64-game iteration costs ~25 min of
     # fleet time but only ~11 s of GPU (96 steps x 512). 288 was tried and
     # REVERTED the same evening: with the fleet at ~600 games/hr an iteration
@@ -875,6 +879,10 @@ def run_training(
     # WP-H H5: "rust_workers" swaps the GAME SOURCE only (a spool of
     # worker-produced JSONL games); buffer/training/gates/journal are
     # backend-agnostic. With the default "python" nothing below changes.
+    if profile.use_fastpath:
+        from .fastpath import enable_fastpath
+
+        enable_fastpath()
     rust_backend = profile.selfplay_backend == "rust_workers"
     onnx_dir = paths.root / "onnx"
     spool_dir = Path(profile.spool_dir) if profile.spool_dir else paths.root / "spool"

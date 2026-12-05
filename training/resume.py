@@ -99,6 +99,7 @@ def profile_signature(profile: object) -> dict[str, object]:
         "min_examples": profile.min_examples,
         "buffer_size": profile.buffer_size,
         "parallel_games": profile.parallel_games,
+        "use_fastpath": profile.use_fastpath,
         # WP-A: the LR schedule rides in the signature as a NON-strict key —
         # a changed schedule warns (it changes optimization dynamics) but old
         # state files without the key resume silently (additive key).
