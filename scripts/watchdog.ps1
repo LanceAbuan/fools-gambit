@@ -25,6 +25,7 @@ $LogDir = Join-Path $Root 'data'
 $Log = Join-Path $LogDir 'watchdog.log'
 $HeartbeatPath = Join-Path $LogDir 'trainer_heartbeat.json'
 $WatchdogStatePath = Join-Path $LogDir 'watchdog.state.json'
+$FleetStatePath = Join-Path $LogDir 'watchdog.fleet.json'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -59,6 +60,13 @@ function Save-WatchdogState([string]$RunId, [int]$StaleObservations) {
         stale_observations = $StaleObservations
         updated_at = (Get-Date).ToString('o')
     } | ConvertTo-Json | Set-Content -Path $WatchdogStatePath -Encoding utf8
+}
+
+function Save-FleetState([int]$DegradedObservations) {
+    @{
+        degraded_observations = $DegradedObservations
+        updated_at = (Get-Date).ToString('o')
+    } | ConvertTo-Json | Set-Content -Path $FleetStatePath -Encoding utf8
 }
 
 # Single-instance guard: Task Scheduler can overlap a slow run with the next
@@ -184,14 +192,45 @@ if (Test-Path $fleetLauncher) {
     $match = Select-String -Path $fleetLauncher -Pattern '--workers\s+(\d+)' | Select-Object -First 1
     if ($match) { $expectedWorkers = [int]$match.Matches[0].Groups[1].Value }
 }
+# Consume supervisor alerts. ALERT_FLEET means a slot exhausted its restart
+# budget; surface it once, clear it, and require operator attention.
+$alertRoot = Join-Path $Root 'runs'
+if (Test-Path $alertRoot) {
+    Get-ChildItem -Path $alertRoot -Filter 'ALERT_FLEET' -Recurse -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $content = [string](Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue)
+            Write-Log ("ALERT_FLEET consumed: {0}" -f ($content.Trim()))
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+            $operatorAlert = $true
+        }
+}
+
 $workers = Get-Procs '*run_rust_workers*'
 $workerCount = (Get-Procs '*rust_worker.py*').Count
-if ($workers.Count -eq 0 -or $workerCount -lt $expectedWorkers) {
-    Write-Log ("ACTION fleet degraded (supervisors={0}, workers={1}, expected>={2}) -> restart" -f `
-        $workers.Count, $workerCount, $expectedWorkers)
-    Get-Procs '*rust_worker*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Seconds 5
-    Start-Hidden $fleetCmd
+$fleetDegraded = ($workers.Count -eq 0 -or $workerCount -lt $expectedWorkers)
+$fleetState = Read-JsonFile $FleetStatePath
+$degradedObservations = if ($fleetState -and $fleetState.degraded_observations) {
+    [int]$fleetState.degraded_observations
+}
+else { 0 }
+if ($fleetDegraded) {
+    $degradedObservations += 1
+    Save-FleetState $degradedObservations
+    if ($degradedObservations -ge 2) {
+        Write-Log ("ACTION fleet degraded (supervisors={0}, workers={1}, expected>={2}) for {3} observations -> restart" -f `
+            $workers.Count, $workerCount, $expectedWorkers, $degradedObservations)
+        Get-Procs '*rust_worker*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 5
+        Start-Hidden $fleetCmd
+        Save-FleetState 0
+    }
+    else {
+        Write-Log ("NOTE fleet degraded (supervisors={0}, workers={1}, expected>={2}); observation {3}/2 -> waiting" -f `
+            $workers.Count, $workerCount, $expectedWorkers, $degradedObservations)
+    }
+}
+elseif ($degradedObservations -ne 0) {
+    Save-FleetState 0
 }
 
 # --- 4. web server -----------------------------------------------------------
