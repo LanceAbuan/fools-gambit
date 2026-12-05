@@ -56,6 +56,8 @@ export interface MetricsSnapshot {
   regime_elo?: Record<string, number>;
   /** Checkpoint → Elo ladder (WP-C slice 1 already emits this). */
   checkpoints?: Record<string, number>;
+  /** Concurrent self-play games the trainer is configured to run. */
+  parallel_games?: number;
   /** Epoch seconds the pipeline last rewrote its metrics file (F-C dating). */
   updated_at?: number;
   /** Gate visibility (additive, post-deploy): server-declared title-match state. */
