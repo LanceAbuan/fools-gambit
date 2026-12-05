@@ -33,12 +33,14 @@ if not exist "%ROOT%\scripts\train.py" (
 )
 
 set "PYTHONPATH=%ROOT%"
+set "RUN_ID=second-light-v2"
 REM A new process must not inherit the previous run's terminal heartbeat:
-REM the watchdog uses it to distinguish "completed" from "failed to start".
-if exist "%ROOT%\data\trainer_heartbeat.json" del /q "%ROOT%\data\trainer_heartbeat.json"
+REM publish a fresh "launching" beat so the watchdog can distinguish a new
+REM start from a completed run or a process that failed before its first beat.
+"%PYTHON%" -c "import json,time,pathlib; pathlib.Path(r'%ROOT%\data\trainer_heartbeat.json').write_text(json.dumps({'ts': time.time(), 'run_id': '%RUN_ID%', 'stage': 'launching', 'iteration': 0, 'step': 0, 'games': 0}))"
 "%PYTHON%" "%ROOT%\scripts\train.py" ^
   --profile night-v2 --regime scratch ^
-  --run-id second-light-v2 --resume second-light-v2 ^
+  --run-id "%RUN_ID%" --resume "%RUN_ID%" ^
   --runs-dir "%ROOT%\runs" --data-dir "%ROOT%\data" ^
   >> "%ROOT%\data\train.out.log" 2>> "%ROOT%\data\train.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"
