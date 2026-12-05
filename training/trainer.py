@@ -145,8 +145,8 @@ class _RingBuffer:
     __slots__ = ("_data", "_len", "_start", "maxlen")
 
     def __init__(self, maxlen: int) -> None:
-        if maxlen <= 0:
-            raise ValueError("maxlen must be positive")
+        if maxlen < 0:
+            raise ValueError("maxlen must be non-negative")
         self.maxlen = int(maxlen)
         self._data: list[object | None] = [None] * self.maxlen
         self._start = 0
@@ -156,6 +156,8 @@ class _RingBuffer:
         return self._len
 
     def __iter__(self):
+        if self.maxlen == 0:
+            return
         for index in range(self._len):
             yield self._data[(self._start + index) % self.maxlen]
 
@@ -167,6 +169,8 @@ class _RingBuffer:
         return self._data[(self._start + index) % self.maxlen]
 
     def append(self, item: object) -> None:
+        if self.maxlen == 0:
+            return
         if self._len < self.maxlen:
             self._data[(self._start + self._len) % self.maxlen] = item
             self._len += 1
