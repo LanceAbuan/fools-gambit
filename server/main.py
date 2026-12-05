@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
@@ -75,9 +76,26 @@ def create_app() -> FastAPI:
     app.include_router(analyze.router, prefix="/api")
     app.include_router(ws_router)
 
-    @app.get("/api/health")
-    def health() -> dict[str, bool]:
+    @app.get("/api/health/live")
+    def health_live() -> dict[str, bool]:
+        """Process-only liveness: the event loop is answering."""
         return {"ok": True}
+
+    @app.get("/api/health/ready")
+    def health_ready() -> dict[str, object]:
+        """Dependency readiness: DB and disk are required; champion is reported."""
+        checks = {
+            "db": db.ping(),
+            "disk_free_gb": round(shutil.disk_usage(config.ROOT).free / (1024**3), 1),
+            "champion": model_server.available(),
+        }
+        ok = bool(checks["db"]) and float(checks["disk_free_gb"]) >= 1.0
+        return {"ok": ok, "checks": checks}
+
+    @app.get("/api/health")
+    def health() -> dict[str, object]:
+        """Composite health: readiness with the same shape as /api/health/ready."""
+        return health_ready()
 
     # FS-9: single-origin serving of the built web client when it exists (CORS
     # above stays for the Vite dev server). Mounted last so /api + /ws win.

@@ -38,6 +38,17 @@ def _new(client: TestClient, **overrides: Any) -> dict[str, Any]:
     return r.json()
 
 
+def test_stockfish_capacity_zero_rejected(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(stockfish, "resolve_binary", lambda: "fake-stockfish")
+    monkeypatch.setattr(engine, "MAX_STOCKFISH_SESSIONS", 0)
+    r = client.post(
+        "/api/play/new",
+        json={"color": "white", "opponent": "stockfish", "strength": "wandering"},
+    )
+    assert r.status_code == 503
+    assert "capacity" in r.json()["detail"]
+
+
 def test_strength_preset_ladder():
     """The documented mapping covers exactly the contract's strength strings, ascending."""
     assert set(stockfish.STRENGTH_PRESETS) == {"wandering", "curious", "enlightened"}

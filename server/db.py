@@ -107,6 +107,16 @@ def tx(operation: Callable[[sqlite3.Connection], Any]) -> Any:
             raise
 
 
+def ping() -> bool:
+    """Cheap DB readiness probe for health checks."""
+    try:
+        tx(lambda conn: conn.execute("SELECT 1").fetchone())
+        return True
+    except Exception:
+        log.exception("database readiness probe failed")
+        return False
+
+
 def persist_session(session: Any) -> None:
     """Idempotent write-through of a live game session (header + all moves)."""
 

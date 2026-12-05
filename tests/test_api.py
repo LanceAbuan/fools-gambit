@@ -24,7 +24,13 @@ def _new_game(client, **overrides):
 
 
 def test_health(client):
-    assert client.get("/api/health").json() == {"ok": True}
+    body = client.get("/api/health").json()
+    assert body["ok"] is True
+    assert body["checks"]["db"] is True
+    assert client.get("/api/health/live").json() == {"ok": True}
+    ready = client.get("/api/health/ready").json()
+    assert ready["ok"] is True
+    assert "champion" in ready["checks"]
 
 
 def test_new_game_shape(client):
@@ -33,6 +39,14 @@ def test_new_game_shape(client):
     body = r.json()
     assert body["orientation"] == "white"
     assert body["fen"].startswith("rnbqkbnr/pppppppp")
+
+
+def test_active_game_cap_rejects_new_sessions(client, monkeypatch):
+    monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS", 1)
+    assert _new_game(client).status_code == 200
+    r = _new_game(client)
+    assert r.status_code == 503
+    assert "capacity" in r.json()["detail"]
 
 
 def test_move_then_fool_reply(client):

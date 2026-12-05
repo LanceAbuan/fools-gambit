@@ -45,6 +45,9 @@ DEFAULT_ELO = 800.0
 
 # FS-1 sims ladder, mirroring the Stockfish skill presets (wandering/curious/enlightened).
 NN_SIMS: dict[str, int] = {"wandering": 32, "curious": 96, "enlightened": 256}
+# One GPU evaluator; cap concurrent searches so anonymous NN games cannot
+# queue unbounded worker threads behind the model.
+_NN_SLOTS = threading.BoundedSemaphore(2)
 
 
 @dataclass(frozen=True)
@@ -175,9 +178,17 @@ class ModelServer:
             raise RuntimeError("no trained model available")
         from training.selfplay import MCTSSearch, SearchConfig
 
-        sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
-        search = MCTSSearch(champion.evaluator, SearchConfig(num_simulations=sims, root_noise=False))
-        return search.search(board).chosen_move
+        if not _NN_SLOTS.acquire(timeout=0.05):
+            raise RuntimeError("nn search capacity reached; try again shortly")
+        try:
+            sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
+            search = MCTSSearch(
+                champion.evaluator,
+                SearchConfig(num_simulations=sims, root_noise=False),
+            )
+            return search.search(board).chosen_move
+        finally:
+            _NN_SLOTS.release()
 
     def shutdown(self) -> None:
         """Drop the loaded model and free device memory (app shutdown / tests)."""

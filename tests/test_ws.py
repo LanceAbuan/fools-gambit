@@ -61,6 +61,16 @@ def test_train_topic_sends_metrics(client):
         assert "games_played" in msg["payload"]
 
 
+def test_train_metrics_unavailable_when_file_missing(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "METRICS_PATH", tmp_path / "missing-metrics.json")
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
+        msg = ws.receive_json()
+        assert msg["type"] == "metrics"
+        assert msg["payload"]["available"] is False
+        assert msg["payload"]["games_played"] is None
+
+
 def test_lobby_topic_lists_active_games(client):
     client.post("/api/play/new", json={"color": "white"})
     with client.websocket_connect("/ws") as ws:

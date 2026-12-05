@@ -30,6 +30,11 @@ log = logging.getLogger(__name__)
 
 MAX_UNDO_PLIES = 2  # a human undo pops the opponent's reply too
 DEFAULT_STRENGTH = "curious"  # fallback for legacy rows predating games.strength
+# Admission bounds: the server is single-box and every live game may own a
+# Stockfish process and/or NN search. These caps keep anonymous traffic from
+# exhausting RAM/CPU/GPU. Tune via config when deployment sizing is known.
+MAX_ACTIVE_SESSIONS = 64
+MAX_STOCKFISH_SESSIONS = 8
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
@@ -264,6 +269,13 @@ def create_game(color: str, opponent: str, strength: str = "curious") -> Session
         strength=strength,
     )
     with _lock:
+        active = [s for s in _sessions.values() if s.status == "active"]
+        if len(active) >= MAX_ACTIVE_SESSIONS:
+            raise EngineUnavailable("server is at active-game capacity")
+        if opponent == "stockfish":
+            sf_active = sum(1 for s in active if s.opponent == "stockfish")
+            if sf_active >= MAX_STOCKFISH_SESSIONS:
+                raise EngineUnavailable("stockfish capacity reached; try The Fool")
         _sessions[session.id] = session
     return session
 
