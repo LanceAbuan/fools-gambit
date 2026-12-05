@@ -211,9 +211,17 @@ def test_rehydration_matches_memory_and_continues_version(
     with TestClient(create_app()) as second:
         after = second.get(f"/api/play/{gid}").json()
         assert after == before
+        # The Fool's reply is random; pick a legal continuation rather than
+        # assuming the restored side is not in check.
+        board = chess.Board(after["fen"])
+        move = next(iter(board.legal_moves))
         assert second.post(
             f"/api/play/{gid}/move",
-            json={"from": "a2", "to": "a3"},
+            json={
+                "from": chess.square_name(move.from_square),
+                "to": chess.square_name(move.to_square),
+                "promotion": chess.piece_symbol(move.promotion) if move.promotion else None,
+            },
             headers={"X-Play-Token": token},
         ).status_code == 200
         assert db.persisted_version(gid) > version
