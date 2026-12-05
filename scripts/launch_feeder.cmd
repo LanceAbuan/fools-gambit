@@ -1,8 +1,52 @@
 @echo off
-REM Live-board feeder launcher (replays finished games to /watch). Portable.
+setlocal
+
+REM Live-board feeder launcher (replays finished games to /watch).
 set "ROOT=%~dp0.."
-pushd "%ROOT%"
-set "PYTHONPATH=%CD%"
-".venv\Scripts\python.exe" "scripts\replay_latest_game.py" ^
-  >> "data\feeder.out.log" 2>> "data\feeder.err.log"
+pushd "%ROOT%" || (
+    echo [feeder] ERROR: cannot enter repository root "%ROOT%".
+    exit /b 1
+)
+set "ROOT=%CD%"
+
+for %%D in (data runs) do (
+    if not exist "%%D\" mkdir "%%D" 2>nul
+    if not exist "%%D\" (
+        echo [feeder] ERROR: required directory "%ROOT%\%%D" is missing and could not be created.
+        popd
+        exit /b 1
+    )
+)
+
+set "PYTHON=%ROOT%\.venv\Scripts\python.exe"
+if not exist "%PYTHON%" (
+    echo [feeder] ERROR: Python environment not found at "%PYTHON%".
+    echo [feeder] Install uv, then run "uv sync" from "%ROOT%".
+    popd
+    exit /b 1
+)
+if not exist "%ROOT%\scripts\replay_latest_game.py" (
+    echo [feeder] ERROR: feeder entrypoint missing: "%ROOT%\scripts\replay_latest_game.py".
+    echo [feeder] Restore the feeder sources or update this launcher.
+    popd
+    exit /b 1
+)
+
+set "RUN_ROOT=%ROOT%\runs\scratch\second-light-v2"
+set "PROCESSED_DIR=%RUN_ROOT%\spool\inbox\processed"
+if not exist "%PROCESSED_DIR%\" (
+    echo [feeder] ERROR: processed spool directory not found: "%PROCESSED_DIR%".
+    echo [feeder] Start the trainer and fleet, then wait for at least one finished game.
+    popd
+    exit /b 1
+)
+
+set "PYTHONPATH=%ROOT%"
+"%PYTHON%" "%ROOT%\scripts\replay_latest_game.py" ^
+  --processed "%PROCESSED_DIR%" ^
+  --journal "%ROOT%\data\train_log.jsonl" ^
+  --run-id second-light-v2 ^
+  >> "%ROOT%\data\feeder.out.log" 2>> "%ROOT%\data\feeder.err.log"
+set "EXIT_CODE=%ERRORLEVEL%"
 popd
+endlocal & exit /b %EXIT_CODE%
