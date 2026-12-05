@@ -21,6 +21,10 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
 $Dest = $Destination
 $Log = Join-Path $Root 'data\backup.log'
+$LogDir = Split-Path -Parent $Log
+if (-not (Test-Path $LogDir)) {
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+}
 
 function Write-Log([string]$Message) {
     $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
