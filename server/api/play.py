@@ -64,11 +64,18 @@ async def _persist(snapshot: engine.PersistenceSnapshot) -> None:
 
 @router.post("/play/new")
 async def new_game(body: NewGameIn, response: Response) -> dict:
+    session: Session | None = None
     try:
         session = engine.create_game(body.color, body.opponent, body.strength)
         persisted = await engine.opening_reply_snapshot(session)
     except engine.GameError as exc:
+        if session is not None:
+            await engine.discard_session(session)
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    except Exception:
+        if session is not None:
+            await engine.discard_session(session)
+        raise
     await _persist(persisted)
     snap = persisted.state()
     await hub.send(f"game:{session.id}", "state", snap)
