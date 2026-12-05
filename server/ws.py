@@ -290,6 +290,24 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 # raw.get and kill the socket with a traceback.
                 await _reject(ws, "message must be a JSON object")
                 continue
+            if raw.get("type") == "unsubscribe":
+                topic = str(raw.get("topic", ""))
+                if not _TOPIC.match(topic):
+                    await _reject(ws, f"invalid topic {topic!r}")
+                    continue
+                if topic in joined:
+                    await hub.unsubscribe(topic, ws)
+                    joined.discard(topic)
+                await ws.send_json(
+                    {
+                        "seq": 0,
+                        "topic": topic,
+                        "type": "unsubscribed",
+                        "payload": {},
+                        "ts": _now(),
+                    }
+                )
+                continue
             if raw.get("type") != "subscribe":
                 await _reject(ws, "unsupported message type")
                 continue

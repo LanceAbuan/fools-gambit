@@ -41,6 +41,16 @@ def test_invalid_topic_rejected(client):
         assert msg["type"] == "error"
 
 
+def test_unsubscribe_is_supported(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "lobby"
+        ws.send_json({"seq": 2, "type": "unsubscribe", "topic": "lobby"})
+        msg = ws.receive_json()
+        assert msg["type"] == "unsubscribed"
+        assert msg["topic"] == "lobby"
+
+
 def test_malformed_json_rejected_without_traceback(client):
     with client.websocket_connect("/ws") as ws:
         ws.send_text('{"seq": 1, "type": "subscribe"')
