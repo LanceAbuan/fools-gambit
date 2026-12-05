@@ -30,6 +30,8 @@ export interface NewGameResponse {
   game_id: string;
   fen: string;
   orientation: Color;
+  /** Capability token for mutations (also set as an HttpOnly cookie). */
+  play_token?: string;
 }
 
 /** GET /api/metrics — mirrors the WS `train` metrics payload.
@@ -141,6 +143,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(`${API_BASE}/api${path}`, {
       ...init,
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json', ...init?.headers },
     });
   } catch {
@@ -160,8 +163,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function post<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+async function post<T>(path: string, body?: unknown, token?: string | null): Promise<T> {
+  return request<T>(path, {
+    method: 'POST',
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: token ? { 'X-Play-Token': token } : undefined,
+  });
 }
 
 /** Liveness probe used by the Play view to decide LIVE vs OFFLINE · DEMO. */
@@ -182,20 +189,30 @@ export async function getState(gameId: string): Promise<GameState> {
   return request<GameState>(`/play/${encodeURIComponent(gameId)}`);
 }
 
-export async function move(gameId: string, from: string, to: string, promotion?: string): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/move`, {
-    from,
-    to,
-    ...(promotion ? { promotion } : {}),
-  });
+export async function move(
+  gameId: string,
+  from: string,
+  to: string,
+  promotion?: string,
+  token?: string | null,
+): Promise<GameState> {
+  return post<GameState>(
+    `/play/${encodeURIComponent(gameId)}/move`,
+    {
+      from,
+      to,
+      ...(promotion ? { promotion } : {}),
+    },
+    token,
+  );
 }
 
-export async function undo(gameId: string): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/undo`);
+export async function undo(gameId: string, token?: string | null): Promise<GameState> {
+  return post<GameState>(`/play/${encodeURIComponent(gameId)}/undo`, undefined, token);
 }
 
-export async function resign(gameId: string): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/resign`);
+export async function resign(gameId: string, token?: string | null): Promise<GameState> {
+  return post<GameState>(`/play/${encodeURIComponent(gameId)}/resign`, undefined, token);
 }
 
 export async function games(
