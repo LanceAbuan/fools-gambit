@@ -16,14 +16,18 @@ Profiles are dataclasses — `smoke` finishes in well under two minutes on CPU,
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import math
+import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import torch
@@ -392,6 +396,27 @@ def encoder_version_for(in_channels: int) -> int:
         ) from None
 
 
+def _atomic_write_bytes(path: Path, write_fn: Callable[[BinaryIO], None]) -> None:
+    """Write `path` atomically: sibling temp file, flush+fsync, `os.replace`.
+
+    The previous file at `path` (if any) is untouched until the replace, so a
+    failed write/fsync/replace leaves the last valid artifact in place and the
+    temp file is removed. Callers that need the new artifact to be *readable*
+    (checkpoints) verify it after the replace.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            write_fn(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _save_checkpoint(
     model: GambitNet,
     path: Path,
@@ -401,28 +426,50 @@ def _save_checkpoint(
     step: int,
     games: int,
 ) -> None:
-    torch.save(
-        {
-            "model_state": model.state_dict(),
-            "config": model.config.to_dict(),
-            "tag": tag,
-            "regime": regime,
-            "run_id": run_id,
-            "step": step,
-            "games": games,
-            # WP-B: encoder-layout stamp — derived from the model's input
-            # plane count (29 -> v1, 104 -> v2) so loaders can branch without
-            # guessing (WP-D warm-start reads this).
-            "in_channels": int(model.config.in_channels),
-            "encoder_version": encoder_version_for(model.config.in_channels),
-            # WP-C: value-head layout stamp ("scalar" | "wdl") — the loader
-            # rebuilds the matching head from the checkpoint's config dict.
-            "value_head": model.config.value_head,
-            "ts": time.time(),
-        },
-        path,
-    )
-    log.info("[CKPT] saved %s", path)
+    """Write a checkpoint atomically, then prove it reloads.
+
+    The temp+fsync+replace sequence means a kill mid-write can never leave a
+    truncated file at the final checkpoint path. Reload verification runs
+    BEFORE this function returns, and `_save_champion` is only called after a
+    successful return, so a bad artifact can never become the published
+    champion (the previous champion.json and its Elo lineage survive).
+    """
+    resolved = Path(path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state": model.state_dict(),
+        "config": model.config.to_dict(),
+        "tag": tag,
+        "regime": regime,
+        "run_id": run_id,
+        "step": step,
+        "games": games,
+        # WP-B: encoder-layout stamp - derived from the model input planes
+        # (29 -> v1, 104 -> v2) so loaders can branch without guessing
+        # (WP-D warm-start reads this).
+        "in_channels": int(model.config.in_channels),
+        "encoder_version": encoder_version_for(model.config.in_channels),
+        # WP-C: value-head layout stamp (scalar or wdl) - the loader
+        # rebuilds the matching head from the checkpoint config dict.
+        "value_head": model.config.value_head,
+        "ts": time.time(),
+    }
+    _atomic_write_bytes(resolved, lambda fh: torch.save(payload, fh))
+    # Reload verification: a checkpoint that cannot be read back must never be
+    # published. fork_rng keeps the random init of the verification model from
+    # perturbing the training RNG stream.
+    try:
+        data = torch.load(resolved, map_location="cpu", weights_only=False)
+        config = ModelConfig.from_dict(data["config"])
+        with torch.random.fork_rng(devices=[]):
+            reloaded = GambitNet(config)
+            reloaded.load_state_dict(data["model_state"])
+    except Exception:
+        with contextlib.suppress(OSError):
+            resolved.unlink()
+        log.exception("[CKPT] %s failed reload verification; removed", resolved)
+        raise
+    log.info("[CKPT] saved %s", resolved)
 
 
 def _load_champion(
