@@ -3,24 +3,28 @@
     Fool's Gambit training watchdog: keep trainer + fleet + web + feeder alive.
 
 .DESCRIPTION
-    Runs every 5 minutes from Task Scheduler (and is safe to run by hand). It
-    only acts when something is actually wrong, appends one line per event to
-    data\watchdog.log, and never touches runs/ contents.
+    Runs every 5 minutes from Task Scheduler (and is safe to run by hand). A
+    named mutex prevents overlapping instances. It only acts when something is
+    actually wrong, appends one line per event to data\watchdog.log, and never
+    touches runs/ contents.
 
     Checks, in order:
       1. trainer process            -> restart via scripts\launch_trainer.cmd
-      2. trainer liveness           -> restart if no new ONNX/iteration in 25 min
-      3. worker fleet (>= 6 of 8)   -> restart via scripts\launch_fleet.cmd
-      4. web /api/health on :8000   -> restart via scripts\launch_web.cmd
+      2. trainer liveness           -> heartbeat/state advancement, not CPU time
+      3. worker fleet (expected)    -> restart via scripts\launch_fleet.cmd
+      4. web /api/health on :8000   -> require the JSON `ok` field
       5. feeder process             -> restart via scripts\launch_feeder.cmd
       6. disk headroom (>= 15 GB)   -> prune the processed-game archive
 
-    Exit code 0 always (a failing watchdog must not spam Task Scheduler).
+    Exit code is non-zero only when operator intervention is required (the
+    trainer exhausted its restart budget); ordinary recovery actions exit 0.
 #>
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $PSScriptRoot
 $LogDir = Join-Path $Root 'data'
 $Log = Join-Path $LogDir 'watchdog.log'
+$HeartbeatPath = Join-Path $LogDir 'trainer_heartbeat.json'
+$WatchdogStatePath = Join-Path $LogDir 'watchdog.state.json'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -39,6 +43,33 @@ function Start-Hidden([string]$CmdPath) {
         -WorkingDirectory $Root -WindowStyle Hidden
 }
 
+function Read-JsonFile([string]$Path) {
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        return (Get-Content $Path -Raw -ErrorAction Stop | ConvertFrom-Json)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Save-WatchdogState([string]$RunId, [int]$StaleObservations) {
+    @{
+        run_id = $RunId
+        stale_observations = $StaleObservations
+        updated_at = (Get-Date).ToString('o')
+    } | ConvertTo-Json | Set-Content -Path $WatchdogStatePath -Encoding utf8
+}
+
+# Single-instance guard: Task Scheduler can overlap a slow run with the next
+# tick. A second instance must not race the first one's restarts.
+$mutex = New-Object System.Threading.Mutex($false, 'Global\FoolsGambitWatchdog')
+if (-not $mutex.WaitOne(0)) {
+    Write-Output 'watchdog already running; exiting'
+    exit 0
+}
+
+$operatorAlert = $false
 $trainerCmd = Join-Path $Root 'scripts\launch_trainer.cmd'
 $fleetCmd   = Join-Path $Root 'scripts\launch_fleet.cmd'
 $webCmd     = Join-Path $Root 'scripts\launch_web.cmd'
@@ -64,34 +95,80 @@ if ($trainer.Count -eq 0) {
         Write-Log 'ACTION trainer missing 3 times with no progress -> NOT restarting (see data\ALERT_TRAINER)'
         Set-Content -Path (Join-Path $Root 'data\ALERT_TRAINER') -Encoding utf8 -Value `
             ("trainer failed to start 3 times in a row at {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-        exit 1
+        $operatorAlert = $true
     }
-    Set-Content -Path $counterPath -Value ($count + 1) -Encoding utf8
-    Write-Log ("ACTION trainer not running -> starting (attempt {0})" -f ($count + 1))
-    Start-Hidden $trainerCmd
+    else {
+        Set-Content -Path $counterPath -Value ($count + 1) -Encoding utf8
+        Write-Log ("ACTION trainer not running -> starting (attempt {0})" -f ($count + 1))
+        Start-Hidden $trainerCmd
+    }
 }
 else {
-    # Liveness: the gate now emits "[GATE] progress i/N" per finished game, so
-    # log silence is a real signal. The old rules both misfired: "newest ONNX
-    # older than 25 min" killed a healthy trainer mid-gate, and "trainer CPU
-    # delta" also failed because arena inference is GPU-bound (low CPU). So:
-    # silent for 15 min AND no CPU activity for 10 s = genuinely stuck.
-    $pid0 = $trainer[0].ProcessId
-    $logPath = Join-Path $Root 'data\train.err.log'
-    $logAge = if (Test-Path $logPath) { ((Get-Date) - (Get-Item $logPath).LastWriteTime).TotalMinutes } else { 999 }
-    if ($logAge -gt 40) {
-        $cpu0 = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU
-        Start-Sleep -Seconds 10
-        $cpu1 = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU
-        $delta = if ($null -ne $cpu0 -and $null -ne $cpu1) { $cpu1 - $cpu0 } else { 0 }
-        if ($delta -lt 2.0) {
-            Write-Log ("ACTION trainer stuck: log silent {0:N0} min, {1:N1} CPU-s in 10s -> restart" -f $logAge, $delta)
-            $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-            Start-Sleep -Seconds 5
-            Start-Hidden $trainerCmd
+    # Liveness: the trainer writes an explicit heartbeat at stage boundaries
+    # and after every arena game. A fresh heartbeat is proof of progress even
+    # when the process is GPU-bound and CPU time is near zero. Require two
+    # consecutive stale observations before restarting.
+    $heartbeat = Read-JsonFile $HeartbeatPath
+    $state = Read-JsonFile $WatchdogStatePath
+    $staleObservations = if ($state -and $state.stale_observations) {
+        [int]$state.stale_observations
+    }
+    else { 0 }
+    $runId = if ($heartbeat -and $heartbeat.run_id) { [string]$heartbeat.run_id } else { '' }
+    if ($state -and [string]$state.run_id -ne $runId) {
+        $staleObservations = 0
+    }
+
+    if ($heartbeat -and $heartbeat.ts) {
+        $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds([int64]$heartbeat.ts).LocalDateTime
+        $heartbeatAge = ((Get-Date) - $heartbeatTime).TotalMinutes
+        if ($heartbeatAge -le 5) {
+            if ($staleObservations -ne 0) {
+                Save-WatchdogState $runId 0
+            }
+            Write-Log ("NOTE trainer heartbeat fresh ({0:N1} min, stage={1}, iter={2}) -> leaving it" -f `
+                $heartbeatAge, $heartbeat.stage, $heartbeat.iteration)
         }
         else {
-            Write-Log ("NOTE trainer quiet {0:N0} min but working ({1:N1} CPU-s/10s) -> leaving it" -f $logAge, $delta)
+            $staleObservations += 1
+            Save-WatchdogState $runId $staleObservations
+            if ($staleObservations -ge 2) {
+                Write-Log ("ACTION trainer heartbeat stale {0:N0} min (stage={1}, iter={2}) for {3} observations -> restart" -f `
+                    $heartbeatAge, $heartbeat.stage, $heartbeat.iteration, $staleObservations)
+                $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                Start-Sleep -Seconds 5
+                Start-Hidden $trainerCmd
+                Save-WatchdogState $runId 0
+            }
+            else {
+                Write-Log ("NOTE trainer heartbeat stale {0:N0} min (observation {1}/2) -> waiting" -f `
+                    $heartbeatAge, $staleObservations)
+            }
+        }
+    }
+    else {
+        # Backward-compatible fallback for a trainer that predates heartbeats:
+        # log silence + no CPU activity. Kept only when no heartbeat exists.
+        $logPath = Join-Path $Root 'data\train.err.log'
+        $logAge = if (Test-Path $logPath) {
+            ((Get-Date) - (Get-Item $logPath).LastWriteTime).TotalMinutes
+        }
+        else { 999 }
+        if ($logAge -gt 40) {
+            $pid0 = $trainer[0].ProcessId
+            $cpu0 = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU
+            Start-Sleep -Seconds 10
+            $cpu1 = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU
+            $delta = if ($null -ne $cpu0 -and $null -ne $cpu1) { $cpu1 - $cpu0 } else { 0 }
+            if ($delta -lt 2.0) {
+                Write-Log ("ACTION trainer stuck: log silent {0:N0} min, {1:N1} CPU-s in 10s -> restart" -f $logAge, $delta)
+                $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                Start-Sleep -Seconds 5
+                Start-Hidden $trainerCmd
+            }
+            else {
+                Write-Log ("NOTE trainer quiet {0:N0} min but working ({1:N1} CPU-s/10s) -> leaving it" -f $logAge, $delta)
+            }
         }
     }
 }
@@ -111,7 +188,7 @@ $workers = Get-Procs '*run_rust_workers*'
 $workerCount = (Get-Procs '*rust_worker.py*').Count
 if ($workers.Count -eq 0 -or $workerCount -lt $expectedWorkers) {
     Write-Log ("ACTION fleet degraded (supervisors={0}, workers={1}, expected>={2}) -> restart" -f `
-        $workers.Count, $workerCount, ($expectedWorkers - 1))
+        $workers.Count, $workerCount, $expectedWorkers)
     Get-Procs '*rust_worker*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 5
     Start-Hidden $fleetCmd
@@ -121,8 +198,10 @@ if ($workers.Count -eq 0 -or $workerCount -lt $expectedWorkers) {
 $healthy = $false
 try {
     $r = Invoke-WebRequest 'http://127.0.0.1:8000/api/health' -UseBasicParsing -TimeoutSec 8
-    $healthy = ($r.StatusCode -eq 200)
-} catch { $healthy = $false }
+    $body = $r.Content | ConvertFrom-Json
+    $healthy = ($r.StatusCode -eq 200 -and $body.ok -eq $true)
+}
+catch { $healthy = $false }
 if (-not $healthy) {
     Write-Log 'ACTION web server unhealthy -> restart'
     Get-Procs '*uvicorn*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -152,4 +231,8 @@ foreach ($drive in 'C', 'D') {
 if ((Test-Path $Log) -and ((Get-Item $Log).Length -gt 2MB)) {
     Get-Content $Log -Tail 4000 | Set-Content $Log -Encoding utf8
 }
+
+$mutex.ReleaseMutex()
+$mutex.Dispose()
+if ($operatorAlert) { exit 1 }
 exit 0
