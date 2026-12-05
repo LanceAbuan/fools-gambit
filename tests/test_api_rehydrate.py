@@ -198,8 +198,20 @@ def test_restart_cycle_restores_state_lobby_ws_and_continuation(
         assert snap["payload"]["game_id"] == gid
         assert snap["payload"]["fen"] == before["fen"]
 
-        # play continues on the rehydrated session
-        assert client.post(f"/api/play/{gid}/move", json={"from": "a2", "to": "a3"}).status_code == 200
+        # play continues on the rehydrated session. The Fool's reply is
+        # random and may give check, so choose a legal move from the restored
+        # position instead of assuming a2a3 is always playable.
+        legal = _legal_moves(after["fen"])
+        assert legal
+        move = legal[0]
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={
+                "from": move[:2],
+                "to": move[2:4],
+                "promotion": move[4:] or None,
+            },
+        ).status_code == 200
 
 
 def test_reaper_still_reaps_rehydrated_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
