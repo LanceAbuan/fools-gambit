@@ -1680,17 +1680,17 @@ def _save_champion(
             "same resolved checkpoint object"
         )
     champion_file.parent.mkdir(parents=True, exist_ok=True)
-    champion_file.write_text(
-        json.dumps(
-            {
-                "tag": tag,
-                "checkpoint_path": str(checkpoint_path),
-                "elo": elo,
-                "glicko": glicko.to_dict() if glicko is not None else None,
-                "run_id": run_id,
-                "model_config": model.config.to_dict(),
-                "updated_at": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload = json.dumps(
+        {
+            "tag": tag,
+            "checkpoint_path": str(checkpoint_path),
+            "elo": elo,
+            "glicko": glicko.to_dict() if glicko is not None else None,
+            "run_id": run_id,
+            "model_config": model.config.to_dict(),
+            "updated_at": time.time(),
+        }
+    ).encode("utf-8")
+    # Same atomic protocol as checkpoints: a torn champion.json must never
+    # replace the last valid pointer (and its Elo lineage) on disk.
+    _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))

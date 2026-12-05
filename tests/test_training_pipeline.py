@@ -477,3 +477,20 @@ class TestTRN007AtomicCheckpoint:
             _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 2, 2)
         assert not ckpt.exists()
         assert not tmp.exists()
+
+    def test_champion_pointer_write_is_atomic(self, tmp_path):
+        from training.pipeline import _save_champion
+
+        model = GambitNet(MODEL_TINY)
+        ckpt = tmp_path / "checkpoints" / "ckpt-000001-0001.pt"
+        pointer = tmp_path / "champion.json"
+        _save_champion(
+            pointer,
+            model,
+            tag=ckpt.stem,
+            elo=812.5,
+            run_id="run",
+            checkpoint_path=ckpt,
+        )
+        assert json.loads(pointer.read_text(encoding="utf-8"))["tag"] == ckpt.stem
+        assert not pointer.with_name(pointer.name + ".tmp").exists()
