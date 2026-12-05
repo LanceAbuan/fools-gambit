@@ -25,3 +25,12 @@ def test_trainer_launcher_publishes_a_launching_heartbeat() -> None:
     assert "'stage': 'launching'" in text
     assert '--run-id "%RUN_ID%"' in text
     assert '--resume "%RUN_ID%"' in text
+
+
+def test_backup_script_verifies_copies_and_fails_closed() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "Get-FileHash" in text
+    assert "hash mismatch" in text
+    assert "DryRun" in text
+    assert "catch" in text
+    assert "exit 1" in text
