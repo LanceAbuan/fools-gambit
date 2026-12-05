@@ -134,6 +134,17 @@ else {
             if ($staleObservations -ne 0) {
                 Save-WatchdogState $runId 0
             }
+            # Recovery clears the operator alert and the crash-loop counter so
+            # the next genuine failure starts from a clean budget.
+            $alertTrainer = Join-Path $LogDir 'ALERT_TRAINER'
+            if (Test-Path $alertTrainer) {
+                Remove-Item $alertTrainer -Force -ErrorAction SilentlyContinue
+                Write-Log 'ALERT_TRAINER cleared: trainer heartbeat is fresh'
+            }
+            $restartCounter = Join-Path $LogDir 'watchdog.restarts'
+            if (Test-Path $restartCounter) {
+                Remove-Item $restartCounter -Force -ErrorAction SilentlyContinue
+            }
             Write-Log ("NOTE trainer heartbeat fresh ({0:N1} min, stage={1}, iter={2}) -> leaving it" -f `
                 $heartbeatAge, $heartbeat.stage, $heartbeat.iteration)
         }
