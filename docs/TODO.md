@@ -23,6 +23,16 @@ Execution order is binding until the plan is re-triaged:
 7. Regression-test hardening and CI coverage.
 8. Measurement-gated performance optimization.
 
+### Implementation PRs (2026-12-04)
+
+- #242 — high-level and technical execution plans.
+- #243 — dependency, launcher, CI, and documentation hardening.
+- #244 — training correctness, durability, measurement, and spool claims.
+- #245 — Svelte/React contract fixes and canonical Svelte artifact serving.
+- #246 — Rust search, FFI, and ORT contract correctness.
+- #247 — backend lifecycle, persistence, admission, and capability tokens.
+- #248 — combined integration branch for CI validation.
+
 The owner has directed implementation to proceed without running project code,
 tests, builds, servers, or training on the development PC. Changes must be
 statically reviewed and committed in small slices; runtime verification remains
