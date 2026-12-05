@@ -1035,7 +1035,10 @@ def run_training(
                     entropy = float(-(probs * lp).sum(dim=-1).mean())
                     p_ul = float(-lp.mean())
                     if profile.model.value_head == "wdl":
-                        tgt = wdl_targets(h_v.to(device)).argmax(dim=-1)
+                        # wdl_targets returns one class index per row. The old
+                        # argmax(dim=-1) collapsed the whole batch to a scalar,
+                        # so value_acc compared every prediction to one class.
+                        tgt = wdl_targets(h_v.to(device))
                         value_acc = float((out_v.argmax(dim=-1) == tgt).float().mean())
                     else:
                         value_acc = None  # scalar head: no WDL accuracy
