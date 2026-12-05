@@ -62,6 +62,7 @@ from .resume import (
     validate_profile_signature,
 )
 from .rust_workers import (
+    ModelPointerError,
     ack_spool_claims,
     claim_names,
     collect_from_spool,
@@ -69,6 +70,7 @@ from .rust_workers import (
     prune_exported_models,
     prune_processed_games,
     purge_stale_games,
+    read_model_pointer,
     recover_spool_claims,
     record_to_selfplay_result,
     reject_spool_claims,
@@ -887,6 +889,12 @@ def run_training(
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
+        # Resume must restore the staleness horizon too: otherwise the first
+        # post-resume drain accepts arbitrarily old spool games.
+        try:
+            current_weight_version = read_model_pointer(onnx_dir).weight_version
+        except ModelPointerError:
+            current_weight_version = -1
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
     queued_evaluator: QueuedNNEvaluator | None = None
     provider = build_data_provider(regime)
