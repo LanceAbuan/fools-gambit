@@ -84,6 +84,7 @@
   // ---- live telemetry: WS `train` topic (§14.0) with REST one-shot fallback ----
   let conn = $state<SocketStatus>('connecting');
   let liveMetrics = $state<MetricsSnapshot | null>(null);
+  const metricsUnavailable = $derived(liveMetrics?.available === false);
 
   function clockTime(ts: string): string {
     const d = new Date(ts);
@@ -613,7 +614,9 @@
       elo: num(o.elo),
       loss: num(o.loss),
       win_rate: num(o.win_rate),
-      games_played: typeof o.games_played === 'number' ? o.games_played : 0,
+      games_played: typeof o.games_played === 'number' ? o.games_played : null,
+      available: o.available === true,
+      source: typeof o.source === 'string' ? o.source : undefined,
       regime: typeof o.regime === 'string' ? o.regime : null,
       champion: typeof o.champion === 'string' ? o.champion : null,
       arena_games: num(o.arena_games) ?? undefined,
@@ -820,9 +823,11 @@
       : 'The training feed is not connected right now, so this page shows sample numbers. When a run is live, this chip lights up and the page updates itself every couple of seconds.',
   );
   const telemetryTip = $derived(
-    liveMetrics !== null
-      ? 'These numbers come straight from the live training run — they update on their own.'
-      : 'The bot is not connected right now, so these are sample numbers showing what the panel looks like. Real figures appear as soon as training telemetry arrives.',
+    metricsUnavailable
+      ? 'The server is reachable but no training metrics file exists yet, so there are no real numbers to show.'
+      : liveMetrics !== null
+        ? 'These numbers come straight from the live training run — they update on their own.'
+        : 'The bot is not connected right now, so these are sample numbers showing what the panel looks like. Real figures appear as soon as training telemetry arrives.',
   );
   const chartTip = $derived(
     chartData.real
@@ -876,22 +881,42 @@
   });
 
   // Live values when the backend reports them; illustrative numbers otherwise.
-  const eloText = $derived(liveMetrics?.elo != null ? Math.round(liveMetrics.elo).toLocaleString('en-US') : '1,625');
-  const lossText = $derived(liveMetrics?.loss != null ? liveMetrics.loss.toFixed(3) : '0.384');
+  const eloText = $derived(
+    liveMetrics?.elo != null
+      ? Math.round(liveMetrics.elo).toLocaleString('en-US')
+      : metricsUnavailable
+        ? '—'
+        : '1,625',
+  );
+  const lossText = $derived(
+    liveMetrics?.loss != null ? liveMetrics.loss.toFixed(3) : metricsUnavailable ? '—' : '0.384',
+  );
   const winRateText = $derived(
     liveMetrics?.win_rate != null
       ? `${((liveMetrics.win_rate <= 1 ? liveMetrics.win_rate * 100 : liveMetrics.win_rate)).toFixed(1)}%`
-      : '54.7%',
+      : metricsUnavailable
+        ? '—'
+        : '54.7%',
   );
   const gamesText = $derived(
-    liveMetrics?.games_played != null ? liveMetrics.games_played.toLocaleString('en-US') : '12,482',
+    liveMetrics?.games_played != null
+      ? liveMetrics.games_played.toLocaleString('en-US')
+      : metricsUnavailable
+        ? '—'
+        : '12,482',
   );
   // Honesty (F-B): the BEST STREAK stat was removed — no server code path ever
   // writes `best_streak` (verified: absent from data/metrics.json and unwritten
   // in training/), so the tile could only ever show a dead "—". The field stays
   // in the typed metrics contract below so a backend that adds it later lights
   // the stat back up without a client change.
-  const telemetryLabel = $derived(liveMetrics !== null ? 'LIVE TELEMETRY' : 'ILLUSTRATIVE DATA');
+  const telemetryLabel = $derived(
+    metricsUnavailable
+      ? 'TELEMETRY UNAVAILABLE'
+      : liveMetrics !== null
+        ? 'LIVE TELEMETRY'
+        : 'ILLUSTRATIVE DATA',
+  );
   const regimeText = $derived(liveMetrics?.regime ?? null);
   // ---- journal heartbeat (production-reality fix) ---------------------------
   // During self-play the wire is ~all live/game_end frames; `log` frames
