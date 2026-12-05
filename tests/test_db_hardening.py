@@ -14,9 +14,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+import chess
 import pytest
 
-from server import config, db
+from server import config, db, engine
 
 
 @pytest.fixture()
@@ -76,3 +77,62 @@ def test_busy_timeout_waits_out_a_concurrent_writer(db_path: Path) -> None:
         dict(r) for r in db.tx(lambda conn: conn.execute("SELECT id FROM games ORDER BY id").fetchall())
     ]
     assert [row["id"] for row in rows] == ["other", "ours"]  # both writes landed
+
+
+def test_persist_session_upserts_header_and_appends_truncates_moves(db_path: Path) -> None:
+    """Snapshot writes keep rowids: header upsert, move append, tail truncate."""
+    session = engine.Session(
+        id="hardening-persist",
+        kind="play",
+        orientation="white",
+        opponent="fool",
+    )
+    engine._push(session, chess.Move.from_uci("e2e4"))
+    first = session.persistence_snapshot()
+    engine._push(session, chess.Move.from_uci("e7e5"))
+    assert first.ucis == ("e2e4",)  # frozen before the second ply
+
+    assert db.persist_session(first) is True
+    conn = db.connect()
+    game_rowid = conn.execute(
+        "SELECT rowid FROM games WHERE id = ?", (session.id,)
+    ).fetchone()[0]
+    first_move_rowid = conn.execute(
+        "SELECT rowid FROM moves WHERE game_id = ? AND ply = 0", (session.id,)
+    ).fetchone()[0]
+
+    # Existing call shape still works: a live Session is snapshotted inside.
+    assert db.persist_session(session) is True
+    assert conn.execute(
+        "SELECT rowid FROM games WHERE id = ?", (session.id,)
+    ).fetchone()[0] == game_rowid
+    rows = conn.execute(
+        "SELECT rowid, ply FROM moves WHERE game_id = ? ORDER BY ply", (session.id,)
+    ).fetchall()
+    assert [row["ply"] for row in rows] == [0, 1]
+    assert rows[0]["rowid"] == first_move_rowid
+
+    engine._pop_plies(session, 1)
+    session.status = "finished"
+    session.winner = "black"
+    session.reason = "resign"
+    final = session.persistence_snapshot()
+    assert db.persist_session(final) is True
+    assert conn.execute(
+        "SELECT rowid FROM games WHERE id = ?", (session.id,)
+    ).fetchone()[0] == game_rowid
+    assert conn.execute(
+        "SELECT COUNT(*) FROM moves WHERE game_id = ?", (session.id,)
+    ).fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT rowid FROM moves WHERE game_id = ? AND ply = 0", (session.id,)
+    ).fetchone()[0] == first_move_rowid
+    header = conn.execute(
+        "SELECT status, winner, reason, pgn FROM games WHERE id = ?", (session.id,)
+    ).fetchone()
+    assert (header["status"], header["winner"], header["reason"]) == (
+        "finished",
+        "black",
+        "resign",
+    )
+    assert "1. e4" in str(header["pgn"])
