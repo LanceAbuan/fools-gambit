@@ -147,6 +147,15 @@ def test_regime_config_flows_into_run(tmp_path):
     assert get_regime("hybrid").data_source == "hybrid"
 
 
+def test_temperature_plies_is_a_bounded_profile_field():
+    from training.pipeline import NIGHT_V2_PROFILE, SMOKE_PROFILE, TrainingProfile
+
+    assert NIGHT_V2_PROFILE.temperature_plies == 30
+    assert min(SMOKE_PROFILE.temperature_plies, SMOKE_PROFILE.max_plies) == SMOKE_PROFILE.max_plies
+    with pytest.raises(ValueError, match="temperature_plies"):
+        TrainingProfile(name="bad", model=SMOKE_PROFILE.model, temperature_plies=-1)
+
+
 class TestWPAThroughputKnobs:
     """WP-A: night-v2 profile + resume-stable step-decay LR schedule."""
 

@@ -133,6 +133,11 @@ class TrainingProfile:
     iterations: int = 2
     games_per_iteration: int = 2
     max_plies: int = 8
+    # Plies that use temperature sampling before switching to argmax. The old
+    # hard-coded max_plies made every Python-backend game sample at tau=1 for
+    # its entire length. Smoke's max_plies=8 keeps its historical behavior via
+    # the min() at the call site; real profiles get a finite exploration window.
+    temperature_plies: int = 30
     sims: int = 2
     train_steps: int = 2
     batch_size: int = 8
@@ -209,6 +214,10 @@ class TrainingProfile:
             raise ValueError(
                 f"selfplay_backend must be 'python' or 'rust_workers', "
                 f"got {self.selfplay_backend!r}"
+            )
+        if self.temperature_plies < 0:
+            raise ValueError(
+                f"temperature_plies must be >= 0, got {self.temperature_plies!r}"
             )
 
 
@@ -838,7 +847,7 @@ def run_training(
                     search_backend=profile.search_backend,
                 ),
                 max_plies=profile.max_plies,
-                temperature_plies=profile.max_plies,  # sample throughout a smoke game
+                temperature_plies=min(profile.temperature_plies, profile.max_plies),
                 playout_randomization=regime.playout_randomization,
                 playout_cap_full_prob=regime.playout_cap_full_prob,
                 playout_cap_fast_fraction=regime.playout_cap_fast_fraction,
