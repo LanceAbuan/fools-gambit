@@ -437,12 +437,14 @@ def test_journal_latest_event_ts(tmp_path: Path):
 
 
 def test_metrics_survives_missing_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """No ledger + no metrics: pinned keys null/default, empty regime map —
-    never a 500, never a coerced 800."""
+    """No ledger + no metrics: explicit unavailable state, empty regime map —
+    never a 500, never a coerced 800 or a fabricated zero-game run."""
     with _boot(tmp_path, monkeypatch) as client:
         snap = client.get("/api/metrics").json()
         assert snap["elo"] is None and snap["elo_by_regime"] == {}
-        assert snap["games_played"] == 0
+        assert snap["games_played"] is None
+        assert snap["available"] is False
+        assert snap["source"] == "unavailable"
 
 
 # --- periodic backfill loop ---------------------------------------------------
