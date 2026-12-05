@@ -29,7 +29,7 @@ from typing import Protocol
 import chess
 import numpy as np
 
-from .encoder import encode_move, encode_state, legal_move_map
+from .encoder import encode_move, encode_state, encode_state_v2, legal_move_map
 from .selfplay import (
     Evaluator,
     GameStream,
@@ -81,6 +81,23 @@ def create_stockfish(depth: int = 10, skill: int | None = None) -> StockfishPlay
         return None
 
 
+def _encode_example_planes(
+    board: chess.Board,
+    prev_board: chess.Board | None,
+    encoder_version: int,
+) -> np.ndarray:
+    \"\"\"Encode one recorded example with the model's configured layout.
+
+    v2 derives its newest-first history from ``board.move_stack``, matching the
+    search-time encoding (encode_state_v2); the v1 path keeps the explicit
+    1-ply prev_board contract. This keeps sf-* rows aligned with self-play
+    rows for the same SelfPlayConfig.encoder_version.
+    \"\"\"
+    if encoder_version == 2:
+        return encode_state_v2(board)
+    return encode_state(board, prev_board)
+
+
 def _normalized_eval_from_mover_perspective(engine: SFEngine, board: chess.Board) -> float:
     """SF eval of `board` in [-1, 1] from the side-to-move's perspective."""
     cp = engine.get_evaluation(board)  # white-positive centipawns (legacy wrapper)
@@ -119,7 +136,13 @@ def play_nn_vs_sf(
             legal_map = legal_move_map(board)
             total = result.visit_counts.sum()
             policy = result.visit_counts / total if total > 0 else np.zeros_like(result.visit_counts)
-            pending.append((encode_state(board, prev_board), policy.copy(), board.turn))
+            pending.append(
+                (
+                    _encode_example_planes(board, prev_board, config.encoder_version),
+                    policy.copy(),
+                    board.turn,
+                )
+            )
             temperature = config.temperature if ply < config.temperature_plies else 0.0
             move = select_move_from_visits(result.visit_counts, legal_map, temperature, rng)
             # Resignation (§10 convention): consecutive sub-threshold evals past
@@ -226,7 +249,14 @@ def distill_game(
             value_override = None  # fall back to the game outcome label
             fallback_plies += 1
 
-        pending.append((encode_state(board, prev_board), policy, board.turn, value_override))
+        pending.append(
+            (
+                _encode_example_planes(board, prev_board, config.encoder_version),
+                policy,
+                board.turn,
+                value_override,
+            )
+        )
 
         temperature = config.temperature if ply < config.temperature_plies else 0.0
         move = select_move_from_visits(result.visit_counts, legal_map, temperature, rng)
