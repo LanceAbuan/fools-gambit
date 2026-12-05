@@ -3,6 +3,31 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Current execution plan (2026-12-04 audit)
+
+The current prioritized plan is split into two companion documents:
+
+- [High-level execution plan](plans/2026-12-04-high-level.md) — workstreams,
+  sequencing, milestones, risks, ownership, and acceptance gates.
+- [Technical implementation plan](plans/2026-12-04-technical.md) — task-level
+  file ownership, implementation steps, regression tests, and rollback notes.
+
+Execution order is binding until the plan is re-triaged:
+
+1. Training-signal and evaluation correctness.
+2. Crash durability, resume fidelity, and atomic artifact publication.
+3. Measurement integrity, promotion statistics, and rating provenance.
+4. Authorization, admission control, and resource bounds.
+5. Backend persistence, WebSocket, and chess-rule correctness.
+6. Reproducible dependencies, deployment, and one canonical frontend.
+7. Regression-test hardening and CI coverage.
+8. Measurement-gated performance optimization.
+
+The owner has directed implementation to proceed without running project code,
+tests, builds, servers, or training on the development PC. Changes must be
+statically reviewed and committed in small slices; runtime verification remains
+a later, explicitly scheduled gate.
+
 ## Standing review loop (user mandate)
 
 After every milestone — and on any "review" request — run the full loop (encoded in
