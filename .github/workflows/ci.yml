@@ -30,6 +30,15 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify Svelte artifact
+        run: node -e "const m=require('./dist/build-manifest.json'); if(m.client!=='svelte') process.exit(1)"
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
   python:
     name: Python (ruff + pytest)
     runs-on: ubuntu-latest
