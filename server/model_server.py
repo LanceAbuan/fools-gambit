@@ -41,6 +41,7 @@ log = logging.getLogger(__name__)
 
 CHAMPION_FILENAME = "champion.json"
 DEFAULT_STRENGTH = "curious"
+DEFAULT_ELO = 800.0
 
 # FS-1 sims ladder, mirroring the Stockfish skill presets (wandering/curious/enlightened).
 NN_SIMS: dict[str, int] = {"wandering": 32, "curious": 96, "enlightened": 256}
@@ -86,12 +87,13 @@ def _load_champion(pointer: Path, mtime: float) -> Champion:
     model = GambitNet(model_config).to(device)
     model.load_state_dict(payload["model_state"])
     model.eval()
+    elo_raw = data.get("elo")
     return Champion(
         model=model,
         evaluator=BatchNNEvaluator(model, device),
         device=device,
         tag=str(payload.get("tag", data.get("tag", "unknown"))),
-        elo=float(data.get("elo", 800.0)),
+        elo=DEFAULT_ELO if elo_raw is None else float(elo_raw),
         regime=pointer.parent.name,
         mtime=mtime,
     )

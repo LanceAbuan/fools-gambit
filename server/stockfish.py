@@ -114,7 +114,18 @@ def ensure(session: Session) -> chess.engine.SimpleEngine:
         raise chess.engine.EngineError("stockfish binary not found")
     proc = chess.engine.SimpleEngine.popen_uci(path, timeout=PROCESS_TIMEOUT_S)
     options = {**CONFIG_OPTIONS, "Skill Level": preset(session.strength)["skill"]}
-    proc.configure(options)
+    try:
+        proc.configure(options)
+    except Exception:
+        # A half-configured engine never reaches the registry; kill it now or
+        # its OS process leaks for the lifetime of the server.
+        log.warning("stockfish configure failed for game %s; killing", session.id, exc_info=True)
+        _kill_hard(proc)
+        try:
+            proc.close()
+        except Exception:
+            log.debug("stockfish close after configure failure failed", exc_info=True)
+        raise
     _processes[session.id] = proc
     session.sf = proc
     log.info(
