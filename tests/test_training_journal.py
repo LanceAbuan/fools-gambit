@@ -22,6 +22,24 @@ from training.selfplay import (
     parallel_self_play,
 )
 
+def test_journal_rotates_by_size(tmp_path):
+    path = tmp_path / "train_log.jsonl"
+    journal = TrainingJournal(path, max_bytes=180, backup_count=2)
+    try:
+        for i in range(20):
+            journal.append({"kind": "test", "i": i, "message": "x" * 40})
+    finally:
+        journal.close()
+
+    assert path.exists()
+    assert path.with_name(path.name + ".1").exists()
+    assert path.with_name(path.name + ".2").exists()
+    assert path.stat().st_size <= 180
+    # The active file remains valid JSONL after rotation.
+    for line in path.read_text(encoding="utf-8").splitlines():
+        json.loads(line)
+
+
 REQUIRED_ITERATION_KEYS = {
     "iteration",
     "loss",
