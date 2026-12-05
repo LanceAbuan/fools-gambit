@@ -103,8 +103,9 @@ impl PyBoard {
         self.pos.in_check()
     }
 
-    /// True when the game is over: no legal moves (checkmate/stalemate),
-    /// fifty-move rule, or insufficient material. Repetition draws are NOT
+    /// True when the game is over by an automatic rule: no legal moves
+    /// (checkmate/stalemate), the 75-move rule (halfmove clock >= 150), or
+    /// insufficient material. Repetition draws and fifty-move CLAIMS are NOT
     /// covered (the move stack is not tracked; the MCTS layer owns them).
     fn is_terminal(&self) -> bool {
         self.pos.is_terminal()
@@ -261,8 +262,8 @@ fn zobrist(fen: &str) -> PyResult<u64> {
 }
 
 /// `outcome(fen)` — `"1-0"`, `"0-1"` or `"1/2-1/2"` when the game is over
-/// (checkmate/stalemate/fifty-move/insufficient material), else `None`.
-/// Repetition claims are not covered (no move stack).
+/// (checkmate/stalemate/75-move/insufficient material), else `None`.
+/// Fifty-move and repetition claims are not covered (no move stack).
 #[pyfunction]
 fn outcome(fen: &str) -> PyResult<Option<&'static str>> {
     Ok(parse(fen)?.outcome())
@@ -451,14 +452,46 @@ impl PySearchConfig {
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
         root_noise: bool,
-        num_simulations: u32,
+        num_simulations: i64,
         virtual_loss: f64,
-        batch_size: usize,
+        batch_size: i64,
         seed: u64,
         forced_playouts: bool,
         fp_k: f64,
-    ) -> Self {
-        PySearchConfig {
+    ) -> PyResult<Self> {
+        if !cpuct.is_finite() || cpuct < 0.0 {
+            return Err(PyValueError::new_err("cpuct must be finite and >= 0"));
+        }
+        if !dirichlet_alpha.is_finite() || dirichlet_alpha <= 0.0 {
+            return Err(PyValueError::new_err(
+                "dirichlet_alpha must be finite and > 0",
+            ));
+        }
+        if !dirichlet_epsilon.is_finite() || !(0.0..=1.0).contains(&dirichlet_epsilon) {
+            return Err(PyValueError::new_err(
+                "dirichlet_epsilon must be finite and in [0, 1]",
+            ));
+        }
+        if !virtual_loss.is_finite() || virtual_loss < 0.0 {
+            return Err(PyValueError::new_err(
+                "virtual_loss must be finite and >= 0",
+            ));
+        }
+        if !fp_k.is_finite() || fp_k < 0.0 {
+            return Err(PyValueError::new_err("fp_k must be finite and >= 0"));
+        }
+        if num_simulations < 1 {
+            return Err(PyValueError::new_err("num_simulations must be >= 1"));
+        }
+        if batch_size < 1 {
+            return Err(PyValueError::new_err("batch_size must be >= 1"));
+        }
+        let num_simulations = u32::try_from(num_simulations)
+            .map_err(|_| PyValueError::new_err("num_simulations must fit in a u32"))?;
+        let batch_size = usize::try_from(batch_size).map_err(|_| {
+            PyValueError::new_err("batch_size is too large for this platform")
+        })?;
+        Ok(PySearchConfig {
             cpuct,
             dirichlet_alpha,
             dirichlet_epsilon,
@@ -469,7 +502,7 @@ impl PySearchConfig {
             seed,
             forced_playouts,
             fp_k,
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -546,6 +579,28 @@ struct PyBatchCallback {
     eval_positions: usize,
 }
 
+/// Validate the Python evaluator callback's flat output lengths for one wave.
+///
+/// `logits` must contain exactly one 4672-wide row per position and `values`
+/// exactly one scalar per position; trailing or missing entries are both a
+/// contract violation (silent truncation/padding would corrupt the tree).
+fn validate_eval_batch_shape(
+    logits_len: usize,
+    values_len: usize,
+    n: usize,
+) -> Result<(), String> {
+    let expected_logits = n
+        .checked_mul(POLICY_MOVES)
+        .ok_or_else(|| "eval batch is too large".to_string())?;
+    if logits_len != expected_logits || values_len != n {
+        return Err(format!(
+            "eval callback returned {} logit floats / {} values for {} positions; expected exactly {} logits (N, {}) and {} values (N,)",
+            logits_len, values_len, n, expected_logits, POLICY_MOVES, n
+        ));
+    }
+    Ok(())
+}
+
 impl PyBatchCallback {
     fn evaluate_via_python(&mut self, batch: &[Position]) -> PyResult<(Vec<f32>, Vec<f32>)> {
         Python::attach(|py| {
@@ -569,13 +624,8 @@ impl Evaluator for PyBatchCallback {
         }
         match self.evaluate_via_python(batch) {
             Ok((logits, values)) => {
-                if values.len() != n || logits.len() < n * POLICY_MOVES {
-                    self.error = Some(PyValueError::new_err(format!(
-                        "eval callback returned {} logit floats / {} values for {} positions; expected (N, {POLICY_MOVES}) logits and (N,) values",
-                        logits.len(),
-                        values.len(),
-                        n
-                    )));
+                if let Err(message) = validate_eval_batch_shape(logits.len(), values.len(), n) {
+                    self.error = Some(PyValueError::new_err(message));
                     (vec![0.0; n * POLICY_MOVES], vec![0.0; n])
                 } else {
                     self.eval_calls += 1;
@@ -672,4 +722,150 @@ fn gambit_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct ConfigArgs {
+        cpuct: f64,
+        alpha: f64,
+        epsilon: f64,
+        virtual_loss: f64,
+        fp_k: f64,
+        sims: i64,
+        batch_size: i64,
+    }
+
+    impl Default for ConfigArgs {
+        fn default() -> Self {
+            ConfigArgs {
+                cpuct: 1.5,
+                alpha: 0.3,
+                epsilon: 0.25,
+                virtual_loss: 1.0,
+                fp_k: 2.0,
+                sims: 64,
+                batch_size: 1,
+            }
+        }
+    }
+
+    impl ConfigArgs {
+        fn build(&self) -> PyResult<PySearchConfig> {
+            PySearchConfig::new(
+                self.cpuct,
+                self.alpha,
+                self.epsilon,
+                true,
+                self.sims,
+                self.virtual_loss,
+                self.batch_size,
+                0,
+                false,
+                self.fp_k,
+            )
+        }
+    }
+
+    #[test]
+    fn search_config_accepts_valid_and_boundary_values() {
+        let cfg = ConfigArgs::default().build().expect("default config is valid");
+        assert_eq!(cfg.cpuct, 1.5);
+        assert_eq!(cfg.dirichlet_alpha, 0.3);
+        assert_eq!(cfg.dirichlet_epsilon, 0.25);
+        assert_eq!(cfg.num_simulations, 64);
+        assert_eq!(cfg.virtual_loss, 1.0);
+        assert_eq!(cfg.batch_size, 1);
+        assert_eq!(cfg.fp_k, 2.0);
+
+        for cfg in [
+            ConfigArgs { cpuct: 0.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { epsilon: 0.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { epsilon: 1.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { virtual_loss: 0.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { fp_k: 0.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { sims: 1, ..ConfigArgs::default() }.build(),
+            ConfigArgs { batch_size: 1, ..ConfigArgs::default() }.build(),
+            ConfigArgs {
+                sims: i64::from(u32::MAX),
+                ..ConfigArgs::default()
+            }
+            .build(),
+        ] {
+            assert!(cfg.is_ok(), "boundary config must be accepted");
+        }
+    }
+
+    #[test]
+    fn search_config_rejects_non_finite_floats() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let results = [
+                ConfigArgs { cpuct: bad, ..ConfigArgs::default() }.build(),
+                ConfigArgs { alpha: bad, ..ConfigArgs::default() }.build(),
+                ConfigArgs { epsilon: bad, ..ConfigArgs::default() }.build(),
+                ConfigArgs {
+                    virtual_loss: bad,
+                    ..ConfigArgs::default()
+                }
+                .build(),
+                ConfigArgs { fp_k: bad, ..ConfigArgs::default() }.build(),
+            ];
+            for result in results {
+                assert!(result.is_err(), "non-finite {bad} must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn search_config_rejects_out_of_range_values() {
+        let results = [
+            ConfigArgs { cpuct: -0.01, ..ConfigArgs::default() }.build(),
+            ConfigArgs { alpha: 0.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { alpha: -1.0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { epsilon: -0.01, ..ConfigArgs::default() }.build(),
+            ConfigArgs { epsilon: 1.01, ..ConfigArgs::default() }.build(),
+            ConfigArgs {
+                virtual_loss: -0.01,
+                ..ConfigArgs::default()
+            }
+            .build(),
+            ConfigArgs { fp_k: -0.01, ..ConfigArgs::default() }.build(),
+            ConfigArgs { sims: 0, ..ConfigArgs::default() }.build(),
+            ConfigArgs { sims: -1, ..ConfigArgs::default() }.build(),
+            ConfigArgs {
+                sims: i64::from(u32::MAX) + 1,
+                ..ConfigArgs::default()
+            }
+            .build(),
+            ConfigArgs { batch_size: 0, ..ConfigArgs::default() }.build(),
+            ConfigArgs {
+                batch_size: -1,
+                ..ConfigArgs::default()
+            }
+            .build(),
+        ];
+        for result in results {
+            assert!(result.is_err(), "out-of-range config must be rejected");
+        }
+    }
+
+    #[test]
+    fn eval_callback_shape_is_exact() {
+        assert!(validate_eval_batch_shape(2 * POLICY_MOVES, 2, 2).is_ok());
+        for (logits, values) in [
+            (2 * POLICY_MOVES - 1, 2),
+            (2 * POLICY_MOVES + 1, 2),
+            (2 * POLICY_MOVES, 1),
+            (2 * POLICY_MOVES, 3),
+        ] {
+            assert!(
+                validate_eval_batch_shape(logits, values, 2).is_err(),
+                "logits={logits}, values={values} must be rejected for n=2"
+            );
+        }
+        assert!(validate_eval_batch_shape(usize::MAX, 0, 2).is_err());
+    }
 }

@@ -221,12 +221,14 @@ class TestBoardState:
             assert gambit_core.Board(fen).is_terminal() is expected, fen
             assert gambit_core.Board(fen).is_terminal() is chess.Board(fen).is_insufficient_material()
 
-    def test_terminal_fifty_move(self):
-        # Halfmove clock 100 with legal moves: draw, matching python-chess
-        # is_fifty_moves (mate/stalemate take precedence — excluded here).
-        fen = "8/8/8/8/8/1k6/8/1K1R4 w - - 100 80"
-        assert gambit_core.Board(fen).is_terminal() is True
-        assert chess.Board(fen).is_fifty_moves() is True
+    def test_terminal_seventyfive_move_automatic(self):
+        # Clock 100 is a fifty-move CLAIM only; the automatic rule is 75
+        # moves (clock 150), matching python-chess is_seventyfive_moves().
+        for clock, expected in ((100, False), (149, False), (150, True)):
+            fen = f"8/8/8/8/8/1k6/8/1K1R4 w - - {clock} 80"
+            assert gambit_core.Board(fen).is_terminal() is expected
+            assert chess.Board(fen).is_fifty_moves() is True
+            assert chess.Board(fen).is_seventyfive_moves() is expected
 
     def test_step_batch(self):
         fens = [chess.STARTING_FEN] * 5
@@ -300,14 +302,14 @@ class TestDifferentialFuzz:
                 )
                 # 3. Check/terminal state identical. The Python side mirrors
                 # the documented is_terminal semantics exactly: no legal
-                # moves (mate/stalemate), fifty-move, or insufficient
-                # material. Repetition draws are excluded by design (no move
-                # stack; the MCTS layer owns repetition state).
+                # moves (mate/stalemate), the automatic 75-move rule, or
+                # insufficient material. Fifty-move claims and repetition
+                # draws are excluded by design (the MCTS layer owns them).
                 assert rust.in_check() == board.is_check()
                 rust_terminal = rust.is_terminal()
                 py_terminal = (
                     not any(board.legal_moves)
-                    or board.is_fifty_moves()
+                    or board.is_seventyfive_moves()
                     or board.is_insufficient_material()
                 )
                 assert rust_terminal == py_terminal, (
