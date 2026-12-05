@@ -273,11 +273,17 @@ def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
 def record_to_buffer_examples(record: dict[str, Any]) -> list[dict[str, Any]]:
     """Spool record -> the exact ``TrainingBuffer.add`` payload shape.
 
-    Same keys the python self-play path feeds the buffer (pipeline.py):
-    ``{"board_tensor": (104,8,8) f32, "policy": (4672,) f32, "value": float}``.
+    Mirrors the python self-play path (pipeline.py): board tensor, policy,
+    value, and the PCR policy mask. Dropping the mask here would silently
+    re-enable policy training on value-only rows.
     """
     return [
-        {"board_tensor": ex["board_tensor"], "policy": ex["policy"], "value": ex["value"]}
+        {
+            "board_tensor": ex["board_tensor"],
+            "policy": ex["policy"],
+            "value": ex["value"],
+            "policy_mask": 0.0 if ex.get("policy_masked") else 1.0,
+        }
         for ex in record["examples"]
     ]
 
