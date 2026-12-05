@@ -126,7 +126,7 @@ class TestWithinRunPromotion:
         data = tmp_path / "data"
         calls: list[dict[str, object]] = []
 
-        def scripted(candidate, champion, _device, _arena_config, ctag, htag):
+        def scripted(candidate, champion, _device, _arena_config, ctag, htag, on_progress=None):
             calls.append(
                 {
                     "candidate_tag": ctag,
@@ -336,7 +336,7 @@ class TestChampionPointerIntegrity:
         runs = tmp_path / "runs"
         data = tmp_path / "data"
 
-        def scripted(candidate, champion, _device, _arena_config, ctag, htag):
+        def scripted(candidate, champion, _device, _arena_config, ctag, htag, on_progress=None):
             return MatchResult(candidate=ctag, champion=htag, games=16, wins=0, draws=0, losses=16)
 
         monkeypatch.setattr(pipeline, "_arena_match", scripted)
@@ -353,7 +353,7 @@ class TestChampionPointerIntegrity:
         runs = tmp_path / "runs"
         data = tmp_path / "data"
 
-        def scripted(candidate, champion, _device, _arena_config, ctag, htag):
+        def scripted(candidate, champion, _device, _arena_config, ctag, htag, on_progress=None):
             if not scripted.called:  # type: ignore[attr-defined]
                 scripted.called = True  # type: ignore[attr-defined]
                 return MatchResult(candidate=ctag, champion=htag, games=16, wins=12, draws=4, losses=0)
