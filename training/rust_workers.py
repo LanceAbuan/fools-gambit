@@ -682,6 +682,7 @@ def collect_from_spool(
                 break
             time.sleep(poll_s)
             continue
+        progressed = False
         for path in candidates:
             if len(games) >= want:
                 break
@@ -695,10 +696,14 @@ def collect_from_spool(
                 ):
                     continue
                 record = decode_game_record(raw)
-            except RecordError as exc:
+            except FileNotFoundError:
+                # A concurrent purge/claim removed it after the scan.
+                continue
+            except (RecordError, OSError) as exc:
                 log.error("[RUST-SPOOL] rejecting %s: %s", path.name, exc)
                 with contextlib.suppress(OSError):
                     os.replace(path, rejected / path.name)
+                progressed = True
                 continue
             try:
                 os.replace(path, claimed / path.name)
@@ -707,6 +712,13 @@ def collect_from_spool(
                 continue
             record[CLAIM_KEY] = path.name
             games.append(record)
+            progressed = True
+        if not progressed and len(games) < want:
+            # Stale/misnamed files can remain in the inbox. Do not spin on
+            # them; wait for new data or the timeout.
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_s)
     return games
 
 # --- model pointer store (weight versioning + hot-reload) --------------------
