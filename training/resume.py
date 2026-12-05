@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import time
+import zipfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -355,24 +356,32 @@ def save_run_state(
         "ts": time.time(),
     }
     target = paths.state / f"{STATE_PREFIX}{steps:06d}.pt"
-    # Atomic save: write a sibling temp file, flush+fsync, then rename. A crash
-    # or a torn write during torch.save previously left a half-written state at
-    # the FINAL path, and _prune_state_files then deleted the last good one -
-    # i.e. a single bad save could destroy the only resume point.
+    # Atomic save: write a sibling temp file, flush+fsync, verify the container,
+    # then rename. A crash or a torn write during torch.save previously left a
+    # half-written state at the FINAL path, and _prune_state_files then deleted
+    # the last good one - i.e. a single bad save could destroy the only resume
+    # point. Verification is a zip CRC/structure check, not a full torch.load:
+    # materialising a multi-GB state just to validate it is what caused the
+    # memory-pressure failures this path must survive.
     tmp = target.with_suffix(target.suffix + ".tmp")
-    with open(tmp, "wb") as fh:
-        torch.save(payload, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, target)
-    # Only prune once the new state is known to load.
     try:
-        torch.load(target, map_location="cpu", weights_only=False)
-    except Exception:
-        log.exception("[RESUME] new state %s does not reload; keeping older states", target.name)
+        with open(tmp, "wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with zipfile.ZipFile(tmp) as archive:
+            bad_member = archive.testzip()
+        if bad_member is not None:
+            raise OSError(f"corrupt state member {bad_member!r}")
+        os.replace(tmp, target)
+    except BaseException:
+        # Never unlink the previous valid state. The temp sibling is the only
+        # artifact this failed save owns.
         with contextlib.suppress(OSError):
-            target.unlink()
+            tmp.unlink()
         raise
+    # Prune only after the new state is durable and structurally valid. Keep
+    # two, so even a semantic load failure leaves the previous resume point.
     _prune_state_files(paths)
     log.info(
         "[RESUME] state saved: %s (iter %d, steps %d, buffer %d)",
