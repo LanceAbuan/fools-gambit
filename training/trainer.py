@@ -35,6 +35,8 @@ from .value_targets import (
     wdl_soft_cross_entropy,
 )
 
+__all__ = ["wdl_distributions", "wdl_targets", "wdl_value_loss"]
+
 log = logging.getLogger(__name__)
 log.setLevel(logging.INFO)
 
