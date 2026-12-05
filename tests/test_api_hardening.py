@@ -98,9 +98,11 @@ def test_expired_sessions_filters_by_status_and_ttl(
 
 def test_static_mount_serves_built_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     dist = tmp_path / "dist"
-    dist.mkdir()
-    (dist / "index.html").write_text("<html><body>FOOL-INDEX</body></html>", encoding="utf-8")
-    (dist / "app.js").write_text("console.log('fool')", encoding="utf-8")
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text(
+        '<html><body><div id="app">FOOL-INDEX</div></body></html>', encoding="utf-8"
+    )
+    (dist / "assets" / "app.js").write_text("console.log('fool')", encoding="utf-8")
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "static.db")
     monkeypatch.setattr(config, "WEB_DIST", dist)
     db.reset_for_tests()
@@ -109,7 +111,7 @@ def test_static_mount_serves_built_client(tmp_path: Path, monkeypatch: pytest.Mo
         index = client.get("/")
         assert index.status_code == 200
         assert "FOOL-INDEX" in index.text
-        assert client.get("/app.js").status_code == 200
+        assert client.get("/assets/app.js").status_code == 200
         assert client.get("/api/health").json()["ok"] is True  # API still wins
         # SPA fallback: client-side routes resolve to index.html on hard navigation
         deep = client.get("/play")
@@ -117,6 +119,21 @@ def test_static_mount_serves_built_client(tmp_path: Path, monkeypatch: pytest.Mo
         assert "FOOL-INDEX" in deep.text
         # unknown /api paths 404 as JSON, never masquerade as the SPA
         assert client.get("/api/definitely-not-here").status_code == 404
+
+
+def test_non_svelte_bundle_is_not_served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text(
+        '<html><body><div id="root">REACT-INDEX</div></body></html>', encoding="utf-8"
+    )
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "react.db")
+    monkeypatch.setattr(config, "WEB_DIST", dist)
+    db.reset_for_tests()
+    engine.reset_for_tests()
+    with TestClient(create_app()) as client:
+        assert client.get("/").status_code == 404
+        assert client.get("/play").status_code == 404
 
 
 def test_no_static_mount_when_dist_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

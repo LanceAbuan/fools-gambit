@@ -30,6 +30,8 @@ export interface NewGameResponse {
   game_id: string;
   fen: string;
   orientation: Color;
+  /** Capability token for mutations (also set as an HttpOnly cookie). */
+  play_token?: string;
 }
 
 /** GET /api/metrics — mirrors the WS `train` metrics payload.
@@ -42,7 +44,11 @@ export interface MetricsSnapshot {
   elo: number | null;
   loss: number | null;
   win_rate: number | null;
-  games_played: number;
+  games_played: number | null;
+  /** False when the server has no metrics file yet (not a real zero run). */
+  available?: boolean;
+  /** Provenance marker: metrics_file | unavailable. */
+  source?: string;
   /** Active regime label (e.g. "scratch") when the backend reports one. */
   regime?: string | null;
   /** Champion checkpoint id when present. */
@@ -138,6 +144,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(`${API_BASE}/api${path}`, {
       ...init,
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json', ...init?.headers },
     });
   } catch (e) {
@@ -160,10 +167,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function post<T>(path: string, body?: unknown): Promise<T> {
+async function post<T>(path: string, body?: unknown, token?: string | null): Promise<T> {
   return request<T>(path, {
     method: 'POST',
     body: body === undefined ? undefined : JSON.stringify(body),
+    headers: token ? { 'X-Play-Token': token } : undefined,
   });
 }
 
@@ -194,20 +202,25 @@ export async function move(
   from: string,
   to: string,
   promotion?: string,
+  token?: string | null,
 ): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/move`, {
-    from,
-    to,
-    ...(promotion ? { promotion } : {}),
-  });
+  return post<GameState>(
+    `/play/${encodeURIComponent(gameId)}/move`,
+    {
+      from,
+      to,
+      ...(promotion ? { promotion } : {}),
+    },
+    token,
+  );
 }
 
-export async function undo(gameId: string): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/undo`);
+export async function undo(gameId: string, token?: string | null): Promise<GameState> {
+  return post<GameState>(`/play/${encodeURIComponent(gameId)}/undo`, undefined, token);
 }
 
-export async function resign(gameId: string): Promise<GameState> {
-  return post<GameState>(`/play/${encodeURIComponent(gameId)}/resign`);
+export async function resign(gameId: string, token?: string | null): Promise<GameState> {
+  return post<GameState>(`/play/${encodeURIComponent(gameId)}/resign`, undefined, token);
 }
 
 export async function games(
