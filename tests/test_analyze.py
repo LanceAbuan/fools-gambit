@@ -7,7 +7,9 @@ resolves and skip otherwise.
 """
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -329,6 +331,149 @@ def test_cache_never_stores_errors(client: TestClient, monkeypatch: pytest.Monke
     assert first.status_code == second.status_code == 200
     assert first.json()["engines"]["stockfish"]["available"] is False
     assert calls["n"] == 2  # errors are never cached
+
+
+# ---------------------------------------------------------------------------
+# Admission control + executor isolation
+# ---------------------------------------------------------------------------
+
+
+def test_fool_entry_fails_fast_when_admission_is_full(monkeypatch: pytest.MonkeyPatch):
+    """The Fool path must fail fast instead of parking a worker behind a full queue."""
+    analyze.reset_for_tests()
+    called = False
+
+    def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {"available": True}
+
+    monkeypatch.setattr(analyze, "_fool_analyze_sync", fake_fool)
+
+    async def scenario() -> dict[str, Any]:
+        sem = analyze._semaphore()
+        for _ in range(analyze._ANALYZE_SLOTS):
+            await sem.acquire()
+        try:
+            return await analyze._fool_entry(chess.Board(), 8, 1)
+        finally:
+            for _ in range(analyze._ANALYZE_SLOTS):
+                sem.release()
+
+    try:
+        entry = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert entry["available"] is False
+    assert entry["error"] == analyze.QUEUE_FULL_ERROR
+    assert called is False
+
+
+def test_stockfish_entry_fails_fast_when_admission_is_full(monkeypatch: pytest.MonkeyPatch):
+    """The Stockfish path must be gated by the same admission semaphore as the Fool."""
+    analyze.reset_for_tests()
+    called = False
+
+    def fake_stockfish(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return _stockfish_payload(depth, multipv)
+
+    monkeypatch.setattr(analyze, "_stockfish_analyze_sync", fake_stockfish)
+
+    async def scenario() -> dict[str, Any]:
+        sem = analyze._semaphore()
+        for _ in range(analyze._ANALYZE_SLOTS):
+            await sem.acquire()
+        try:
+            return await analyze._stockfish_entry(chess.Board(), 6, 1)
+        finally:
+            for _ in range(analyze._ANALYZE_SLOTS):
+                sem.release()
+
+    try:
+        entry = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert entry["available"] is False
+    assert entry["error"] == analyze.QUEUE_FULL_ERROR
+    assert entry["depth"] == 6
+    assert called is False
+
+
+def test_engine_entries_use_dedicated_executor(monkeypatch: pytest.MonkeyPatch):
+    """Analysis must not borrow the default executor used by gameplay persistence."""
+    analyze.reset_for_tests()
+    thread_names: dict[str, str] = {}
+
+    def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+        thread_names["fool"] = threading.current_thread().name
+        return {
+            "available": True,
+            "label": analyze.FOOL_LABEL,
+            "checkpoint": "test",
+            "elo": 800.0,
+            "visits": visits,
+            "root_value": 0.0,
+            "score_cp": 0,
+            "mate": None,
+            "expected_white": 0.5,
+            "best_move": None,
+            "best_san": None,
+            "pv": [],
+            "top": [],
+            "elapsed_ms": None,
+            "error": None,
+        }
+
+    def fake_stockfish(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
+        thread_names["stockfish"] = threading.current_thread().name
+        return _stockfish_payload(depth, multipv)
+
+    def no_default_executor(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("analysis must not use asyncio.to_thread")
+
+    monkeypatch.setattr(analyze, "_fool_analyze_sync", fake_fool)
+    monkeypatch.setattr(analyze, "_stockfish_analyze_sync", fake_stockfish)
+    monkeypatch.setattr(analyze.asyncio, "to_thread", no_default_executor)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        fool, stockfish_entry = await asyncio.gather(
+            analyze._fool_entry(chess.Board(), 8, 1),
+            analyze._stockfish_entry(chess.Board(), 6, 1),
+        )
+        return fool, stockfish_entry
+
+    try:
+        fool_entry, sf_entry = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert fool_entry["available"] is True
+    assert sf_entry["available"] is True
+    assert thread_names["fool"].startswith("fsg-analyze")
+    assert thread_names["stockfish"].startswith("fsg-analyze")
+
+
+def test_stockfish_entry_releases_admission_slot_on_failure(monkeypatch: pytest.MonkeyPatch):
+    """A failed engine call must not leak its admission slot."""
+    analyze.reset_for_tests()
+
+    def unavailable(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
+        raise analyze._StockfishUnavailableError("no binary")
+
+    monkeypatch.setattr(analyze, "_stockfish_analyze_sync", unavailable)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        first = await analyze._stockfish_entry(chess.Board(), 6, 1)
+        second = await analyze._stockfish_entry(chess.Board(), 6, 1)
+        return first, second
+
+    try:
+        first, second = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert first["error"] == "no binary"
+    assert second["error"] == "no binary"  # a leaked slot would report queue-full
 
 
 # ---------------------------------------------------------------------------
