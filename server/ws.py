@@ -60,7 +60,10 @@ def _now() -> str:
 
 def lobby_state() -> list[dict[str, Any]]:
     """Active games for the Watch tab. ``opponent``/``strength`` added in WP-A slice 2;
-    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape."""
+    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape.
+
+    Finished sessions stay in the process cache (bounded, lazily rehydrated) but
+    are not live games, so they are excluded from the lobby payload."""
     return [
         {
             "game_id": s.id,
@@ -71,6 +74,7 @@ def lobby_state() -> list[dict[str, Any]]:
             "strength": s.strength,
         }
         for s in engine.all_sessions()
+        if s.status == "active"
     ]
 
 

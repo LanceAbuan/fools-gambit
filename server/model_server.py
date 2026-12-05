@@ -187,7 +187,10 @@ class ModelServer:
             import torch
 
             device_type = champion.device.type
-            del champion.model, champion.evaluator
+            # Champion is a frozen dataclass: its fields cannot be deleted.
+            # Drop our reference to the snapshot instead; the tensors are
+            # released once no caller holds it either.
+            champion = None
             if device_type == "cuda":
                 torch.cuda.empty_cache()
             log.info("champion model released (device %s)", device_type)

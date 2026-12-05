@@ -56,3 +56,22 @@ def test_lobby_topic_lists_active_games(client):
         msg = ws.receive_json()
         assert msg["type"] == "lobby"
         assert len(msg["payload"]["active_games"]) >= 1
+
+
+def test_lobby_excludes_finished_games(client):
+    gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+    assert client.post(f"/api/play/{gid}/resign").status_code == 200
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        msg = ws.receive_json()
+        assert gid not in {g["game_id"] for g in msg["payload"]["active_games"]}
+
+def test_lobby_excludes_finished_games(client):
+    """The lobby is the live-games feed: a resigned game leaves it immediately."""
+    gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+    assert client.post(f"/api/play/{gid}/resign").status_code == 200
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        msg = ws.receive_json()
+    assert msg["type"] == "lobby"
+    assert msg["payload"]["active_games"] == []

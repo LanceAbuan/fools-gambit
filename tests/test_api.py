@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import chess
 import pytest
 from fastapi.testclient import TestClient
 
@@ -78,6 +79,22 @@ def test_active_game_snapshot_reason_is_null(client):
     snap = client.get(f"/api/play/{gid}").json()
     assert snap["status"] == "active"
     assert snap["reason"] is None
+
+
+def test_claimable_threefold_finishes_without_assertion(client):
+    """A claimable draw is terminal for the casual-game policy, not a 500."""
+    gid = _new_game(client).json()["game_id"]
+    session = engine.get_session(gid)
+    # Two full knight-shuffle cycles: the start position has occurred three
+    # times, so is_game_over(claim_draw=True) is true while outcome() without
+    # the claim flag would be None.
+    for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
+        session.board.push(chess.Move.from_uci(uci))
+    assert session.board.is_game_over(claim_draw=True)
+    engine._finish_if_over(session)
+    assert session.status == "finished"
+    assert session.winner == "draw"
+    assert session.reason == "threefold_repetition"
 
 
 def test_unknown_game_404(client):

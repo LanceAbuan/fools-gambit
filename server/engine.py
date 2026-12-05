@@ -150,8 +150,12 @@ def all_sessions() -> list[Session]:
 def _finish_if_over(session: Session) -> None:
     if not session.board.is_game_over(claim_draw=True):
         return
-    outcome = session.board.outcome()
-    assert outcome is not None  # is_game_over() guarantees an outcome
+    # Same claim_draw semantics as the guard above: a claimable threefold / fifty-
+    # move draw is "over" for is_game_over(claim_draw=True) but outcome() without
+    # the flag returns None for it, which used to trip the assert below.
+    outcome = session.board.outcome(claim_draw=True)
+    if outcome is None:  # defensive: is_game_over(claim_draw=True) implies one
+        return
     session.status = "finished"
     if outcome.winner is chess.WHITE:
         session.winner, session.reason = "white", outcome.termination.name.lower()
@@ -426,7 +430,7 @@ def get_session(gid: str) -> Session:
             finished = [
                 key
                 for key, sess in _sessions.items()
-                if key != gid and getattr(sess, "finished", False)
+                if key != gid and sess.status == "finished"
             ]
             for key in finished[: max(len(_sessions) - MAX_CACHED_SESSIONS, 0)]:
                 _sessions.pop(key, None)
