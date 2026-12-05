@@ -58,6 +58,34 @@ def test_move_then_fool_reply(client):
     assert len(snap["moves"]) == 2  # the Fool replied
 
 
+def test_play_token_required_for_mutations(client):
+    created = _new_game(client).json()
+    gid = created["game_id"]
+    token = created["play_token"]
+    assert token
+
+    # A different client has no cookie/header and cannot mutate the game.
+    client.cookies.clear()
+    r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
+    assert r.status_code == 403
+
+    r = client.post(
+        f"/api/play/{gid}/move",
+        json={"from": "e2", "to": "e4"},
+        headers={"X-Play-Token": token},
+    )
+    assert r.status_code == 200
+
+    # The raw token is never stored; only its hash is.
+    row = db.tx(
+        lambda conn: conn.execute(
+            "SELECT play_token_hash FROM games WHERE id = ?", (gid,)
+        ).fetchone()
+    )
+    assert row["play_token_hash"] == engine.hash_play_token(token)
+    assert token not in row["play_token_hash"]
+
+
 def test_illegal_move_422(client):
     gid = _new_game(client).json()["game_id"]
     r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e5"})

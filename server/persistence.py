@@ -37,6 +37,7 @@ class PersistenceSnapshot:
     moves: tuple[tuple[str, str, str], ...]
     pgn: str | None
     version: int = 0
+    play_token_hash: str | None = None
 
     @property
     def id(self) -> str:

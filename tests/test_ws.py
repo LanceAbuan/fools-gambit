@@ -17,9 +17,17 @@ def client(tmp_path, monkeypatch):
 
 
 def test_subscribe_sends_state_then_position(client):
-    gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+    created = client.post("/api/play/new", json={"color": "white"}).json()
+    gid = created["game_id"]
     with client.websocket_connect("/ws") as ws:
-        ws.send_json({"seq": 1, "type": "subscribe", "topic": f"game:{gid}"})
+        ws.send_json(
+            {
+                "seq": 1,
+                "type": "subscribe",
+                "topic": f"game:{gid}",
+                "token": created["play_token"],
+            }
+        )
         state = ws.receive_json()
         assert state["type"] == "state"
         assert state["payload"]["game_id"] == gid
