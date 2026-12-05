@@ -69,7 +69,6 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    db.connect()
     app.include_router(play.router, prefix="/api")
     app.include_router(games.router, prefix="/api")
     app.include_router(train.router, prefix="/api")
