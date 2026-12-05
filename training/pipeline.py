@@ -58,12 +58,16 @@ from .resume import (
     validate_profile_signature,
 )
 from .rust_workers import (
+    ack_spool_claims,
+    claim_names,
     collect_from_spool,
     export_model_to_onnx,
     prune_exported_models,
     prune_processed_games,
     purge_stale_games,
+    recover_spool_claims,
     record_to_selfplay_result,
+    reject_spool_claims,
 )
 from .selfplay import (
     ArenaConfig,
@@ -806,6 +810,14 @@ def run_training(
     rust_backend = profile.selfplay_backend == "rust_workers"
     onnx_dir = paths.root / "onnx"
     spool_dir = Path(profile.spool_dir) if profile.spool_dir else paths.root / "spool"
+    # TRN-005: claims are acknowledged only after a run state containing them
+    # is durable. Recover any in-flight claims from a previous process now.
+    pending_claims: list[str] = []
+    if rust_backend:
+        committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
+        if not isinstance(committed_claims, (list, tuple)):
+            committed_claims = []
+        recover_spool_claims(spool_dir, [str(name) for name in committed_claims])
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
@@ -917,9 +929,30 @@ def run_training(
                         versions,
                         current_weight_version,
                     )
-                games_this_iter = [
-                    record_to_selfplay_result(r, tb=tb_corrector) for r in spool_records
-                ]
+                games_this_iter = []
+                bad_records = []
+                for record in spool_records:
+                    try:
+                        games_this_iter.append(
+                            record_to_selfplay_result(record, tb=tb_corrector)
+                        )
+                    except Exception:
+                        # One poison record must not abort the whole batch
+                        # after every claim was already moved. Quarantine it
+                        # and keep the valid neighbors.
+                        log.exception(
+                            "[RUST-SPOOL] could not convert claimed game %s",
+                            record.get("worker_id", "?"),
+                        )
+                        bad_records.append(record)
+                # Claims stay in claimed/ until the run state containing these
+                # games is durable (see save_run_state below).
+                pending_claims.extend(claim_names(spool_records))
+                if bad_records:
+                    bad_names = claim_names(bad_records)
+                    reject_spool_claims(spool_dir, bad_names)
+                    bad_set = set(bad_names)
+                    pending_claims = [c for c in pending_claims if c not in bad_set]
             else:
                 games_this_iter = provider.collect(
                     evaluator,
@@ -1222,7 +1255,10 @@ def run_training(
                         champion_glicko=(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
+                        spool_claims=pending_claims,
                     )
+                    ack_spool_claims(spool_dir, pending_claims)
+                    pending_claims.clear()
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
                         tag,
@@ -1545,7 +1581,10 @@ def run_training(
                 champion_elo=champion_elo,
                 profile=profile,
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
+                spool_claims=pending_claims,
             )
+            ack_spool_claims(spool_dir, pending_claims)
+            pending_claims.clear()
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
             if regime.hf_repo:

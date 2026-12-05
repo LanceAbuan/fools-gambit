@@ -68,6 +68,30 @@ def buffer_fingerprint(buffer: TrainingBuffer) -> tuple[int, str]:
     return len(buffer), repr(summary)
 
 
+def test_spool_claims_are_persisted_with_state(tmp_path):
+    paths = create_run(get_regime("scratch"), "claims-rt", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=10)
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=1,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        spool_claims=["game-a.jsonl", "game-b.jsonl"],
+    )
+    loaded = load_latest_run_state(paths)
+    assert loaded is not None
+    assert loaded["spool_claims"] == ["game-a.jsonl", "game-b.jsonl"]
+
+
 class TestRunStateRoundtrip:
     def test_save_then_restore_rebuilds_everything(self, tmp_path):
         torch.manual_seed(0)
