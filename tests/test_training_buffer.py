@@ -129,3 +129,9 @@ class TestTrainingBuffer:
         assert [ex["value"] for ex in logical] == [float(i) for i in range(150, 250)]
         for index in (0, 1, 50, 99, -1, -100):
             assert buf.buffer[index] is logical[index]
+
+    def test_zero_capacity_discards_like_deque(self):
+        buf = TrainingBuffer(max_size=0)
+        buf.add([self._make_example()])
+        assert len(buf.buffer) == 0
+        assert buf.sample(4) is None
