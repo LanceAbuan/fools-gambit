@@ -51,6 +51,8 @@ export interface GameSnapshot {
   gameStarted: boolean;
   /** Persistent start failure; retry uses this exact config. */
   startError: StartFailure | null;
+  /** Capability token for this game's mutations (memory only). */
+  playToken: string | null;
 }
 
 /**
@@ -92,6 +94,7 @@ class GameStore {
     strength: 'curious',
     gameStarted: false,
     startError: null,
+    playToken: null,
   };
 
   // ---- external store plumbing -------------------------------------------
@@ -215,6 +218,7 @@ class GameStore {
         mode: 'live',
         backendUp: true,
         gameId: created.game_id,
+        playToken: created.play_token ?? null,
         playColor: created.orientation,
         orientation: created.orientation,
         resigned: false,
@@ -258,6 +262,7 @@ class GameStore {
     this.set({
       mode: 'demo',
       gameId: null,
+      playToken: null,
       gameStarted: true,
       opponent,
       strength,
@@ -350,7 +355,13 @@ class GameStore {
     if (this.state.turn !== (this.state.playColor === 'white' ? 'w' : 'b')) return false;
     this.set({ thinking: true });
     try {
-      const snap = await api.move(this.state.gameId, from, to, promotion);
+      const snap = await api.move(
+        this.state.gameId,
+        from,
+        to,
+        promotion,
+        this.state.playToken,
+      );
       this.applySnapshot(snap);
       this.setNotice(null);
       return true;
@@ -395,7 +406,7 @@ class GameStore {
   private async liveUndo(): Promise<void> {
     if (!this.state.gameId || this.state.thinking) return;
     try {
-      const snap = await api.undo(this.state.gameId);
+      const snap = await api.undo(this.state.gameId, this.state.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
@@ -416,7 +427,7 @@ class GameStore {
     if (!this.state.gameId || this.state.thinking) return;
     this.set({ resigned: true, thinking: false });
     try {
-      const snap = await api.resign(this.state.gameId);
+      const snap = await api.resign(this.state.gameId, this.state.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
