@@ -65,6 +65,8 @@ export class GameStore {
   mode = $state<Mode>('demo');
   backendUp = $state<boolean | null>(null);
   gameId = $state<string | null>(null);
+  /** Capability token for this game's mutations (never persisted to disk). */
+  playToken = $state<string | null>(null);
   notice = $state<string | null>(null);
   /** The color the human plays in this game (flip() may change `orientation` only). */
   playColor = $state<'white' | 'black'>('white');
@@ -188,6 +190,7 @@ export class GameStore {
       this.mode = 'live';
       this.backendUp = true;
       this.gameId = created.game_id;
+      this.playToken = created.play_token ?? null;
       this.opponent = opponent;
       this.strength = strength;
       this.gameStarted = true;
@@ -236,6 +239,7 @@ export class GameStore {
     this.engine = new Chess();
     this.mode = 'demo';
     this.gameId = null;
+    this.playToken = null;
     this.gameStarted = true;
     this.opponent = opponent;
     this.strength = strength;
@@ -329,7 +333,7 @@ export class GameStore {
     if (this.turn !== (this.playColor === 'white' ? 'w' : 'b')) return false;
     this.thinking = true;
     try {
-      const snap = await api.move(this.gameId, from, to, promotion);
+      const snap = await api.move(this.gameId, from, to, promotion, this.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
       return true;
@@ -380,7 +384,7 @@ export class GameStore {
   private async liveUndo(): Promise<void> {
     if (!this.gameId || this.thinking) return;
     try {
-      const snap = await api.undo(this.gameId); // 200 = take-back accepted
+      const snap = await api.undo(this.gameId, this.playToken); // 200 = take-back accepted
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
@@ -402,7 +406,7 @@ export class GameStore {
     this.resigned = true;
     this.thinking = false;
     try {
-      const snap = await api.resign(this.gameId);
+      const snap = await api.resign(this.gameId, this.playToken);
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
