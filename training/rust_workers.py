@@ -285,8 +285,9 @@ def decode_game_record(record: dict[str, Any]) -> dict[str, Any]:
 def read_game_record_header(path: Path) -> dict[str, Any]:
     """Parse one spool JSONL file without decoding tensor payloads."""
     try:
-        record = json.loads(Path(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        text = Path(path).read_text(encoding="utf-8")
+        record = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RecordError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(record, dict):
         raise RecordError("record must be a JSON object")
