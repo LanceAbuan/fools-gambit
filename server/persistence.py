@@ -36,7 +36,7 @@ class PersistenceSnapshot:
     fens: tuple[str, ...]
     moves: tuple[tuple[str, str, str], ...]
     pgn: str | None
-    version: int
+    version: int = 0
 
     @property
     def id(self) -> str:
