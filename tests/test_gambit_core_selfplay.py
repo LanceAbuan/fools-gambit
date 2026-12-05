@@ -49,20 +49,38 @@ def _find_dylib():
     env = os.environ.get("ORT_DYLIB_PATH")
     if env and pathlib.Path(env).is_file():
         return pathlib.Path(env)
-    for hit in sorted((ROOT / "target").glob("**/onnxruntime.dll")):
-        return hit
+    candidates = [
+        ROOT / "target",
+        pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "onnxruntime" / "capi",
+        pathlib.Path(sys.prefix)
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+        / "onnxruntime"
+        / "capi",
+    ]
+    for base in candidates:
+        for pattern in ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib"):
+            for hit in sorted(base.glob(f"**/{pattern}")):
+                return hit
     return None
+
+
+def _missing(message: str) -> None:
+    if os.environ.get("FSG_REQUIRE_ORT") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
 
 
 @pytest.fixture(scope="module")
 def selfplay_env():
     if not hasattr(gambit_core, "selfplay_game"):
-        pytest.skip("wheel built without --features onnx (no selfplay_game)")
+        _missing("wheel built without --features onnx (no selfplay_game)")
     if not MODEL_PATH.is_file():
-        pytest.skip("models/gambitnet-v2.onnx missing (run scripts/export_onnx.py)")
+        _missing("models/gambitnet-v2.onnx missing (run scripts/export_onnx.py)")
     dylib = _find_dylib()
     if dylib is None:
-        pytest.skip("onnxruntime dylib not found under target/ (set ORT_DYLIB_PATH)")
+        _missing("onnxruntime dylib not found (set ORT_DYLIB_PATH)")
     # The rust ort loader resolves the dylib itself; pin it for determinism.
     # (python onnxruntime is unaffected: it ships and loads its own dll.)
     old = os.environ.get("ORT_DYLIB_PATH")
@@ -94,14 +112,24 @@ def test_selfplay_record_schema(selfplay_env):
     assert n > 0
     assert n == len(out["moves"]) == len(out["ucis"]) == len(out["fens"]) == len(out["examples"])
     for ex in out["examples"]:
-        assert set(ex.keys()) == {"board_tensor", "policy", "value"}
+        assert set(ex.keys()) == {
+            "board_tensor",
+            "policy",
+            "value",
+            "policy_masked",
+            "root_value",
+        }
         bt, pol = np.asarray(ex["board_tensor"]), np.asarray(ex["policy"])
         assert bt.shape == (104, 8, 8) and bt.dtype == np.float32
         assert pol.shape == (4672,) and pol.dtype == np.float32
         assert np.isfinite(bt).all() and np.isfinite(pol).all()
         assert float(pol.min()) >= 0.0
         assert abs(float(pol.sum()) - 1.0) < 1e-4, "policy = normalized visit counts"
-        assert ex["value"] in (-1.0, 0.0, 1.0)
+        assert isinstance(ex["policy_masked"], bool)
+        assert -1.0 <= float(ex["root_value"]) <= 1.0
+        assert -1.0 <= float(ex["value"]) <= 1.0
+        if out["termination"] == "game-over":
+            assert ex["value"] in (-1.0, 0.0, 1.0)
 
 def test_selfplay_replay_sans_planes_fens(selfplay_env):
     """Full replay gate: ucis legal under python-chess, SANs bit-equal to
@@ -120,8 +148,13 @@ def test_selfplay_replay_sans_planes_fens(selfplay_env):
         assert np.array_equal(np.asarray(ex["board_tensor"]), expected_planes), (
             f"v2 planes diverge from python at ply {i} (history truncation?)"
         )
-        expected_value = outcome if board.turn == chess.WHITE else -outcome
-        assert float(ex["value"]) == expected_value, f"value label wrong at ply {i}"
+        if out["termination"] == "game-over":
+            expected_value = outcome if board.turn == chess.WHITE else -outcome
+            assert float(ex["value"]) == expected_value, f"value label wrong at ply {i}"
+        else:
+            # Censored max-ply games use the per-ply root value (soft-Z), not
+            # a synthetic draw label.
+            assert float(ex["value"]) == float(ex["root_value"])
         board.push(move)
         assert out["fens"][i] == board.fen(), f"FEN mismatch at ply {i}"
     if out["termination"] == "game-over":
@@ -216,7 +249,7 @@ def test_selfplay_structural_parity_vs_python(selfplay_env):
             assert float(np.asarray(pol).min()) >= 0.0, (side, i)
             total = float(np.asarray(pol).sum())
             assert abs(total - 1.0) < 1e-4, (side, i, total)
-            assert value in (-1.0, 0.0, 1.0), (side, i, value)
+            assert -1.0 <= float(value) <= 1.0, (side, i, value)
 
     # --- both games consistent with their own final position ---------------
     assert py.result in {"1-0", "0-1", "1/2-1/2"}
