@@ -109,11 +109,16 @@ def test_lobby_payload_includes_opponent_info(client: TestClient):
 
 
 def test_snapshot_then_feed_share_seq_counter(client: TestClient):
-    """Subscribe snapshot consumes a real seq so the stream never repeats a number."""
+    """Subscribe snapshot consumes a real seq so the stream never repeats a number.
+
+    The hub's counter is process-lifetime (SRV-006), so this test asserts the
+    relative advance rather than assuming it is the first test to use the
+    topic.
+    """
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
         first = ws.receive_json()
-        assert first["seq"] == 1  # fresh topic starts at 1 (was hardcoded before)
+        assert isinstance(first["seq"], int) and first["seq"] >= 1
         received: dict[str, Any] = {}
 
         def _recv() -> None:
@@ -123,4 +128,4 @@ def test_snapshot_then_feed_share_seq_counter(client: TestClient):
         watcher.start()
         watcher.join(timeout=2.0)
         assert not watcher.is_alive()
-        assert received["msg"]["seq"] == 2
+        assert received["msg"]["seq"] == first["seq"] + 1

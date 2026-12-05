@@ -138,6 +138,33 @@ class Hub:
             existing[ws] = sub
         sub.task = asyncio.create_task(_pump(self, topic, sub), name=f"hub-pump-{topic}")
 
+    async def subscribe_snapshot(
+        self,
+        topic: str,
+        ws: WebSocket,
+        mtype: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Atomically register a subscriber and enqueue its first snapshot.
+
+        The snapshot is placed on the per-subscriber queue while holding the
+        hub lock, before the pump task starts, so a concurrent live fan-out can
+        never arrive ahead of it. Re-subscribing an existing connection is a
+        no-op (its current stream continues).
+        """
+        async with self._lock:
+            existing = self._subs.setdefault(topic, {})
+            if ws in existing:
+                return
+            sub = _Subscriber(ws)
+            existing[ws] = sub
+            seq = self._seq.get(topic, 0) + 1
+            self._seq[topic] = seq
+            sub.queue.put_nowait(
+                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}
+            )
+        sub.task = asyncio.create_task(_pump(self, topic, sub), name=f"hub-pump-{topic}")
+
     async def unsubscribe(self, topic: str, ws: WebSocket) -> None:
         async with self._lock:
             connections = self._subs.get(topic)
@@ -326,35 +353,35 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 if not engine.verify_play_token(session, token):
                     await _reject(ws, "invalid play token")
                     continue
-            if topic == "train":
+            if topic.startswith("game:"):
+                # Validate and build the snapshot before registration so the
+                # first frame on the wire is always the state snapshot.
+                await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
+            elif topic == "train":
                 # FS-6b: advance the journal cursor BEFORE this connection
                 # counts as subscribed (sync — no await between seek and
                 # subscribe), so live/game_end frames accumulated while
                 # nobody watched are never replayed: a client joining
                 # mid-stream gets live frames from subscription time onward.
                 # Recent aggregate history still arrives via journal.backlog().
-                # (seek_to_now stays on the loop deliberately: it is a stat +
-                # cursor assignment, and moving it would open a race window
-                # against the tail task's cursor advance.)
                 journal.seek_to_now()
-            await hub.subscribe(topic, ws)
-            joined.add(topic)
-            if topic.startswith("game:"):
-                await hub.send_to(ws, topic, "state", session.snapshot())
-            elif topic == "train":
                 # File scans (metrics file + ledger replay + journal tail
                 # window) run in a thread: they are ms-scale on a healthy
                 # disk but must never sit on the event loop where a stalled
-                # read would freeze every WS fan-out.
+                # read would freeze every WS fan-out. The metrics snapshot is
+                # queued atomically with registration; backlog lines follow.
                 snapshot = await asyncio.to_thread(metrics_snapshot)
-                await hub.send_to(ws, topic, "metrics", snapshot)
+                await hub.subscribe_snapshot(topic, ws, "metrics", snapshot)
                 for payload in await asyncio.to_thread(journal.backlog):
                     # Additive marker: these are replayed backlog lines, not
                     # the live tail — the client can drop its ts-sniffing
                     # heuristic and render them as history (or skip them).
                     await hub.send_to(ws, topic, "log", {**payload, "replayed": True})
             else:  # lobby
-                await hub.send_to(ws, topic, "lobby", {"active_games": lobby_state()})
+                await hub.subscribe_snapshot(
+                    topic, ws, "lobby", {"active_games": lobby_state()}
+                )
+            joined.add(topic)
     except WebSocketDisconnect:
         pass
     finally:

@@ -191,7 +191,11 @@ def test_rehydration_matches_memory_and_continues_version(
     engine.reset_for_tests()
 
     with TestClient(create_app()) as first:
-        gid = _new_game(first)
+        created = first.post(
+            "/api/play/new", json={"color": "white", "opponent": "fool"}
+        ).json()
+        gid = created["game_id"]
+        token = created["play_token"]
         assert first.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"}).status_code == 200
         assert first.post(f"/api/play/{gid}/undo").status_code == 200
         assert first.post(f"/api/play/{gid}/move", json={"from": "d2", "to": "d4"}).status_code == 200
@@ -201,11 +205,17 @@ def test_rehydration_matches_memory_and_continues_version(
 
     # Full restart: drop the in-memory registry but keep the DB version map,
     # proving a lazily/boot-restored session continues the write sequence.
+    # The browser's capability cookie survives the restart; the fresh
+    # TestClient presents the same token explicitly.
     engine.reset_for_tests()
     with TestClient(create_app()) as second:
         after = second.get(f"/api/play/{gid}").json()
         assert after == before
-        assert second.post(f"/api/play/{gid}/move", json={"from": "a2", "to": "a3"}).status_code == 200
+        assert second.post(
+            f"/api/play/{gid}/move",
+            json={"from": "a2", "to": "a3"},
+            headers={"X-Play-Token": token},
+        ).status_code == 200
         assert db.persisted_version(gid) > version
         conn = sqlite3.connect(dbfile)
         try:
