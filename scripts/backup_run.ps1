@@ -57,6 +57,10 @@ function Copy-Verified([string]$Source, [string]$Target) {
 }
 
 try {
+    $destinationRoot = Split-Path -Path $Dest -Qualifier
+    if ($destinationRoot -and -not (Test-Path ($destinationRoot + '\'))) {
+        throw ("backup destination {0} is not available" -f $destinationRoot)
+    }
     foreach ($dir in @($Dest, (Join-Path $Dest 'state'), (Join-Path $Dest 'data'))) {
         if (-not (Test-Path $dir)) {
             if ($DryRun) {
