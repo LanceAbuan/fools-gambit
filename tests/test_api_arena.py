@@ -57,6 +57,8 @@ def test_backfill_serves_arena_games(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert newest["kind"] == "arena"
     assert newest["elo"] == pytest.approx(812.5)
     assert newest["games"] == 16
+    assert newest["losses"] == 3
+    assert newest["promoted"] is True
     assert games[1]["ckpt"] == "ckpt-a"  # ordering: newest first
 
 
@@ -71,6 +73,8 @@ def test_double_boot_backfill_creates_no_dupes(tmp_path: Path, monkeypatch: pyte
              "wins": 0, "draws": 0, "elo": 800.0, "ts": 100.0},
             {"regime": "scratch", "checkpoint": "ckpt-b", "opponent": "ckpt-a", "games": 2,
              "wins": 1, "draws": 1, "elo": 808.0, "ts": 200.0},
+            {"regime": "scratch", "checkpoint": "ckpt-c", "opponent": "ckpt-b", "games": 2,
+             "wins": 0, "draws": 1, "elo": None, "ts": 300.0},
         ],
     )
     db.reset_for_tests()
@@ -79,7 +83,9 @@ def test_double_boot_backfill_creates_no_dupes(tmp_path: Path, monkeypatch: pyte
     with TestClient(create_app()):  # boot 2 on the same DB: must insert nothing
         pass
     rows = db.list_arena_games(100)
-    assert len(rows) == 2  # (ckpt, ts) dedupe held across restarts
+    assert len(rows) == 3  # (ckpt, ts) dedupe held across restarts
+    assert next(r for r in rows if r["ckpt"] == "ckpt-c")["promoted"] is False
+    assert next(r for r in rows if r["ckpt"] == "ckpt-c")["losses"] == 1
 
 
 def test_play_games_listing_unaffected(client: TestClient):

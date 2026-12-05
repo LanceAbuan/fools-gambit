@@ -638,12 +638,17 @@ def list_arena_games(limit: int) -> list[dict[str, Any]]:
 
     def _op(conn: sqlite3.Connection) -> None:
         cursor = conn.execute(
-            "SELECT run_id, regime, ckpt, opponent, games, wins, draws, elo,"
-            " glicko_r, glicko_rd, ts"
+            "SELECT run_id, regime, ckpt, opponent, games, wins, draws,"
+            " (games - wins - draws) AS losses, elo,"
+            " glicko_r, glicko_rd, ts,"
+            " CASE WHEN elo IS NOT NULL THEN 1 ELSE 0 END AS promoted"
             " FROM arena_games ORDER BY ts DESC, id DESC LIMIT ?",
             (limit,),
         )
-        rows.extend(dict(row) | {"kind": "arena"} for row in cursor)
+        for row in cursor:
+            item = dict(row) | {"kind": "arena"}
+            item["promoted"] = bool(item.get("promoted"))
+            rows.append(item)
 
     tx(_op)
     return rows
