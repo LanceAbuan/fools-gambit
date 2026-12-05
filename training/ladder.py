@@ -69,6 +69,10 @@ class LadderConfig:
     sprt_alpha: float = DEFAULT_ALPHA
     sprt_beta: float = DEFAULT_BETA
     promote_rd_cap: float = 150.0
+    # MEAS-003: hard sample floors for any promotion path. Defaults preserve
+    # legacy behavior; production profiles set explicit values.
+    min_games: int = 0
+    min_decisive_games: int = 0
     arena: ArenaConfig = field(default_factory=ArenaConfig)
 
     def __post_init__(self) -> None:
@@ -86,6 +90,8 @@ class LadderConfig:
             raise ValueError("sprt_alpha/sprt_beta must be in (0, 1)")
         if self.promote_rd_cap <= 0:
             raise ValueError("promote_rd_cap must be positive")
+        if self.min_games < 0 or self.min_decisive_games < 0:
+            raise ValueError("min_games/min_decisive_games must be >= 0")
 
     def scheduled_minutes(self) -> tuple[float, ...]:
         """5/10/15/20 then every `repeat_every_minutes` (40, 60, ...)."""
@@ -243,6 +249,32 @@ def decide_promotion(
         return PromotionDecision(
             promote=False,
             reason="no_games",
+            score_rate=match.win_rate,
+            threshold=config.promote_win_rate,
+            rd=candidate_rating.rd,
+            rd_cap=config.promote_rd_cap,
+            llr=0.0,
+            lower=lower,
+            upper=upper,
+            sprt_verdict="undecided",
+        )
+    if match.games < config.min_games:
+        return PromotionDecision(
+            promote=False,
+            reason="insufficient_games",
+            score_rate=match.win_rate,
+            threshold=config.promote_win_rate,
+            rd=candidate_rating.rd,
+            rd_cap=config.promote_rd_cap,
+            llr=0.0,
+            lower=lower,
+            upper=upper,
+            sprt_verdict="undecided",
+        )
+    if match.wins + match.losses < config.min_decisive_games:
+        return PromotionDecision(
+            promote=False,
+            reason="insufficient_decisive_games",
             score_rate=match.win_rate,
             threshold=config.promote_win_rate,
             rd=candidate_rating.rd,

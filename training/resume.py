@@ -102,6 +102,8 @@ def profile_signature(profile: object) -> dict[str, object]:
             "repeat_every_minutes": profile.ladder.repeat_every_minutes,
             "promote_win_rate": profile.ladder.promote_win_rate,
             "arena_games": profile.ladder.arena.games,
+            "min_games": profile.ladder.min_games,
+            "min_decisive_games": profile.ladder.min_decisive_games,
         },
     }
 

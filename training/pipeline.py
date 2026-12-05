@@ -269,6 +269,11 @@ NIGHT_V2_PROFILE = replace(
         value_fc=512,
         value_head="wdl",
     ),
+    ladder=replace(
+        NIGHT_PROFILE.ladder,
+        min_games=32,
+        min_decisive_games=8,
+    ),
     parallel_games=32,
     sims=600,
     # GPU utilisation fix (2026-11-24): a 64-game iteration costs ~25 min of
