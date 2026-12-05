@@ -201,6 +201,7 @@ export class GameStore {
     } catch (err) {
       if (err instanceof api.NetworkError) {
         this.backendUp = false;
+        this.startLocal(color, 'fool', strength);
         this.setNotice('OFFLINE · DEMO MODE');
         return;
       }
