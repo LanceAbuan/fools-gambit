@@ -55,6 +55,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -77,8 +78,12 @@ BOARD_PLANES = 104
 POLICY_MOVES = 4672
 
 INBOX_DIRNAME = "inbox"
+CLAIMED_DIRNAME = "claimed"
 PROCESSED_DIRNAME = "processed"
 REJECTED_DIRNAME = "rejected"
+# Internal record key carrying the claim filename through the pipeline. It is
+# never written back to the spool and is ignored by schema validation.
+CLAIM_KEY = "_spool_claim"
 
 POINTER_FILENAME = "latest.json"
 
@@ -161,13 +166,8 @@ def game_record_from_rust(
         ],
     }
 
-def validate_game_record(record: dict[str, Any]) -> None:
-    """Raise RecordError unless ``record`` is a well-formed schema-v1 game.
-
-    Structural + range validation only (shapes, dtypes, value domain,
-    list-length agreement): values MAY legitimately differ between backends
-    (H6(a) compares schema, not trajectories).
-    """
+def _validate_record_metadata(record: dict[str, Any]) -> None:
+    """Structural + range checks that do not require tensor decoding."""
     if not isinstance(record, dict):
         raise RecordError("record must be a JSON object")
     if record.get("schema") not in SPOOL_SCHEMA_IDS:
@@ -215,10 +215,32 @@ def validate_game_record(record: dict[str, Any]) -> None:
         # hard {-1, 0, 1} check quarantined every soft-Z game (silent data loss).
         if not isinstance(value, (int, float)) or not (-1.0 <= float(value) <= 1.0):
             raise RecordError(f"examples[{i}].value must be in [-1, 1], got {value!r}")
+
+
+def _decode_example_tensors(
+    record: dict[str, Any],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Decode each example's board/policy tensors exactly once."""
+    decoded: list[tuple[np.ndarray, np.ndarray]] = []
+    for i, ex in enumerate(record["examples"]):
         planes = _b64_decode_f32(
             ex["board_tensor_b64"], (BOARD_PLANES, 8, 8), f"examples[{i}].board_tensor"
         )
         policy = _b64_decode_f32(ex["policy_b64"], (POLICY_MOVES,), f"examples[{i}].policy")
+        decoded.append((planes, policy))
+    return decoded
+
+
+def _validate_decoded_tensors(
+    record: dict[str, Any], decoded: Sequence[tuple[np.ndarray, np.ndarray]]
+) -> None:
+    if len(decoded) != len(record["examples"]):
+        raise RecordError("decoded tensor count does not match examples")
+    for i, (planes, policy) in enumerate(decoded):
+        if planes.shape != (BOARD_PLANES, 8, 8):
+            raise RecordError(f"examples[{i}].board_tensor has shape {planes.shape}")
+        if policy.shape != (POLICY_MOVES,):
+            raise RecordError(f"examples[{i}].policy has shape {policy.shape}")
         if not np.isfinite(planes).all():
             raise RecordError(f"examples[{i}].board_tensor has non-finite values")
         if not np.isfinite(policy).all() or float(policy.min()) < 0.0:
@@ -230,21 +252,60 @@ def validate_game_record(record: dict[str, Any]) -> None:
             )
 
 
-def read_game_record(path: Path) -> dict[str, Any]:
-    """Read + validate one spool JSONL file; tensors decoded to numpy."""
+def validate_game_record(
+    record: dict[str, Any],
+    *,
+    decoded: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Raise RecordError unless ``record`` is a well-formed schema-v1 game.
+
+    Structural + range validation only (shapes, dtypes, value domain,
+    list-length agreement): values MAY legitimately differ between backends
+    (H6(a) compares schema, not trajectories). Returns the decoded tensors so
+    ingestion can reuse them instead of decoding the same base64 twice.
+    """
+    _validate_record_metadata(record)
+    if decoded is None:
+        decoded = _decode_example_tensors(record)
+    _validate_decoded_tensors(record, decoded)
+    return list(decoded)
+
+
+def decode_game_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Validate a parsed record and attach its decoded tensors in place."""
+    decoded = validate_game_record(record)
+    for ex, (planes, policy) in zip(record["examples"], decoded, strict=True):
+        ex["board_tensor"] = planes
+        ex["policy"] = policy
+        ex.pop("board_tensor_b64", None)
+        ex.pop("policy_b64", None)
+    return record
+
+
+def read_game_record_header(path: Path) -> dict[str, Any]:
+    """Parse one spool JSONL file without decoding tensor payloads."""
     try:
-        record = json.loads(Path(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        text = Path(path).read_text(encoding="utf-8")
+        record = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RecordError(f"invalid JSON in {path}: {exc}") from exc
-    validate_game_record(record)
-    for i, ex in enumerate(record["examples"]):
-        ex["board_tensor"] = _b64_decode_f32(
-            ex.pop("board_tensor_b64"), (BOARD_PLANES, 8, 8), f"examples[{i}].board_tensor"
+    if not isinstance(record, dict):
+        raise RecordError("record must be a JSON object")
+    if record.get("schema") not in SPOOL_SCHEMA_IDS:
+        raise RecordError(
+            f"unsupported schema {record.get('schema')!r} "
+            f"(expected one of {sorted(SPOOL_SCHEMA_IDS)})"
         )
-        ex["policy"] = _b64_decode_f32(
-            ex.pop("policy_b64"), (POLICY_MOVES,), f"examples[{i}].policy"
+    if not isinstance(record.get("weight_version"), int):
+        raise RecordError(
+            f"weight_version must be an integer, got {record.get('weight_version')!r}"
         )
     return record
+
+
+def read_game_record(path: Path) -> dict[str, Any]:
+    """Read + validate one spool JSONL file; tensors decoded once to numpy."""
+    return decode_game_record(read_game_record_header(path))
 
 
 # --- spool directory I/O -----------------------------------------------------
@@ -273,11 +334,17 @@ def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
 def record_to_buffer_examples(record: dict[str, Any]) -> list[dict[str, Any]]:
     """Spool record -> the exact ``TrainingBuffer.add`` payload shape.
 
-    Same keys the python self-play path feeds the buffer (pipeline.py):
-    ``{"board_tensor": (104,8,8) f32, "policy": (4672,) f32, "value": float}``.
+    Mirrors the python self-play path (pipeline.py): board tensor, policy,
+    value, and the PCR policy mask. Dropping the mask here would silently
+    re-enable policy training on value-only rows.
     """
     return [
-        {"board_tensor": ex["board_tensor"], "policy": ex["policy"], "value": ex["value"]}
+        {
+            "board_tensor": ex["board_tensor"],
+            "policy": ex["policy"],
+            "value": ex["value"],
+            "policy_mask": 0.0 if ex.get("policy_masked") else 1.0,
+        }
         for ex in record["examples"]
     ]
 
@@ -389,44 +456,62 @@ def prune_processed_games(
     spool_dir: Path | str,
     keep: int = 20_000,
     keep_hours: float = 48.0,
+    max_bytes: int = 100_000_000_000,
 ) -> int:
     """Bound the disk footprint of ``inbox/processed`` (retention).
 
     Claimed games are kept only for replay/debugging, but at GPU-speed self-play
     (~500 games/hr x ~5 MB) an unpruned archive grows ~60 GB/day. Keep the newest
     ``keep`` files OR anything younger than ``keep_hours``, whichever is more
-    generous, and delete the rest. Runs are idempotent and cheap (a single
-    directory scan) so the drain can call it every iteration.
+    generous, and delete the rest.
+
+    TRN-008 adds a hard byte ceiling. Count/time retention alone can still fill
+    the system drive when every file is recent (the 2026-12 audit found a
+    ~123 GB processed tree). When ``max_bytes > 0`` is exceeded, the oldest
+    files are removed even if they are inside the count/time windows. The
+    policy is oldest-first so a recent file does not protect older files, and
+    it never touches ``claimed/`` or ``rejected/``.
     """
     processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
     if not processed.is_dir():
         return 0
     files = [(p, p.stat().st_mtime, p.stat().st_size) for p in processed.glob("game-*.jsonl")]
-    if len(files) <= keep:
+    if not files:
+        return 0
+    total_bytes = sum(size for _, _, size in files)
+    byte_cap = max_bytes if max_bytes > 0 else None
+    if len(files) <= keep and (byte_cap is None or total_bytes <= byte_cap):
         return 0
     cutoff = time.time() - keep_hours * 3600.0
-    # newest-first: everything beyond the ``keep`` window is a candidate, but
-    # recent files are protected regardless of count.
-    files.sort(key=lambda item: item[1], reverse=True)
+    # Oldest-first: recent files must not protect older ones, and a byte-cap
+    # overflow must be able to reach the protected newest-count window too.
+    files.sort(key=lambda item: item[1])
     removed = 0
     freed = 0
-    for path, mtime, size in files[keep:]:
-        if mtime >= cutoff:
-            # `continue`, not `break`: files are newest-first, so a recent file
-            # does not mean every older one is recent too. `break` made the
-            # retention a no-op whenever >`keep` files sat inside the window,
-            # i.e. exactly when the disk was filling.
+    remaining = len(files)
+    for index, (path, mtime, size) in enumerate(files):
+        over_count = remaining > keep
+        over_bytes = byte_cap is not None and total_bytes > byte_cap
+        if not over_count and not over_bytes:
+            break
+        protected_by_count = index >= len(files) - keep
+        if protected_by_count and not over_bytes:
+            continue
+        if mtime >= cutoff and not over_bytes:
             continue
         with contextlib.suppress(OSError):
             path.unlink()
             removed += 1
             freed += size
+            remaining -= 1
+            total_bytes -= size
     if removed:
         log.info(
-            "[RUST-SPOOL] pruned %d processed games (%.1f GB), kept %d",
+            "[RUST-SPOOL] pruned %d processed games (%.1f GB), kept %d / %.1f GB",
             removed,
             freed / 1e9,
-            keep,
+            remaining,
+            total_bytes / 1e9,
         )
     return removed
 
@@ -467,6 +552,88 @@ def prune_exported_models(onnx_dir: Path | str, keep: int = 60) -> int:
     return removed
 
 
+def claim_names(records: list[dict[str, Any]]) -> list[str]:
+    """Claim filenames carried by records returned from :func:`collect_from_spool`."""
+    return [str(r[CLAIM_KEY]) for r in records if isinstance(r.get(CLAIM_KEY), str)]
+
+
+def ack_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Move committed claims ``claimed/ -> processed/`` after a durable save.
+
+    Called only after the run state that contains the claimed games is safely
+    on disk. Missing files are ignored (already acknowledged or recovered).
+    """
+    if not names:
+        return 0
+    claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
+    processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
+    processed.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for name in names:
+        src = claimed / name
+        if not src.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            os.replace(src, processed / name)
+            moved += 1
+    if moved:
+        log.info("[RUST-SPOOL] acknowledged %d claimed game(s)", moved)
+    return moved
+
+
+def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Move poison claims ``claimed/ -> rejected/`` after a conversion failure."""
+    claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
+    rejected = Path(spool_dir) / INBOX_DIRNAME / REJECTED_DIRNAME
+    rejected.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for name in names:
+        src = claimed / name
+        if not src.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            os.replace(src, rejected / name)
+            moved += 1
+    if moved:
+        log.warning("[RUST-SPOOL] quarantined %d unconvertible claim(s)", moved)
+    return moved
+
+
+def recover_spool_claims(
+    spool_dir: Path | str, committed_names: list[str] | tuple[str, ...] = ()
+) -> tuple[int, int]:
+    """Reconcile ``claimed/`` at startup.
+
+    Claims named by the latest durable run state are committed, so they move
+    to ``processed/``. All other claims were in flight when the process died;
+    they go back to ``inbox/`` and will be re-drained. Returns
+    ``(requeued, committed)`` counts.
+    """
+    inbox = Path(spool_dir) / INBOX_DIRNAME
+    claimed = inbox / CLAIMED_DIRNAME
+    processed = inbox / PROCESSED_DIRNAME
+    for directory in (inbox, claimed, processed):
+        directory.mkdir(parents=True, exist_ok=True)
+    committed = set(committed_names)
+    requeued = 0
+    committed_moved = 0
+    for path in claimed.glob("game-*.jsonl"):
+        target_dir = processed if path.name in committed else inbox
+        with contextlib.suppress(OSError):
+            os.replace(path, target_dir / path.name)
+            if target_dir is inbox:
+                requeued += 1
+            else:
+                committed_moved += 1
+    if requeued or committed_moved:
+        log.info(
+            "[RUST-SPOOL] claim recovery: %d re-queued, %d committed",
+            requeued,
+            committed_moved,
+        )
+    return requeued, committed_moved
+
+
 def collect_from_spool(
     spool_dir: Path | str,
     want: int,
@@ -474,19 +641,24 @@ def collect_from_spool(
     poll_s: float = 1.0,
     min_weight_version: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Drain up to ``want`` finished games from the spool, NEWEST FIRST.
+    """Claim up to ``want`` finished games from the spool, NEWEST FIRST.
 
     Newest-first keeps training data fresh when workers outproduce the trainer
     (the old mtime-ascending order trained on the oldest backlog). Games whose
     weight version is below ``min_weight_version`` are skipped entirely (never
     read, never claimed) - they are too many policy versions stale to train on.
-    Each claimed file is read + validated fully, THEN moved into
-    ``inbox/processed/``; invalid records are quarantined into ``inbox/rejected/``.
+
+    TRN-005: each validated record is moved to ``inbox/claimed/`` (not
+    ``processed/``) and carries a ``_spool_claim`` filename. The pipeline must
+    persist those claim names in its run state, then call
+    :func:`ack_spool_claims` after the state is durable. A crash before that
+    leaves the claims recoverable via :func:`recover_spool_claims`. Invalid
+    records are quarantined into ``inbox/rejected/``.
     """
     inbox = Path(spool_dir) / INBOX_DIRNAME
-    processed = inbox / PROCESSED_DIRNAME
+    claimed = inbox / CLAIMED_DIRNAME
     rejected = inbox / REJECTED_DIRNAME
-    for d in (inbox, processed, rejected):
+    for d in (inbox, claimed, rejected):
         d.mkdir(parents=True, exist_ok=True)
 
     games: list[dict[str, Any]] = []
@@ -512,18 +684,43 @@ def collect_from_spool(
                 break
             time.sleep(poll_s)
             continue
+        progressed = False
         for path in candidates:
             if len(games) >= want:
                 break
             try:
-                record = read_game_record(path)
-            except RecordError as exc:
+                # Parse once, skip stale payloads by their JSON version, then
+                # decode tensors once for validation + ingestion.
+                raw = read_game_record_header(path)
+                if (
+                    min_weight_version is not None
+                    and raw["weight_version"] < min_weight_version
+                ):
+                    continue
+                record = decode_game_record(raw)
+            except FileNotFoundError:
+                # A concurrent purge/claim removed it after the scan.
+                continue
+            except (RecordError, OSError) as exc:
                 log.error("[RUST-SPOOL] rejecting %s: %s", path.name, exc)
                 with contextlib.suppress(OSError):
                     os.replace(path, rejected / path.name)
+                progressed = True
                 continue
+            try:
+                os.replace(path, claimed / path.name)
+            except OSError as exc:
+                log.warning("[RUST-SPOOL] could not claim %s: %s", path.name, exc)
+                continue
+            record[CLAIM_KEY] = path.name
             games.append(record)
-            os.replace(path, processed / path.name)
+            progressed = True
+        if not progressed and len(games) < want:
+            # Stale/misnamed files can remain in the inbox. Do not spin on
+            # them; wait for new data or the timeout.
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_s)
     return games
 
 # --- model pointer store (weight versioning + hot-reload) --------------------

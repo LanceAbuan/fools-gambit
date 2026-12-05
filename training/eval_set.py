@@ -32,19 +32,26 @@ from typing import Any
 
 import numpy as np
 
+from .value_targets import wdl_distributions
+
 EVAL_SET_FILENAME = "eval_set.npz"
 PLANES_SHAPE = (104, 8, 8)
 POLICY_SIZE = 4672
 
 
-def _example_to_arrays(example: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, float]:
+def _example_to_arrays(
+    example: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, float, float]:
     planes = np.asarray(example["board_tensor"], dtype=np.float16)
     policy = np.asarray(example["policy"], dtype=np.float16)
     if planes.shape != PLANES_SHAPE:
         raise ValueError(f"plane shape {planes.shape} != {PLANES_SHAPE}")
     if policy.shape != (POLICY_SIZE,):
         raise ValueError(f"policy shape {policy.shape} != ({POLICY_SIZE},)")
-    return planes, policy, float(example["value"])
+    # PCR fast rows carry an all-zero policy and mask 0.0: they must not
+    # contribute to policy CE/top-1 denominators.
+    mask = float(example.get("policy_mask", 1.0))
+    return planes, policy, float(example["value"]), mask
 
 
 def build_eval_set(
@@ -66,22 +73,39 @@ def build_eval_set(
         rng.shuffle(picked)
         pool = picked
 
-    planes = np.stack([_example_to_arrays(ex)[0] for ex in pool])
-    policies = np.stack([_example_to_arrays(ex)[1] for ex in pool])
-    values = np.array([float(ex["value"]) for ex in pool], dtype=np.float32)
+    rows = [_example_to_arrays(ex) for ex in pool]
+    planes = np.stack([row[0] for row in rows])
+    policies = np.stack([row[1] for row in rows])
+    values = np.array([row[2] for row in rows], dtype=np.float32)
+    policy_masks = np.array([row[3] for row in rows], dtype=np.float32)
 
     out = pathlib.Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, planes=planes, policies=policies, values=values)
+    np.savez_compressed(
+        out,
+        planes=planes,
+        policies=policies,
+        values=values,
+        policy_masks=policy_masks,
+    )
     return out
 
 
 def load_eval_set(path: pathlib.Path | str) -> dict[str, np.ndarray]:
     with np.load(path) as npz:
+        planes = npz["planes"].astype(np.float32)
+        policies = npz["policies"].astype(np.float32)
+        values = npz["values"].astype(np.float32)
+        if "policy_masks" in npz:
+            policy_masks = npz["policy_masks"].astype(np.float32)
+        else:
+            # Legacy eval sets predate PCR masks; every row was a full target.
+            policy_masks = np.ones((values.shape[0],), dtype=np.float32)
         return {
-            "planes": npz["planes"].astype(np.float32),
-            "policies": npz["policies"].astype(np.float32),
-            "values": npz["values"].astype(np.float32),
+            "planes": planes,
+            "policies": policies,
+            "values": values,
+            "policy_masks": policy_masks,
         }
 
 
@@ -99,12 +123,16 @@ def score(
     planes = torch.from_numpy(data["planes"])
     policies = torch.from_numpy(data["policies"])
     values = torch.from_numpy(data["values"])
+    masks = torch.from_numpy(
+        data.get("policy_masks", np.ones((values.shape[0],), dtype=np.float32))
+    )
 
     was_training = model.training
     model.eval()
     total = planes.shape[0]
     policy_ce = 0.0
     policy_top1 = 0.0
+    policy_n = 0.0
     value_ce = 0.0
     value_brier = 0.0
     mean_p_true = 0.0
@@ -114,31 +142,32 @@ def score(
             sl = slice(start, min(start + batch, total))
             p_batch = planes[sl].to(device)
             t_batch = policies[sl].to(device)
-            v_batch = values[sl]
+            v_batch = values[sl].to(device)
+            m_batch = masks[sl].to(device)
             out_p, out_v = model(p_batch)
             log_p = torch.log_softmax(out_p, dim=-1)
 
-            policy_ce += float(-(t_batch * log_p).sum(dim=-1).sum().item())
-            policy_top1 += float(
-                (out_p.argmax(dim=-1) == t_batch.argmax(dim=-1)).float().sum().item()
-            )
+            # PCR fast rows carry an all-zero policy and mask 0.0. They train
+            # the value head only and must not dilute policy metrics.
+            per_row_ce = -(t_batch * log_p).sum(dim=-1)
+            per_row_top1 = (out_p.argmax(dim=-1) == t_batch.argmax(dim=-1)).float()
+            policy_ce += float((per_row_ce * m_batch).sum().item())
+            policy_top1 += float((per_row_top1 * m_batch).sum().item())
+            policy_n += float(m_batch.sum().item())
 
             if value_head == "wdl":
-                # VALUE CLASS ORDER IS 0=win, 1=draw, 2=loss (trainer.wdl_targets).
-                # The first version of this scorer assumed -1..+1 -> 0..2 and so
-                # read p(loss) as p(true); every value metric it printed was
-                # measured against the wrong class.
-                cls = torch.round(1.0 - v_batch).long().clamp(0, 2).to(device)
+                # VALUE CLASS ORDER IS 0=win, 1=draw, 2=loss. Continuous
+                # values use the same soft distribution as training; exact
+                # terminal values are one-hot.
+                target = wdl_distributions(v_batch).to(device)
                 log_v = torch.log_softmax(out_v, dim=-1)
                 probs = log_v.exp()
-                onehot = torch.zeros_like(probs)
-                onehot[torch.arange(cls.shape[0]), cls] = 1.0
-                value_ce += float(-(onehot * log_v).sum(dim=-1).sum().item())
-                value_brier += float(((probs - onehot) ** 2).sum(dim=-1).sum().item())
-                mean_p_true += float((probs * onehot).sum(dim=-1).sum().item())
-                # Expected score = P(win) + 0.5 * P(draw); actual = 1 / 0.5 / 0.
-                expected = probs[:, 0] * 1.0 + probs[:, 1] * 0.5
-                actual = (2.0 - cls.float()) * 0.5
+                value_ce += float(-(target * log_v).sum(dim=-1).sum().item())
+                value_brier += float(((probs - target) ** 2).sum(dim=-1).sum().item())
+                mean_p_true += float((probs * target).sum(dim=-1).sum().item())
+                # Expected score = P(win) + 0.5 * P(draw).
+                expected = probs[:, 0] + probs[:, 1] * 0.5
+                actual = target[:, 0] + target[:, 1] * 0.5
                 score_mae += float((expected - actual).abs().sum().item())
             else:
                 v_pred = out_v.reshape(-1)
@@ -150,10 +179,12 @@ def score(
     if was_training:
         model.train()
     n = max(total, 1)
+    pn = max(policy_n, 1.0)
     return {
         "eval_n": float(total),
-        "eval_policy_ce": policy_ce / n,
-        "eval_policy_top1": policy_top1 / n,
+        "eval_policy_n": float(policy_n),
+        "eval_policy_ce": policy_ce / pn,
+        "eval_policy_top1": policy_top1 / pn,
         "eval_value_ce": value_ce / n,
         "eval_value_brier": value_brier / n,
         "eval_mean_p_true": mean_p_true / n,

@@ -96,7 +96,27 @@ def metrics_snapshot() -> dict[str, Any]:
         data = json.loads(config.METRICS_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = None
-    snapshot = {**defaults, **data} if isinstance(data, dict) else dict(defaults)
+    if isinstance(data, dict):
+        snapshot = {**defaults, **data}
+        # A readable file is available by default, but a trainer-owned
+        # explicit retraction (available: false / source: ...) wins.
+        snapshot.setdefault("available", True)
+        snapshot.setdefault("source", "metrics_file")
+        if snapshot.get("available") is False:
+            # Do not let the compatibility defaults fabricate a real-looking
+            # zero-valued run when the trainer explicitly retracted metrics.
+            for key in ("elo", "loss", "win_rate", "games_played"):
+                if key not in data:
+                    snapshot[key] = None
+    else:
+        # No run has written metrics yet. Do not present a fully shaped,
+        # zero-valued snapshot as if it were a real training run.
+        snapshot = {
+            **defaults,
+            "games_played": None,
+            "available": False,
+            "source": "unavailable",
+        }
     # Never raises: the arena module serves the last known map on failure.
     snapshot["elo_by_regime"] = arena.elo_by_regime()
     last_arena = arena.last_arena_ts()

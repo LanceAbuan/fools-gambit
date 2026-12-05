@@ -25,3 +25,9 @@ WEB_DIST: Path = Path(os.environ.get("FSG_WEB_DIST", str(ROOT / "web" / "dist"))
 GAME_TTL_MIN: float = float(os.environ.get("FSG_GAME_TTL_MIN", "30"))
 RATE_LIMIT_CAPACITY: int = int(os.environ.get("FSG_RATE_CAPACITY", "20"))
 RATE_LIMIT_REFILL: float = float(os.environ.get("FSG_RATE_REFILL", "2.0"))
+# WebSocket admission bounds (SRV-008). Loopback/dev defaults are generous;
+# public deployments should tune them to the box's capacity.
+WS_MAX_CONNECTIONS: int = int(os.environ.get("FSG_WS_MAX_CONNECTIONS", "200"))
+WS_MAX_CONNECTIONS_PER_IP: int = int(os.environ.get("FSG_WS_MAX_CONNECTIONS_PER_IP", "20"))
+WS_MAX_TOPICS_PER_SOCKET: int = int(os.environ.get("FSG_WS_MAX_TOPICS", "8"))
+WS_MAX_FRAME_BYTES: int = int(os.environ.get("FSG_WS_MAX_FRAME_BYTES", "65536"))

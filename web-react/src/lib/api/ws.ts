@@ -72,6 +72,11 @@ export class GambitSocket {
     return this.state;
   }
 
+  /** Number of currently registered topics (used for shared-socket teardown). */
+  get topicCount(): number {
+    return this.topics.size;
+  }
+
   onMessage(handler: MessageHandler): () => void {
     this.messageHandlers.add(handler);
     return () => this.messageHandlers.delete(handler);

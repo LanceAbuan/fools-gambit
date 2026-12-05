@@ -5,11 +5,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import json
+import pickle
 from pathlib import Path
 
 import pytest
 import torch
 
+from training.heartbeat import HEARTBEAT_FILENAME, read_heartbeat
 from training.journal import TrainingJournal
 from training.ledger import ArenaLedger
 from training.model import MODEL_TINY, GambitNet, ModelConfig
@@ -87,6 +89,14 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
     # smoke must be genuinely fast
     assert summary.elapsed_seconds < 120.0
 
+    # OPS-001: the watchdog-facing heartbeat is written by the run and ends
+    # in the terminal stage with the run identity.
+    heartbeat = read_heartbeat(tmp_path / "data" / HEARTBEAT_FILENAME)
+    assert heartbeat is not None
+    assert heartbeat["run_id"] == "smoke-test"
+    assert heartbeat["stage"] == "done"
+    assert heartbeat["iteration"] == profile.iterations
+
 
 def test_durability_checkpoint_without_gate(tmp_path):
     """checkpoint_every_iterations writes weights + resumable state even when
@@ -145,6 +155,15 @@ def test_regime_config_flows_into_run(tmp_path):
     )
     assert meta["config_hash"] is not None
     assert get_regime("hybrid").data_source == "hybrid"
+
+
+def test_temperature_plies_is_a_bounded_profile_field():
+    from training.pipeline import NIGHT_V2_PROFILE, SMOKE_PROFILE, TrainingProfile
+
+    assert NIGHT_V2_PROFILE.temperature_plies == 30
+    assert min(SMOKE_PROFILE.temperature_plies, SMOKE_PROFILE.max_plies) == SMOKE_PROFILE.max_plies
+    with pytest.raises(ValueError, match="temperature_plies"):
+        TrainingProfile(name="bad", model=SMOKE_PROFILE.model, temperature_plies=-1)
 
 
 class TestWPAThroughputKnobs:
@@ -439,3 +458,60 @@ class TestWPCValueHead:
         iteration_events = [e for e in events if e["kind"] == "iteration"]
         assert iteration_events
         assert all(e["value_loss"] is not None for e in iteration_events)
+
+
+class TestTRN007AtomicCheckpoint:
+    """TRN-007: checkpoint writes are atomic (temp sibling) and reload-verified."""
+
+    def test_checkpoint_write_uses_temp_sibling_and_reloads(self, tmp_path, monkeypatch):
+        from training.pipeline import _save_checkpoint
+
+        model = GambitNet(MODEL_TINY)
+        ckpt = tmp_path / "checkpoints" / "ckpt-000001-0001.pt"
+        seen: dict[str, object] = {}
+        real_save = torch.save
+
+        def spy_save(payload, fh, *args, **kwargs):
+            seen["tmp_name"] = getattr(fh, "name", None)
+            return real_save(payload, fh, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "save", spy_save)
+        _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 1, 1)
+
+        tmp = ckpt.with_name(ckpt.name + ".tmp")
+        assert Path(str(seen["tmp_name"])) == tmp
+        assert ckpt.is_file()
+        assert not tmp.exists()
+        data = torch.load(ckpt, map_location="cpu", weights_only=False)
+        assert data["tag"] == ckpt.stem
+        assert data["step"] == 1 and data["games"] == 1
+
+        # A torn write must be rejected by reload verification before it can
+        # replace the last valid checkpoint. The old artifact survives.
+        original = ckpt.read_bytes()
+
+        def torn_save(payload, fh, *args, **kwargs):
+            fh.write(b"torn")
+
+        monkeypatch.setattr(torch, "save", torn_save)
+        with pytest.raises((ValueError, RuntimeError, EOFError, pickle.UnpicklingError)):
+            _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 2, 2)
+        assert ckpt.read_bytes() == original
+        assert not tmp.exists()
+
+    def test_champion_pointer_write_is_atomic(self, tmp_path):
+        from training.pipeline import _save_champion
+
+        model = GambitNet(MODEL_TINY)
+        ckpt = tmp_path / "checkpoints" / "ckpt-000001-0001.pt"
+        pointer = tmp_path / "champion.json"
+        _save_champion(
+            pointer,
+            model,
+            tag=ckpt.stem,
+            elo=812.5,
+            run_id="run",
+            checkpoint_path=ckpt,
+        )
+        assert json.loads(pointer.read_text(encoding="utf-8"))["tag"] == ckpt.stem
+        assert not pointer.with_name(pointer.name + ".tmp").exists()

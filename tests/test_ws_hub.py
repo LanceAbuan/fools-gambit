@@ -45,6 +45,20 @@ class _WedgedCloseSocket(_StuckSocket):
         await asyncio.Event().wait()  # never set: the wedged-close stand-in
 
 
+class _GatedCloseSocket(_StuckSocket):
+    """Overflowed consumer whose close handshake the test releases explicitly."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.finish_close = asyncio.Event()
+
+    async def close(self, code: int = 1000) -> None:
+        self.close_calls.append(code)
+        self.close_started.set()
+        await self.finish_close.wait()
+
+
 class _EagerSocket:
     """Healthy consumer: send completes immediately."""
 
@@ -146,6 +160,52 @@ def test_overflow_drop_close_timeout_does_not_leak_task(monkeypatch: pytest.Monk
     asyncio.run(scenario())
 
 
+def test_drop_task_is_strongly_referenced_until_close_finishes():
+    """A fire-and-forget drop task cannot be GC'd mid-close-handshake."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        stuck, eager = _GatedCloseSocket(), _EagerSocket()
+        await hub.subscribe("train", stuck)
+        await hub.subscribe("train", eager)
+        try:
+            for i in range(ws_mod.SUBSCRIBER_QUEUE_LIMIT + 10):
+                await hub.send("train", "log", {"message": f"f{i}"})
+            await asyncio.wait_for(stuck.close_started.wait(), timeout=1.0)
+            assert len(hub._drop_tasks) == 1
+            drop_task = next(iter(hub._drop_tasks))
+            assert drop_task in asyncio.all_tasks()
+            stuck.finish_close.set()
+            await asyncio.wait_for(drop_task, timeout=1.0)
+            await asyncio.sleep(0)  # let the done callback release the reference
+            assert not hub._drop_tasks
+        finally:
+            stuck.finish_close.set()
+            await _cleanup(hub)
+
+    asyncio.run(scenario())
+
+
+def test_subscribe_snapshot_is_first_frame_and_resubscribe_is_safe():
+    """Atomic registration + snapshot: a concurrent fan-out cannot overtake
+    the initial state, and re-subscribing refreshes the snapshot without
+    creating a second pump."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        eager = _EagerSocket()
+        await hub.subscribe_snapshot("train", eager, "metrics", {"elo": 1.0})
+        await hub.send("train", "log", {"message": "live"})
+        await hub.subscribe_snapshot("train", eager, "metrics", {"elo": 2.0})
+        await asyncio.sleep(0.05)
+        assert [m["type"] for m in eager.received] == ["metrics", "log", "metrics"]
+        assert [m["seq"] for m in eager.received] == [1, 2, 3]
+        assert hub.subscriber_count("train") == 1
+        await _cleanup(hub)
+
+    asyncio.run(scenario())
+
+
 def test_seq_monotonic_across_snapshots_and_fanout():
     """Subscribe-time snapshots (send_to) and fan-outs share one monotonic
     per-topic counter, and per-connection order is preserved."""
@@ -167,6 +227,47 @@ def test_seq_monotonic_across_snapshots_and_fanout():
             await hub.send_to(_EagerSocket(), "train", "metrics", {"elo": 2.0})
         finally:
             await _cleanup(hub)
+
+    asyncio.run(scenario())
+
+
+def test_seq_counter_survives_last_unsubscribe():
+    """A reconnect after an empty stretch resumes the topic's sequence."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        first = _EagerSocket()
+        await hub.subscribe("train", first)
+        await hub.send_to(first, "train", "metrics", {"elo": 1.0})
+        await hub.unsubscribe("train", first)
+        assert hub.subscriber_count("train") == 0
+
+        second = _EagerSocket()
+        await hub.subscribe("train", second)
+        try:
+            await hub.send_to(second, "train", "metrics", {"elo": 2.0})
+            await asyncio.sleep(0.05)
+            assert [m["seq"] for m in second.received] == [2]
+        finally:
+            await _cleanup(hub)
+
+    asyncio.run(scenario())
+
+
+def test_close_drops_every_subscriber():
+    """App shutdown clears the process-global hub so a later app instance
+    cannot inherit dead sockets and broadcast into them."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        first, second = _EagerSocket(), _EagerSocket()
+        await hub.subscribe("train", first)
+        await hub.subscribe_snapshot("lobby", second, "lobby", {"active_games": []})
+        assert hub.subscriber_count("train") == 1
+        assert hub.subscriber_count("lobby") == 1
+        await hub.close()
+        assert hub.subscriber_count("train") == 0
+        assert hub.subscriber_count("lobby") == 0
 
     asyncio.run(scenario())
 

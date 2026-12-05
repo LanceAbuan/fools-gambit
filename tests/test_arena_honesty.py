@@ -301,11 +301,12 @@ def test_regime_map_attribution_and_values(tmp_path: Path, monkeypatch: pytest.M
     ])
     with _boot(tmp_path, monkeypatch) as client:
         # Replay map (served): ck-x is re-homed to its latest candidate regime
-        # (scratch) and carries the REPLAYED value 784.0 (it lost the ck-y
-        # match as opponent); ck-y stays in smoke at 816.0.
+        # (scratch) and carries the REPLAYED value 768.0 (it lost the ck-y
+        # match as opponent); ck-y stays in smoke at 832.0 (MEAS-002: a
+        # 2-0 match transfers 32 points, not 16).
         assert client.get("/api/metrics").json()["elo_by_regime"] == {
-            "scratch": {"ck-x": 784.0},
-            "smoke": {"ck-y": 816.0},
+            "scratch": {"ck-x": 768.0},
+            "smoke": {"ck-y": 832.0},
         }
         # Mirror map (db utility): the old last-claim-per-(regime, ckpt) view,
         # where ck-x legitimately appears under every regime it candidated in.
@@ -436,12 +437,27 @@ def test_journal_latest_event_ts(tmp_path: Path):
 
 
 def test_metrics_survives_missing_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """No ledger + no metrics: pinned keys null/default, empty regime map —
-    never a 500, never a coerced 800."""
+    """No ledger + no metrics: explicit unavailable state, empty regime map —
+    never a 500, never a coerced 800 or a fabricated zero-game run."""
     with _boot(tmp_path, monkeypatch) as client:
         snap = client.get("/api/metrics").json()
         assert snap["elo"] is None and snap["elo_by_regime"] == {}
-        assert snap["games_played"] == 0
+        assert snap["games_played"] is None
+        assert snap["available"] is False
+        assert snap["source"] == "unavailable"
+
+
+def test_metrics_respects_explicit_retraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A trainer-owned available:false/source survives the server merge."""
+    (tmp_path / "metrics.json").write_text(
+        json.dumps({"available": False, "source": "trainer"}),
+        encoding="utf-8",
+    )
+    with _boot(tmp_path, monkeypatch) as client:
+        snap = client.get("/api/metrics").json()
+        assert snap["available"] is False
+        assert snap["source"] == "trainer"
+        assert snap["games_played"] is None
 
 
 # --- periodic backfill loop ---------------------------------------------------

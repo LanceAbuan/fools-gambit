@@ -17,7 +17,7 @@ parallelizing later is config work, not a rewrite.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Literal
@@ -69,6 +69,10 @@ class LadderConfig:
     sprt_alpha: float = DEFAULT_ALPHA
     sprt_beta: float = DEFAULT_BETA
     promote_rd_cap: float = 150.0
+    # MEAS-003: hard sample floors for any promotion path. Defaults preserve
+    # legacy behavior; production profiles set explicit values.
+    min_games: int = 0
+    min_decisive_games: int = 0
     arena: ArenaConfig = field(default_factory=ArenaConfig)
 
     def __post_init__(self) -> None:
@@ -86,6 +90,8 @@ class LadderConfig:
             raise ValueError("sprt_alpha/sprt_beta must be in (0, 1)")
         if self.promote_rd_cap <= 0:
             raise ValueError("promote_rd_cap must be positive")
+        if self.min_games < 0 or self.min_decisive_games < 0:
+            raise ValueError("min_games/min_decisive_games must be >= 0")
 
     def scheduled_minutes(self) -> tuple[float, ...]:
         """5/10/15/20 then every `repeat_every_minutes` (40, 60, ...)."""
@@ -252,6 +258,32 @@ def decide_promotion(
             upper=upper,
             sprt_verdict="undecided",
         )
+    if match.games < config.min_games:
+        return PromotionDecision(
+            promote=False,
+            reason="insufficient_games",
+            score_rate=match.win_rate,
+            threshold=config.promote_win_rate,
+            rd=candidate_rating.rd,
+            rd_cap=config.promote_rd_cap,
+            llr=0.0,
+            lower=lower,
+            upper=upper,
+            sprt_verdict="undecided",
+        )
+    if match.wins + match.losses < config.min_decisive_games:
+        return PromotionDecision(
+            promote=False,
+            reason="insufficient_decisive_games",
+            score_rate=match.win_rate,
+            threshold=config.promote_win_rate,
+            rd=candidate_rating.rd,
+            rd_cap=config.promote_rd_cap,
+            llr=0.0,
+            lower=lower,
+            upper=upper,
+            sprt_verdict="undecided",
+        )
     state = sprt_state(
         match.wins,
         match.draws,
@@ -361,7 +393,12 @@ class Arena:
                 yield future.result()
 
     def match(
-        self, candidate_tag: str, champion_tag: str, *, stop_on_sprt: bool | None = None
+        self,
+        candidate_tag: str,
+        champion_tag: str,
+        *,
+        stop_on_sprt: bool | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> MatchResult:
         """Play the match and aggregate from the candidate's perspective.
 
@@ -381,6 +418,8 @@ class Arena:
         played_openings: list[str] = []
         for result, candidate_color, _termination in self.run(candidate_tag, champion_tag):
             games += 1
+            if on_progress is not None:
+                on_progress(games, planned)
             if openings:
                 played_openings.append(openings[games - 1])
             # SCORE FROM THE CANDIDATE'S PERSPECTIVE. Counting "1-0" as a win
@@ -446,9 +485,18 @@ def update_elo(
     match: MatchResult,
     k_factor: float,
 ) -> tuple[float, float]:
-    """One K-factor Elo update from a match; returns (candidate, champion)."""
+    """One K-factor Elo update from a match; returns (candidate, champion).
+
+    MEAS-002: the update uses the per-game score residual
+    ``wins + 0.5*draws - games*expected`` (summed over the match), not the
+    match-level ``win_rate - expected``. Match size therefore scales the
+    update: a 64-0 shutout moves Elo 64x as much as a 1-0 result. The
+    transfer stays symmetric - the candidate gains exactly what the
+    champion loses.
+    """
     if match.games <= 0:
         return candidate_elo, champion_elo
     expected = 1.0 / (1.0 + 10.0 ** ((champion_elo - candidate_elo) / 400.0))
-    delta = k_factor * (match.win_rate - expected)
+    score = match.wins + 0.5 * match.draws
+    delta = k_factor * (score - match.games * expected)
     return candidate_elo + delta, champion_elo - delta

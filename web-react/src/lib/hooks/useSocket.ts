@@ -37,6 +37,10 @@ export function useSocket(
       offMsg();
       offStatus();
       for (const topic of list) socket.unsubscribe(topic);
+      // The singleton is shared by every useSocket consumer. Stop it only
+      // when the last topic is gone; otherwise a Watch unmount would leave a
+      // live socket (and its handlers) running on every other route.
+      if (socket.topicCount === 0) socket.stop();
     };
   }, [key]);
 

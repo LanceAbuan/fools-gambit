@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import chess
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,7 +24,13 @@ def _new_game(client, **overrides):
 
 
 def test_health(client):
-    assert client.get("/api/health").json() == {"ok": True}
+    body = client.get("/api/health").json()
+    assert body["ok"] is True
+    assert body["checks"]["db"] is True
+    assert client.get("/api/health/live").json() == {"ok": True}
+    ready = client.get("/api/health/ready").json()
+    assert ready["ok"] is True
+    assert "champion" in ready["checks"]
 
 
 def test_new_game_shape(client):
@@ -34,6 +41,34 @@ def test_new_game_shape(client):
     assert body["fen"].startswith("rnbqkbnr/pppppppp")
 
 
+def test_failed_opening_reply_discards_session(client, monkeypatch):
+    async def boom(_session):
+        raise engine.EngineUnavailable("boom")
+
+    monkeypatch.setattr(engine, "opening_reply_snapshot", boom)
+    r = _new_game(client, color="black")
+    assert r.status_code == 503
+    assert engine.all_sessions() == []
+
+
+def test_failed_initial_persist_discards_session(client, monkeypatch):
+    def boom(_snapshot):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(db, "persist_session", boom)
+    with pytest.raises(RuntimeError, match="db down"):
+        _new_game(client, color="black")
+    assert engine.all_sessions() == []
+
+
+def test_active_game_cap_rejects_new_sessions(client, monkeypatch):
+    monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS", 1)
+    assert _new_game(client).status_code == 200
+    r = _new_game(client)
+    assert r.status_code == 503
+    assert "capacity" in r.json()["detail"]
+
+
 def test_move_then_fool_reply(client):
     gid = _new_game(client).json()["game_id"]
     r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
@@ -41,6 +76,34 @@ def test_move_then_fool_reply(client):
     snap = r.json()
     assert snap["moves"][0] == "e4"
     assert len(snap["moves"]) == 2  # the Fool replied
+
+
+def test_play_token_required_for_mutations(client):
+    created = _new_game(client).json()
+    gid = created["game_id"]
+    token = created["play_token"]
+    assert token
+
+    # A different client has no cookie/header and cannot mutate the game.
+    client.cookies.clear()
+    r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
+    assert r.status_code == 403
+
+    r = client.post(
+        f"/api/play/{gid}/move",
+        json={"from": "e2", "to": "e4"},
+        headers={"X-Play-Token": token},
+    )
+    assert r.status_code == 200
+
+    # The raw token is never stored; only its hash is.
+    row = db.tx(
+        lambda conn: conn.execute(
+            "SELECT play_token_hash FROM games WHERE id = ?", (gid,)
+        ).fetchone()
+    )
+    assert row["play_token_hash"] == engine.hash_play_token(token)
+    assert token not in row["play_token_hash"]
 
 
 def test_illegal_move_422(client):
@@ -78,6 +141,22 @@ def test_active_game_snapshot_reason_is_null(client):
     snap = client.get(f"/api/play/{gid}").json()
     assert snap["status"] == "active"
     assert snap["reason"] is None
+
+
+def test_claimable_threefold_finishes_without_assertion(client):
+    """A claimable draw is terminal for the casual-game policy, not a 500."""
+    gid = _new_game(client).json()["game_id"]
+    session = engine.get_session(gid)
+    # Two full knight-shuffle cycles: the start position has occurred three
+    # times, so is_game_over(claim_draw=True) is true while outcome() without
+    # the claim flag would be None.
+    for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
+        session.board.push(chess.Move.from_uci(uci))
+    assert session.board.is_game_over(claim_draw=True)
+    engine._finish_if_over(session)
+    assert session.status == "finished"
+    assert session.winner == "draw"
+    assert session.reason == "threefold_repetition"
 
 
 def test_unknown_game_404(client):

@@ -30,6 +30,15 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify Svelte artifact
+        run: node -e "const m=require('./dist/build-manifest.json'); if(m.client!=='svelte') process.exit(1)"
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
   python:
     name: Python (ruff + pytest)
     runs-on: ubuntu-latest
@@ -41,6 +50,9 @@ jobs:
       # The pytest job builds the gambit_core extension (maturin develop)
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Lockfile is current
+        run: uv lock --check
+
       - name: Lint (ruff)
         run: uv run --no-project --with "ruff>=0.17,<0.18" ruff check .
 
@@ -48,6 +60,9 @@ jobs:
         run: |
           if [ -d tests ]; then
             uv sync --frozen
+            # Export/benchmark tooling imports onnxruntime directly; fail fast
+            # when the declared dependency is missing from the environment.
+            uv run python -c "import onnxruntime; print('onnxruntime', onnxruntime.__version__)"
             # Build the gambit_core Rust extension into the venv first:
             # without it, import gambit_core resolves to the crate source
             # directory (namespace package) and every gambit test fails with

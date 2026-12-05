@@ -979,8 +979,9 @@ class MCTSSearch:
     ) -> None:
         self.evaluator = evaluator
         self.config = config
-        # U1: only gumbel draws consume this generator; the PUCT path and the
-        # global-rng Dirichlet draw are untouched so seeded runs reproduce.
+        # Seeded PUCT root noise and Gumbel draws both use this generator, so
+        # parallel self-play is reproducible. Unseeded searches retain the
+        # legacy global-NumPy stream.
         self._rng = rng
 
     def search(self, board: chess.Board, num_simulations: int | None = None) -> MCTSResult:
@@ -1129,7 +1130,19 @@ class MCTSSearch:
 
         priors = probs
         if add_root_noise and len(legal_indices) > 1:
-            noise = np.random.dirichlet([self.config.dirichlet_alpha] * len(legal_indices))
+            # Seeded searches must use their own generator. The old global
+            # np.random call made parallel self-play depend on thread scheduling
+            # and broke resume reproducibility even though a per-game rng was
+            # supplied. Keep the global stream only for explicitly unseeded
+            # legacy construction.
+            if self._rng is not None:
+                noise = self._rng.dirichlet(
+                    [self.config.dirichlet_alpha] * len(legal_indices)
+                )
+            else:
+                noise = np.random.dirichlet(
+                    [self.config.dirichlet_alpha] * len(legal_indices)
+                )
             priors = (
                 (1.0 - self.config.dirichlet_epsilon) * probs
                 + self.config.dirichlet_epsilon * noise
@@ -1368,10 +1381,20 @@ class SelfPlayConfig:
     # `encode_state_v2` with move-stack history). Default 1 keeps every
     # pre-WP-D profile bit-identical.
     encoder_version: int = 1
+    # TRN-004: value target for a game stopped by the ply cap (no terminal
+    # outcome). "draw" is the legacy label and keeps direct SelfPlayConfig
+    # callers bit-identical; "root" uses each recorded ply's MCTS root value
+    # (Rust soft-Z parity). TrainingProfile defaults to "root" for real runs.
+    censored_value_policy: Literal["draw", "root"] = "draw"
 
     def __post_init__(self) -> None:
         if self.encoder_version not in (1, 2):
             raise ValueError(f"encoder_version must be 1 or 2, got {self.encoder_version}")
+        if self.censored_value_policy not in ("draw", "root"):
+            raise ValueError(
+                "censored_value_policy must be 'draw' or 'root', "
+                f"got {self.censored_value_policy!r}"
+            )
         if self.playout_randomization and self.search.search_kind != "puct":
             raise ValueError(
                 "playout cap randomization applies to the PUCT search path only "
@@ -1479,7 +1502,10 @@ def self_play_game(
     # pre-M3 behavior bit-for-bit.
     board: chess.Board = FastBoard() if fastpath_enabled() else chess.Board()
     prev_board: chess.Board | None = None
-    pending: list[tuple[np.ndarray, np.ndarray, chess.Color]] = []
+    # (planes, policy, mover color, root value). The root value is only used
+    # for censored/max-ply games, where there is no terminal outcome to label
+    # the examples with (Rust soft-Z parity).
+    pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float]] = []
     sans: list[str] = []
     resigned_side: str | None = None
     streak = 0
@@ -1521,9 +1547,13 @@ def self_play_game(
                 # WP-D: v2 examples carry the 104-plane encoding with the
                 # move-stack history — the identical derivation the evaluator
                 # used for the search-time eval of this same position.
-                pending.append((encode_state_v2(board), policy.copy(), board.turn))
+                pending.append(
+                    (encode_state_v2(board), policy.copy(), board.turn, float(result.root_value))
+                )
             else:
-                pending.append((encode_state(board, prev_board), policy.copy(), board.turn))
+                pending.append(
+                    (encode_state(board, prev_board), policy.copy(), board.turn, float(result.root_value))
+                )
 
         temperature = config.temperature if ply < config.temperature_plies else 0.0
         if result.improved_policy is not None and temperature <= 1e-6:
@@ -1553,7 +1583,23 @@ def self_play_game(
 
     outcome, result_str = game_outcome(board, resigned_side)
 
-    examples = finalize_game_examples(pending, outcome)
+    # A max-ply truncation has no terminal outcome. With the "root" policy
+    # (Rust soft-Z parity) each recorded ply keeps its own root value from the
+    # mover's perspective; "draw" is the legacy label and the default for
+    # direct SelfPlayConfig callers so flag-off golden games stay bit-identical.
+    # Genuine terminal draws (stalemate, insufficient material, claimable
+    # repetition) always use the shared outcome path.
+    censored = resigned_side is None and not board.is_game_over(claim_draw=True)
+    if censored and config.censored_value_policy == "root":
+        examples = [
+            TrainingExample(planes=planes, policy=policy, value=root_value)
+            for planes, policy, _color, root_value in pending
+        ]
+    else:
+        examples = finalize_game_examples(
+            [(planes, policy, color) for planes, policy, color, _root in pending],
+            outcome,
+        )
     pgn = build_pgn(sans, result_str)
     if stream is not None:
         stream.end(result_str, len(sans))

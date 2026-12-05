@@ -44,8 +44,16 @@ class TrainingJournal:
     every line is flushed on append so tailing readers see it immediately.
     """
 
-    def __init__(self, path: Path | str = Path("data") / JOURNAL_FILENAME) -> None:
+    def __init__(
+        self,
+        path: Path | str = Path("data") / JOURNAL_FILENAME,
+        *,
+        max_bytes: int = 64 * 1024 * 1024,
+        backup_count: int = 3,
+    ) -> None:
         self.path = Path(path)
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
         self._lock = threading.Lock()
         self._handle: IO[str] | None = None
 
@@ -55,6 +63,28 @@ class TrainingJournal:
             self._handle = self.path.open("a", encoding="utf-8")
         return self._handle
 
+    def _rotated(self, index: int) -> Path:
+        return self.path.with_name(f"{self.path.name}.{index}")
+
+    def _rotate_locked(self) -> None:
+        """Close the active file and shift ``.1`` ... ``.N`` backups.
+
+        The server tail reader already follows rotation/truncation, so the
+        writer can bound disk usage without changing the wire contract.
+        """
+        if self._handle is not None and not self._handle.closed:
+            self._handle.close()
+        self._handle = None
+        if self.backup_count == 0:
+            self.path.unlink(missing_ok=True)
+            return
+        for index in range(self.backup_count - 1, 0, -1):
+            src = self._rotated(index)
+            if src.exists():
+                src.replace(self._rotated(index + 1))
+        if self.path.exists():
+            self.path.replace(self._rotated(1))
+
     def append(self, event: Mapping[str, Any]) -> None:
         """Append one event line; `ts` is stamped here when absent."""
         record = dict(event)
@@ -62,6 +92,13 @@ class TrainingJournal:
         line = json.dumps(record, sort_keys=True, default=str)
         with self._lock:
             handle = self._open_locked()
+            if (
+                self.max_bytes > 0
+                and handle.tell() > 0
+                and handle.tell() + len(line) + 1 > self.max_bytes
+            ):
+                self._rotate_locked()
+                handle = self._open_locked()
             handle.write(line + "\n")
             handle.flush()
         log.debug("[JOURNAL] %s: %s", self.path, record.get("kind"))

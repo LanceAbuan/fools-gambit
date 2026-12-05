@@ -8,12 +8,16 @@ through untouched; an empty bucket answers 429 with the standard
 
 Bucket state lives on the event loop only (ASGI middleware is never invoked
 concurrently for the same app within one process's loop), so plain dict
-operations suffice. The map is bounded: when it grows past ``_MAX_BUCKETS``
-the fullest idle buckets are shed.
+operations suffice. The map is hard-capped at ``_MAX_BUCKETS``: inserting a
+new client beyond the cap evicts the least-recently-seen buckets (oldest
+``last_refill``) until the cap holds again. Empty-bucket responses carry a
+``Retry-After`` header with the seconds until the next token.
 """
 from __future__ import annotations
 
+import heapq
 import logging
+import math
 import time
 
 from starlette.responses import JSONResponse
@@ -43,17 +47,27 @@ class TokenBucketRateLimit:
         allowed = tokens >= 1.0
         self._buckets[ip] = (tokens - 1.0 if allowed else tokens, now)
         if len(self._buckets) > _MAX_BUCKETS:
-            self._shed(capacity)
+            self._shed()
         return allowed
 
-    def _shed(self, capacity: float) -> None:
-        """Drop idle (full) buckets so the map cannot grow without bound."""
-        full = sorted(
-            (key for key, (tokens, _) in self._buckets.items() if tokens >= capacity - 1e-9),
+    def _shed(self) -> None:
+        """Evict least-recently-seen buckets until the hard cap holds."""
+        excess = len(self._buckets) - _MAX_BUCKETS
+        if excess <= 0:
+            return
+        oldest = heapq.nsmallest(
+            excess, self._buckets, key=lambda key: self._buckets[key][1]
         )
-        for key in full[: len(full) // 2]:
+        for key in oldest:
             del self._buckets[key]
-        log.debug("rate-limit buckets shed: %d idle entries dropped", len(full) // 2)
+        log.debug("rate-limit buckets evicted: %d oldest entries dropped", len(oldest))
+
+    def _retry_after(self, ip: str) -> int:
+        """Whole seconds until ``ip`` can afford one token (Retry-After)."""
+        tokens, _ = self._buckets.get(ip, (0.0, 0.0))
+        rate = max(0.001, config.RATE_LIMIT_REFILL)
+        missing = max(0.0, 1.0 - tokens)
+        return max(1, math.ceil(missing / rate))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("method") != "POST":
@@ -63,7 +77,11 @@ class TokenBucketRateLimit:
         ip = client[0] if client else "unknown"
         if not self._take(ip):
             log.warning("rate limit hit for %s on %s", ip, scope.get("path", "?"))
-            response = JSONResponse({"detail": "rate limit exceeded"}, status_code=429)
+            response = JSONResponse(
+                {"detail": "rate limit exceeded"},
+                status_code=429,
+                headers={"Retry-After": str(self._retry_after(ip))},
+            )
             await response(scope, receive, send)
             return
         await self.app(scope, receive, send)

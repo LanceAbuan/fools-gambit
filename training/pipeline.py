@@ -16,14 +16,19 @@ Profiles are dataclasses — `smoke` finishes in well under two minutes on CPU,
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import math
+import os
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO, Literal
 
 import numpy as np
 import torch
@@ -33,6 +38,7 @@ from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
 from .evaluator import QueuedNNEvaluator
 from .glicko import GlickoRating, expected_games_to_accept, match_honesty
+from .heartbeat import HEARTBEAT_FILENAME, write_heartbeat
 from .hf import upload_checkpoint
 from .journal import TrainingJournal
 from .ladder import (
@@ -58,12 +64,18 @@ from .resume import (
     validate_profile_signature,
 )
 from .rust_workers import (
+    ModelPointerError,
+    ack_spool_claims,
+    claim_names,
     collect_from_spool,
     export_model_to_onnx,
     prune_exported_models,
     prune_processed_games,
     purge_stale_games,
+    read_model_pointer,
     record_to_selfplay_result,
+    recover_spool_claims,
+    reject_spool_claims,
 )
 from .selfplay import (
     ArenaConfig,
@@ -75,13 +87,15 @@ from .selfplay import (
     StreamContext,
 )
 from .tablebase import TablebaseCorrector
-from .trainer import TrainingBuffer, wdl_targets
+from .trainer import TrainingBuffer, wdl_targets, wdl_value_loss
 
 log = logging.getLogger(__name__)
 # Cached frozen eval-set tensors; scoring reloads only when the path changes.
 _eval_cache: dict[str, object] = {}
 
 CHAMPION_FILENAME = "champion.json"
+# OPS-001: background heartbeat cadence while a stage is in progress.
+HEARTBEAT_INTERVAL_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -133,6 +147,15 @@ class TrainingProfile:
     iterations: int = 2
     games_per_iteration: int = 2
     max_plies: int = 8
+    # Plies that use temperature sampling before switching to argmax. The old
+    # hard-coded max_plies made every Python-backend game sample at tau=1 for
+    # its entire length. Smoke's max_plies=8 keeps its historical behavior via
+    # the min() at the call site; real profiles get a finite exploration window.
+    temperature_plies: int = 30
+    # TRN-004: value target for ply-capped games. Real training uses the
+    # per-ply MCTS root value (Rust soft-Z parity); direct SelfPlayConfig
+    # callers default to the legacy "draw" label for bit-identity.
+    censored_value_policy: Literal["draw", "root"] = "root"
     sims: int = 2
     train_steps: int = 2
     batch_size: int = 8
@@ -173,6 +196,9 @@ class TrainingProfile:
     # WP-H H4: worker spool directory override. None -> "<run root>/spool"
     # (per-run lineage dir; workers get the same path from the launcher).
     spool_dir: str | None = None
+    # M3: enable the Rust board/encoder fast path for this profile. Off by
+    # default so existing profiles keep their exact Python semantics.
+    use_fastpath: bool = False
     # WP-H H4: how long one iteration blocks for worker games before
     # proceeding with a shortfall (the min_examples guard skips training
     # until the buffer is viable). Not part of the resume signature.
@@ -209,6 +235,15 @@ class TrainingProfile:
             raise ValueError(
                 f"selfplay_backend must be 'python' or 'rust_workers', "
                 f"got {self.selfplay_backend!r}"
+            )
+        if self.temperature_plies < 0:
+            raise ValueError(
+                f"temperature_plies must be >= 0, got {self.temperature_plies!r}"
+            )
+        if self.censored_value_policy not in ("draw", "root"):
+            raise ValueError(
+                "censored_value_policy must be 'draw' or 'root', "
+                f"got {self.censored_value_policy!r}"
             )
 
 
@@ -271,6 +306,7 @@ NIGHT_V2_PROFILE = replace(
     ),
     parallel_games=32,
     sims=600,
+    use_fastpath=True,
     # GPU utilisation fix (2026-11-24): a 64-game iteration costs ~25 min of
     # fleet time but only ~11 s of GPU (96 steps x 512). 288 was tried and
     # REVERTED the same evening: with the fleet at ~600 games/hr an iteration
@@ -332,6 +368,8 @@ NIGHT_V2_PROFILE = replace(
         # ~16 min and the match returns a real MatchResult.
         markers_minutes=(180.0,),
         repeat_every_minutes=180.0,
+        min_games=32,
+        min_decisive_games=8,
         arena=replace(
             NIGHT_PROFILE.ladder.arena,
             games=32,
@@ -392,6 +430,27 @@ def encoder_version_for(in_channels: int) -> int:
         ) from None
 
 
+def _atomic_write_bytes(path: Path, write_fn: Callable[[BinaryIO], None]) -> None:
+    """Write `path` atomically: sibling temp file, flush+fsync, `os.replace`.
+
+    The previous file at `path` (if any) is untouched until the replace, so a
+    failed write/fsync/replace leaves the last valid artifact in place and the
+    temp file is removed. Callers that need the new artifact to be *readable*
+    (checkpoints) verify the temp file before the replace.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            write_fn(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _save_checkpoint(
     model: GambitNet,
     path: Path,
@@ -401,28 +460,57 @@ def _save_checkpoint(
     step: int,
     games: int,
 ) -> None:
-    torch.save(
-        {
-            "model_state": model.state_dict(),
-            "config": model.config.to_dict(),
-            "tag": tag,
-            "regime": regime,
-            "run_id": run_id,
-            "step": step,
-            "games": games,
-            # WP-B: encoder-layout stamp — derived from the model's input
-            # plane count (29 -> v1, 104 -> v2) so loaders can branch without
-            # guessing (WP-D warm-start reads this).
-            "in_channels": int(model.config.in_channels),
-            "encoder_version": encoder_version_for(model.config.in_channels),
-            # WP-C: value-head layout stamp ("scalar" | "wdl") — the loader
-            # rebuilds the matching head from the checkpoint's config dict.
-            "value_head": model.config.value_head,
-            "ts": time.time(),
-        },
-        path,
-    )
-    log.info("[CKPT] saved %s", path)
+    """Write a checkpoint atomically, verify it, then publish it.
+
+    The temp file is written, fsynced, and reload-verified BEFORE
+    ``os.replace`` moves it into place. A torn/corrupt write therefore cannot
+    destroy the previous valid checkpoint, and ``_save_champion`` (called only
+    after a successful return) can never publish an unreadable artifact.
+    """
+    resolved = Path(path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state": model.state_dict(),
+        "config": model.config.to_dict(),
+        "tag": tag,
+        "regime": regime,
+        "run_id": run_id,
+        "step": step,
+        "games": games,
+        # WP-B: encoder-layout stamp - derived from the model input planes
+        # (29 -> v1, 104 -> v2) so loaders can branch without guessing
+        # (WP-D warm-start reads this).
+        "in_channels": int(model.config.in_channels),
+        "encoder_version": encoder_version_for(model.config.in_channels),
+        # WP-C: value-head layout stamp (scalar or wdl) - the loader
+        # rebuilds the matching head from the checkpoint config dict.
+        "value_head": model.config.value_head,
+        "ts": time.time(),
+    }
+    tmp = resolved.with_name(resolved.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Reload verification on the TEMP sibling: a bad artifact must never
+        # replace the last good checkpoint. fork_rng keeps the verification
+        # model's random init from perturbing the training RNG stream.
+        data = torch.load(tmp, map_location="cpu", weights_only=False)
+        config = ModelConfig.from_dict(data["config"])
+        with torch.random.fork_rng(devices=[]):
+            reloaded = GambitNet(config)
+            reloaded.load_state_dict(data["model_state"])
+        os.replace(tmp, resolved)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        log.exception(
+            "[CKPT] %s failed write/reload verification; previous artifact preserved",
+            resolved,
+        )
+        raise
+    log.info("[CKPT] saved %s", resolved)
 
 
 def _load_champion(
@@ -649,17 +737,7 @@ def run_training(
         )
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
-    # WP4: EMA shadow (created empty; state restored from the resume sidecar).
-    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
     tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
-    if ema is not None:
-        sidecars = sorted(paths.state.glob("ema-*.pt"))
-        if sidecars:
-            try:
-                ema.load_state_dict(torch.load(sidecars[-1], map_location="cpu", weights_only=True))
-                log.info("[EMA] restored %s", sidecars[-1].name)
-            except Exception as exc:  # noqa: BLE001 - sidecar must not kill the run
-                log.warning("[EMA] sidecar restore failed: %s", exc)
     buffer: TrainingBuffer = TrainingBuffer(max_size=profile.buffer_size)
     # WP-B: encoder-layout stamp for every journal record this run writes.
     encoder_version = encoder_version_for(model.config.in_channels)
@@ -713,6 +791,21 @@ def run_training(
             _apply_init_checkpoint(model, Path(init_checkpoint))
         else:
             _apply_warmstart(model, regime, Path(base_dir))
+
+    # WP4 / TRN-006: construct EMA AFTER model restoration so the shadow is
+    # paired with the exact resumed weights. The state payload carries the EMA
+    # tensors; the old unpaired `ema-*.pt` sidecars are no longer consulted.
+    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
+    if ema is not None:
+        saved_ema = state.get("ema_state") if state is not None else None
+        if isinstance(saved_ema, dict):
+            ema.load_state_dict(saved_ema)
+            log.info("[EMA] restored paired shadow from run state")
+        elif state is not None:
+            log.warning(
+                "[EMA] resumed state has no paired EMA payload; "
+                "rebuilding the shadow from restored weights"
+            )
 
     # --- reigning champion (regime-level pointer, §5.1) ---------------------
     # A resumed run first tries ITS OWN checkpoint for the restored champion
@@ -777,6 +870,41 @@ def run_training(
         games_played=0 if state is None else int(state.get("games_played", 0) or 0),
         resumed=state is not None,
     )
+    heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
+    heartbeat_state = {"stage": "starting", "iteration": iteration_start}
+    heartbeat_lock = threading.Lock()
+    heartbeat_stop = threading.Event()
+
+    def _beat(stage: str, *, iteration: int = 0, **extra: object) -> None:
+        """Best-effort liveness heartbeat; a full disk must not kill training."""
+        heartbeat_state["stage"] = stage
+        heartbeat_state["iteration"] = iteration
+        try:
+            with heartbeat_lock:
+                write_heartbeat(
+                    heartbeat_path,
+                    run_id=resolved_run_id,
+                    stage=stage,
+                    iteration=iteration,
+                    step=summary.steps,
+                    games=summary.games_played,
+                    extra=dict(extra),
+                )
+        except Exception:
+            log.warning("[HEARTBEAT] could not write %s", heartbeat_path, exc_info=True)
+
+    def _heartbeat_worker() -> None:
+        # Stage boundaries alone are not enough: a rust-worker collection can
+        # block for spool_timeout_s and a gate can run for tens of minutes.
+        # Refresh the timestamp so the watchdog sees a live process while the
+        # stage label continues to describe the current phase.
+        while not heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            _beat(
+                str(heartbeat_state["stage"]),
+                iteration=int(heartbeat_state["iteration"]),
+            )
+
+    _beat("starting", iteration=iteration_start)
     last_snapshot_minute = 0.0
     last_iteration_lr = -1.0  # WP-A: forces the first iteration's LR log line
     arena_games_total = 0
@@ -803,16 +931,41 @@ def run_training(
     # WP-H H5: "rust_workers" swaps the GAME SOURCE only (a spool of
     # worker-produced JSONL games); buffer/training/gates/journal are
     # backend-agnostic. With the default "python" nothing below changes.
+    if profile.use_fastpath:
+        from .fastpath import enable_fastpath
+
+        enable_fastpath()
     rust_backend = profile.selfplay_backend == "rust_workers"
     onnx_dir = paths.root / "onnx"
     spool_dir = Path(profile.spool_dir) if profile.spool_dir else paths.root / "spool"
+    # TRN-005: claims are acknowledged only after a run state containing them
+    # is durable. Recover any in-flight claims from a previous process now.
+    pending_claims: list[str] = []
+    if rust_backend:
+        committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
+        if not isinstance(committed_claims, (list, tuple)):
+            committed_claims = []
+        recover_spool_claims(spool_dir, [str(name) for name in committed_claims])
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
+        # Resume must restore the staleness horizon too: otherwise the first
+        # post-resume drain accepts arbitrarily old spool games. A fresh run
+        # has no pointer yet, which means "no horizon" rather than a crash.
+        try:
+            pointer = read_model_pointer(onnx_dir)
+            current_weight_version = pointer.weight_version if pointer is not None else -1
+        except ModelPointerError:
+            current_weight_version = -1
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
     queued_evaluator: QueuedNNEvaluator | None = None
     provider = build_data_provider(regime)
+    heartbeat_thread: threading.Thread | None = None
     try:
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat_worker, name="trainer-heartbeat", daemon=True
+        )
+        heartbeat_thread.start()
         if rust_backend:
             pass  # collection needs no in-process NN evaluator (workers run ort)
         elif effective_parallel > 1:
@@ -821,6 +974,7 @@ def run_training(
 
         for iteration in range(iteration_start, profile.iterations):
             # --- collect (provider-driven, §5.2) ----------------------------
+            _beat("collect", iteration=iteration)
             model.eval()
             if rust_backend:
                 # WP-H H4: games come from external rust worker processes;
@@ -838,7 +992,8 @@ def run_training(
                     search_backend=profile.search_backend,
                 ),
                 max_plies=profile.max_plies,
-                temperature_plies=profile.max_plies,  # sample throughout a smoke game
+                temperature_plies=min(profile.temperature_plies, profile.max_plies),
+                censored_value_policy=profile.censored_value_policy,
                 playout_randomization=regime.playout_randomization,
                 playout_cap_full_prob=regime.playout_cap_full_prob,
                 playout_cap_fast_fraction=regime.playout_cap_fast_fraction,
@@ -917,9 +1072,30 @@ def run_training(
                         versions,
                         current_weight_version,
                     )
-                games_this_iter = [
-                    record_to_selfplay_result(r, tb=tb_corrector) for r in spool_records
-                ]
+                games_this_iter = []
+                bad_records = []
+                for record in spool_records:
+                    try:
+                        games_this_iter.append(
+                            record_to_selfplay_result(record, tb=tb_corrector)
+                        )
+                    except Exception:
+                        # One poison record must not abort the whole batch
+                        # after every claim was already moved. Quarantine it
+                        # and keep the valid neighbors.
+                        log.exception(
+                            "[RUST-SPOOL] could not convert claimed game %s",
+                            record.get("worker_id", "?"),
+                        )
+                        bad_records.append(record)
+                # Claims stay in claimed/ until the run state containing these
+                # games is durable (see save_run_state below).
+                pending_claims.extend(claim_names(spool_records))
+                if bad_records:
+                    bad_names = claim_names(bad_records)
+                    reject_spool_claims(spool_dir, bad_names)
+                    bad_set = set(bad_names)
+                    pending_claims = [c for c in pending_claims if c not in bad_set]
             else:
                 games_this_iter = provider.collect(
                     evaluator,
@@ -956,6 +1132,7 @@ def run_training(
                 len(buffer),
                 [r.result for r in games_this_iter],
             )
+            _beat("train", iteration=iteration, collected=len(games_this_iter))
 
             # --- optimize ---------------------------------------------------
             # WP-A: per-iteration LR (constant when no schedule is configured).
@@ -991,12 +1168,11 @@ def run_training(
                 per_row_policy = -(policies * log_probs).sum(dim=-1)
                 policy_loss = (per_row_policy * masks).sum() / masks.sum().clamp(min=1.0)
                 if profile.model.value_head == "wdl":
-                    # WP-C: cross-entropy on the one-hot game result (W/D/L
-                    # from the mover's perspective); the MSE term is dropped
-                    # for this head (policy CE + value CE + nothing else).
-                    value_loss = torch.nn.functional.cross_entropy(
-                        pred_value, wdl_targets(values)
-                    )
+                    # TRN-001: soft cross-entropy on W/D/L distributions from
+                    # the mover's perspective. Exact terminal results remain
+                    # one-hot while continuous values keep their expected
+                    # score; the MSE term is dropped for this head.
+                    value_loss = wdl_value_loss(pred_value, values)
                 else:
                     value_loss = torch.nn.functional.mse_loss(pred_value, values)
                 loss = policy_loss + value_loss
@@ -1013,6 +1189,7 @@ def run_training(
             if last_loss is not None:
                 summary.final_loss = last_loss
                 log.info("[TRAIN] iter %d: loss %.4f", iteration, last_loss)
+            _beat("eval", iteration=iteration)
 
             # WP5: training-health metrics on a fresh sampled batch:
             # policy CE, policy entropy, P UL (CE vs uniform) and value
@@ -1036,7 +1213,10 @@ def run_training(
                     entropy = float(-(probs * lp).sum(dim=-1).mean())
                     p_ul = float(-lp.mean())
                     if profile.model.value_head == "wdl":
-                        tgt = wdl_targets(h_v.to(device)).argmax(dim=-1)
+                        # wdl_targets returns one class index per row. The old
+                        # argmax(dim=-1) collapsed the whole batch to a scalar,
+                        # so value_acc compared every prediction to one class.
+                        tgt = wdl_targets(h_v.to(device))
                         value_acc = float((out_v.argmax(dim=-1) == tgt).float().mean())
                     else:
                         value_acc = None  # scalar head: no WDL accuracy
@@ -1173,6 +1353,9 @@ def run_training(
                 loss=summary.final_loss,
                 champion=champion_tag,
                 regime=regime.name,
+                run_id=resolved_run_id,
+                source="trainer",
+                elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
             elapsed_minutes = (time.monotonic() - started) / 60.0
@@ -1222,7 +1405,11 @@ def run_training(
                         champion_glicko=(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
+                        ema_state=ema.state_dict() if ema is not None else None,
+                        spool_claims=pending_claims,
                     )
+                    ack_spool_claims(spool_dir, pending_claims)
+                    pending_claims.clear()
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
                         tag,
@@ -1238,12 +1425,6 @@ def run_training(
                 ckpt_path, tag, regime.name, resolved_run_id, summary.steps, summary.games_played,
             )
             summary.checkpoints.append(tag)
-            if ema is not None:
-                ema_dir = paths.state
-                torch.save(ema.state_dict(), ema_dir / f"ema-{summary.steps:06d}.pt")
-                old_emas = sorted(ema_dir.glob("ema-*.pt"))[:-2]
-                for stale in old_emas:
-                    stale.unlink(missing_ok=True)
 
             # F-5 (audit): each checkpoint is a FRESH candidate with no rating
             # history. base_elo is only the provisional rating inside the Elo
@@ -1318,9 +1499,22 @@ def run_training(
                 )
                 if profile.ladder.screen_games > 0:
                     arena_config = replace(arena_config, games=profile.ladder.screen_games)
+
+                def _gate_progress(
+                    done: int, total: int, _iteration: int = iteration
+                ) -> None:
+                    _beat(
+                        "gate",
+                        iteration=_iteration,
+                        gate_games=done,
+                        gate_total=total,
+                    )
+
+                _beat("gate", iteration=iteration)
                 match: MatchResult = _arena_match(
                     eval_model if eval_model is not None else model,
-                    champion_model, device, arena_config, tag, champion_tag or "unknown"
+                    champion_model, device, arena_config, tag, champion_tag or "unknown",
+                    on_progress=_gate_progress,
                 )
                 # WP6 stage 2: confirmation on FRESH openings (a different
                 # seed namespace) once the screen clears its threshold.
@@ -1339,6 +1533,7 @@ def run_training(
                         eval_model if eval_model is not None else model,
                         champion_model, device, confirm_config, tag,
                         champion_tag or "unknown",
+                        on_progress=_gate_progress,
                     )
                     arena_games_total += confirm_match.games
                     log.info(
@@ -1460,6 +1655,9 @@ def run_training(
                 },
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
                 sprt=last_decision.to_dict() if last_decision is not None else None,
+                run_id=resolved_run_id,
+                source="trainer",
+                elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
 
@@ -1545,7 +1743,11 @@ def run_training(
                 champion_elo=champion_elo,
                 profile=profile,
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
+                ema_state=ema.state_dict() if ema is not None else None,
+                spool_claims=pending_claims,
             )
+            ack_spool_claims(spool_dir, pending_claims)
+            pending_claims.clear()
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
             if regime.hf_repo:
@@ -1563,11 +1765,15 @@ def run_training(
                     },
                 )
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None and heartbeat_thread.ident is not None:
+            heartbeat_thread.join(timeout=5.0)
         if queued_evaluator is not None:
             queued_evaluator.close()
         provider.close()
         journal.close()  # FS-6b: release the persistent stream handle
 
+    _beat("done", iteration=profile.iterations)
     summary.elapsed_seconds = time.monotonic() - started
     summary.iterations_completed = profile.iterations - iteration_start
     if collect_seconds_total > 0 and session_games > 0:
@@ -1592,6 +1798,8 @@ def _arena_match(
     arena_config: ArenaConfig,
     candidate_tag: str,
     champion_tag: str,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> MatchResult:
     """Candidate vs champion, both colors, reduced sims (§5.1)."""
     arena = Arena(
@@ -1599,7 +1807,7 @@ def _arena_match(
         BatchNNEvaluator(champion, device),
         arena_config,
     )
-    return arena.match(candidate_tag, champion_tag)
+    return arena.match(candidate_tag, champion_tag, on_progress=on_progress)
 
 
 def _save_champion(
@@ -1633,17 +1841,17 @@ def _save_champion(
             "same resolved checkpoint object"
         )
     champion_file.parent.mkdir(parents=True, exist_ok=True)
-    champion_file.write_text(
-        json.dumps(
-            {
-                "tag": tag,
-                "checkpoint_path": str(checkpoint_path),
-                "elo": elo,
-                "glicko": glicko.to_dict() if glicko is not None else None,
-                "run_id": run_id,
-                "model_config": model.config.to_dict(),
-                "updated_at": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload = json.dumps(
+        {
+            "tag": tag,
+            "checkpoint_path": str(checkpoint_path),
+            "elo": elo,
+            "glicko": glicko.to_dict() if glicko is not None else None,
+            "run_id": run_id,
+            "model_config": model.config.to_dict(),
+            "updated_at": time.time(),
+        }
+    ).encode("utf-8")
+    # Same atomic protocol as checkpoints: a torn champion.json must never
+    # replace the last valid pointer (and its Elo lineage) on disk.
+    _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))

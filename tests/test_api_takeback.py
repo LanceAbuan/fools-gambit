@@ -112,7 +112,11 @@ def test_undo_after_checkmate_persists_cleared_state(client):
 def test_rehydrate_after_undo_keeps_result_cleared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The trap: restore trusts the stored result — undo must rewrite what it trusts."""
     with _boot(tmp_path, monkeypatch, "takeback.db") as client:
-        gid = client.post("/api/play/new", json={"color": "white", "opponent": "fool"}).json()["game_id"]
+        created = client.post(
+            "/api/play/new", json={"color": "white", "opponent": "fool"}
+        ).json()
+        gid = created["game_id"]
+        token = created["play_token"]
         _mate_session(gid)
         assert client.post(f"/api/play/{gid}/undo").status_code == 200
         before = client.get(f"/api/play/{gid}").json()
@@ -121,13 +125,19 @@ def test_rehydrate_after_undo_keeps_result_cleared(tmp_path: Path, monkeypatch: 
         assert row["winner"] is None
 
     # -- full restart over the same DB: the old result must not come back --
+    # The browser keeps its capability cookie across a server restart; the
+    # fresh TestClient models that by presenting the token explicitly.
     with _boot(tmp_path, monkeypatch, "takeback.db") as client:
         after = client.get(f"/api/play/{gid}").json()
         assert after == before
         assert after["status"] == "active"
         assert after["winner"] is None
         assert len(after["moves"]) == 6
-        assert client.post(f"/api/play/{gid}/move", json={"from": "a2", "to": "a3"}).status_code == 200
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "a2", "to": "a3"},
+            headers={"X-Play-Token": token},
+        ).status_code == 200
 
 
 def test_resign_then_undo_unresigns(client):
@@ -183,18 +193,21 @@ def test_undo_after_black_checkmate_lands_on_human_turn(client):
     """Parity holds for the human-as-Black: mate take-back leaves Black to move."""
     session = engine.create_game("black", "fool")
     gid = session.id
+    headers = {"X-Play-Token": session.play_token or ""}
     for raw in ("f2f4", "e7e6", "g2g4", "d8h4"):  # 1.f4 e6 2.g4?? Qh4#
         engine._push(session, chess.Move.from_uci(raw))
         engine._finish_if_over(session)
     assert session.status == "finished"
     assert session.winner == "black"  # the human (Black) delivered Qh4#
 
-    snap = client.post(f"/api/play/{gid}/undo").json()
+    snap = client.post(f"/api/play/{gid}/undo", headers=headers).json()
     assert snap["status"] == "active"
     assert snap["winner"] is None
     assert len(snap["moves"]) == 3  # the mating ply reverted; Black (human) to move
 
-    r = client.post(f"/api/play/{gid}/move", json={"from": "a7", "to": "a6"})
+    r = client.post(
+        f"/api/play/{gid}/move", json={"from": "a7", "to": "a6"}, headers=headers
+    )
     assert r.status_code == 200
     assert len(r.json()["moves"]) == 5  # the Fool replied as White
 
@@ -221,3 +234,24 @@ def test_undo_abandoned_game_conflicts(client, monkeypatch: pytest.MonkeyPatch):
     row = _row(gid)
     assert row["status"] == "finished"
     assert row["winner"] == "black"
+
+def test_claimable_threefold_draw_finishes_without_assert(client):
+    """A claimable repetition is a finished draw, not an outcome() assert crash.
+
+    is_game_over(claim_draw=True) is True as soon as the side to move may claim
+    threefold, while board.outcome() without claim_draw is None for that state;
+    _finish_if_over must use the same claim_draw semantics for both calls.
+    """
+    gid = client.post("/api/play/new", json={"color": "white", "opponent": "fool"}).json()["game_id"]
+    session = engine.get_session(gid)
+    for raw in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:  # back to the start, twice
+        engine._push(session, chess.Move.from_uci(raw))
+    assert session.board.can_claim_draw()  # precondition the old code crashed on
+    engine._finish_if_over(session)
+    assert session.status == "finished"
+    assert session.winner == "draw"
+    assert session.reason == "threefold_repetition"
+    snap = client.get(f"/api/play/{gid}").json()
+    assert snap["status"] == "finished"
+    assert snap["winner"] == "draw"
+    assert snap["reason"] == "threefold_repetition"

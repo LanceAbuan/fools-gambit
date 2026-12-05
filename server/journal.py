@@ -12,7 +12,7 @@ Two event kinds route onto dedicated WS frames (wire schemas documented in
      "fen": "rnbq... w KQkq - 3", "run_id": "2026...", "ts": 1795245000.0}
 
     {"kind": "game_end", "game": 3, "result": "1-0", "plies": 84,
-     "ts": 1795245010.0}
+     "run_id": "2026...", "ts": 1795245010.0}
 
 Parsing is defensive against writer-side drift: ``kind`` matches
 case-insensitively, common field-name aliases are accepted (``game_id`` for
@@ -172,6 +172,7 @@ def classify_line(raw: str | bytes) -> tuple[str, dict[str, Any]] | None:
                 "game": _as_int(game),
                 "result": _as_str(_first(data, _RESULT_KEYS, "")),
                 "plies": _as_int(_first(data, _PLIES_KEYS, 0)),
+                "run_id": _as_str(_first(data, _RUN_KEYS, "")),
                 "ts": ts,
             },
         )

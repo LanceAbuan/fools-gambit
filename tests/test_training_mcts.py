@@ -214,6 +214,26 @@ class TestTemperatureSampling:
         assert move in legal.values()
 
 
+class TestSeededRootNoise:
+    def test_seeded_puct_uses_its_own_generator(self):
+        """Parallel self-play must not depend on the global NumPy stream."""
+        cfg = SearchConfig(num_simulations=4, root_noise=True)
+        board = chess.Board()
+        a = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        b = MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(123))
+        assert np.array_equal(a.search(board).visit_counts, b.search(board).visit_counts)
+
+    def test_seeded_puct_does_not_touch_global_numpy_rng(self):
+        cfg = SearchConfig(num_simulations=2, root_noise=True)
+        board = chess.Board()
+        np.random.seed(999)
+        before = np.random.get_state()
+        MCTSSearch(StubEvaluator(), cfg, rng=np.random.default_rng(7)).search(board)
+        after = np.random.get_state()
+        assert np.array_equal(before[1], after[1])
+        assert before[2:] == after[2:]
+
+
 class TestLegacySignAndResignFixes:
     """§10 fixes applied to the legacy classes too (failing-then-passing)."""
 
@@ -247,7 +267,14 @@ class TestLegacySignAndResignFixes:
         assert len(result["examples"]) == 4
         assert len(result["moves"]) == 4
 
-    def test_legacy_selfplay_resign_needs_three_strikes_past_ply_40(self):
+    def test_legacy_selfplay_resign_needs_three_strikes(self, monkeypatch):
+        """Three consecutive sub-threshold evals resign; the ply gate is
+        independent of the streak logic, so lower it to keep the test
+        deterministic (no dependence on a random game reaching ply 40)."""
+        from training import selfplay as selfplay_mod
+
+        monkeypatch.setattr(selfplay_mod, "RESIGN_MIN_PLY", 1)
+        monkeypatch.setattr(selfplay_mod, "RESIGN_CONSECUTIVE", 3)
         dummy_model = nn.Linear(1, 1)
 
         class LosingEvaluator:
@@ -259,10 +286,11 @@ class TestLegacySignAndResignFixes:
             evaluator=LosingEvaluator(), resign_enabled=True,
         )
         result = game.play()
-        # First eligible ply is 40 (streak 1) -> strike 3 lands at ply 42 -> 41 moves.
+        # Strikes land on plies 1, 2, 3; resignation happens before the third
+        # move is played, so exactly two moves reach the board.
         assert game.resigned_side is not None
         assert result["result"] in ("1-0", "0-1")
-        assert 41 <= len(result["moves"]) <= 42
+        assert len(result["moves"]) == 2
 
 
 class TestSelfPlayDriver:
@@ -281,6 +309,34 @@ class TestSelfPlayDriver:
             assert example.value in (-1.0, 0.0, 1.0)
         assert result.result in ("1-0", "0-1", "1/2-1/2")
         assert "1." in result.pgn
+
+    def test_capped_games_use_per_ply_root_values(self):
+        """Max-ply truncation is censored, not a synthetic draw (Rust soft-Z)."""
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=4, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+            censored_value_policy="root",
+        )
+        result = self_play_game(StubEvaluator(value=0.5), config, rng=np.random.default_rng(5))
+        assert result.ply_count == 4
+        assert result.result == "1/2-1/2"
+        assert len(result.examples) == 4
+        # The stub evaluates the side to move AFTER each root move at +0.5,
+        # so the root (its opponent) sees -0.5. The point is that the label is
+        # the per-ply root value, not a synthetic 0.0 draw.
+        assert all(example.value == -0.5 for example in result.examples)
+
+        legacy = self_play_game(
+            StubEvaluator(value=0.5),
+            SelfPlayConfig(
+                search=SearchConfig(num_simulations=4, root_noise=False),
+                max_plies=4,
+                temperature_plies=0,
+            ),
+            rng=np.random.default_rng(5),
+        )
+        assert all(example.value == 0.0 for example in legacy.examples)
 
     def test_policy_targets_are_distributions_over_4672(self):
         config = SelfPlayConfig(

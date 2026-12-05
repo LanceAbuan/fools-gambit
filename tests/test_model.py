@@ -1,6 +1,7 @@
 """Tests for training/model.py — CPU-only, no GPU required."""
 import os
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -18,6 +19,23 @@ from training.model import (
     ChessNet,
     ResidualBlock,
 )
+
+
+def test_model_server_shutdown_releases_frozen_champion():
+    from server.model_server import Champion, ModelServer
+
+    server = ModelServer()
+    server._champion = Champion(
+        model=object(),
+        evaluator=object(),
+        device=SimpleNamespace(type="cpu"),
+        tag="ckpt-test",
+        elo=800.0,
+        regime="scratch",
+        mtime=0.0,
+    )
+    server.shutdown()
+    assert server.loaded is None
 
 
 class TestResidualBlock:

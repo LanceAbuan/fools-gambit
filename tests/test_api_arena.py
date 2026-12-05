@@ -57,6 +57,8 @@ def test_backfill_serves_arena_games(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert newest["kind"] == "arena"
     assert newest["elo"] == pytest.approx(812.5)
     assert newest["games"] == 16
+    assert newest["losses"] == 3
+    assert newest["promoted"] is True
     assert games[1]["ckpt"] == "ckpt-a"  # ordering: newest first
 
 
@@ -71,6 +73,8 @@ def test_double_boot_backfill_creates_no_dupes(tmp_path: Path, monkeypatch: pyte
              "wins": 0, "draws": 0, "elo": 800.0, "ts": 100.0},
             {"regime": "scratch", "checkpoint": "ckpt-b", "opponent": "ckpt-a", "games": 2,
              "wins": 1, "draws": 1, "elo": 808.0, "ts": 200.0},
+            {"regime": "scratch", "checkpoint": "ckpt-c", "opponent": "ckpt-b", "games": 2,
+             "wins": 0, "draws": 1, "elo": None, "ts": 300.0},
         ],
     )
     db.reset_for_tests()
@@ -79,7 +83,9 @@ def test_double_boot_backfill_creates_no_dupes(tmp_path: Path, monkeypatch: pyte
     with TestClient(create_app()):  # boot 2 on the same DB: must insert nothing
         pass
     rows = db.list_arena_games(100)
-    assert len(rows) == 2  # (ckpt, ts) dedupe held across restarts
+    assert len(rows) == 3  # (ckpt, ts) dedupe held across restarts
+    assert next(r for r in rows if r["ckpt"] == "ckpt-c")["promoted"] is False
+    assert next(r for r in rows if r["ckpt"] == "ckpt-c")["losses"] == 1
 
 
 def test_play_games_listing_unaffected(client: TestClient):
@@ -108,10 +114,11 @@ def test_metrics_elo_by_regime_map(client: TestClient, tmp_path: Path):
     )
     elo_map = client.get("/api/metrics").json()["elo_by_regime"]
     # Ledger replay (§5.1 per-checkpoint Elo computed from the ledger), NOT the
-    # recorded elo claims: ckpt-a finishes 822.90 after ckpt-b's 0/1/3 reply.
+    # recorded elo claims. MEAS-002 per-game residual: ckpt-a's 3.5/4 scores
+    # +48, then ckpt-b's 0.5/4 reply moves another ~30.75 back.
     assert elo_map == {
-        "scratch": {"ckpt-a": pytest.approx(822.8965137687414),
-                    "ckpt-b": pytest.approx(777.1034862312586)},
+        "scratch": {"ckpt-a": pytest.approx(878.752853111892),
+                    "ckpt-b": pytest.approx(721.247146888108)},
         "finetune": {"ckpt-f": 800.0},  # seeded at base by its baseline row
     }
     # Agreement by construction: identical to the trainer's own recompute
@@ -148,8 +155,8 @@ def test_metrics_elo_by_regime_updates_without_restart(client: TestClient, tmp_p
     )
     elo_map = client.get("/api/metrics").json()["elo_by_regime"]
     assert set(elo_map["scratch"]) == {"ckpt-a", "ckpt-b"}
-    assert elo_map["scratch"]["ckpt-a"] == pytest.approx(784.0)  # 800 - 32*(1.0-0.5)
-    assert elo_map["scratch"]["ckpt-b"] == pytest.approx(816.0)
+    assert elo_map["scratch"]["ckpt-a"] == pytest.approx(768.0)  # 800 - 32*(2-2*0.5)
+    assert elo_map["scratch"]["ckpt-b"] == pytest.approx(832.0)
 
 
 def test_db_mirror_keeps_recorded_claims(client: TestClient, tmp_path: Path):

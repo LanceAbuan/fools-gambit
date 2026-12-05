@@ -16,8 +16,9 @@ The writer is read-modify-write with an atomic replace so a concurrent reader
 never sees a torn file.
 
 Per-checkpoint Elo is recomputed from the ledger itself (§5.1: "per-checkpoint
-Elo computed from the ledger") with a simple symmetric K-factor update per
-match; U9 adds the same replay for Glicko-2 records (`recompute_glickos`),
+Elo computed from the ledger") with a symmetric K-factor update from the
+per-game score residual (MEAS-002); U9 adds the same replay for Glicko-2
+records (`recompute_glickos`),
 which also applies the one-period RD decay to every lineage a row's rating
 period leaves inactive.
 """
@@ -116,7 +117,9 @@ def recompute_elos(
     """Replay the ledger chronologically and return per-checkpoint Elo.
 
     A checkpoint's first appearance starts at `base_elo`; each match applies a
-    symmetric K-factor update from the recorded score rate.
+    symmetric K-factor update from the per-game score residual
+    ``wins + 0.5*draws - games*expected`` (MEAS-002), so match size scales
+    the update rather than only the recorded score rate.
     """
     elos: dict[str, float] = {}
     for entry in entries:
@@ -129,11 +132,11 @@ def recompute_elos(
             continue
         wins = float(entry.get("wins", 0) or 0)
         draws = float(entry.get("draws", 0) or 0)
-        rate = (wins + 0.5 * draws) / games
+        score = wins + 0.5 * draws
         cand_elo = elos.get(candidate, base_elo)
         opp_elo = elos.get(opponent, base_elo)
         expected = 1.0 / (1.0 + 10.0 ** ((opp_elo - cand_elo) / 400.0))
-        delta = k_factor * (rate - expected)
+        delta = k_factor * (score - games * expected)
         elos[candidate] = cand_elo + delta
         elos[opponent] = opp_elo - delta
     return elos
@@ -206,10 +209,15 @@ class MetricsWriter:
         return data if isinstance(data, dict) else {}
 
     def update(self, **metrics: object) -> dict[str, object]:
-        """Merge `metrics` into the file atomically; returns the new content."""
+        """Merge `metrics` into the file atomically; returns the new content.
+
+        Explicit ``None`` values are written as JSON null so a retraction
+        (e.g. a metric that is no longer meaningful) cannot leave a stale
+        number behind.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         merged = self._read_existing()
-        merged.update({k: v for k, v in metrics.items() if v is not None})
+        merged.update(metrics)
         merged["updated_at"] = time.time()
         tmp_path = self.path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")

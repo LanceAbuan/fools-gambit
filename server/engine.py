@@ -12,8 +12,10 @@ session's asyncio lock; the blocking opponent search runs inside
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
+import secrets
 import threading
 import time
 import uuid
@@ -25,14 +27,44 @@ import chess
 import chess.engine
 
 from . import db, model_server, stockfish
+from .persistence import PersistenceSnapshot
 
 log = logging.getLogger(__name__)
 
 MAX_UNDO_PLIES = 2  # a human undo pops the opponent's reply too
 DEFAULT_STRENGTH = "curious"  # fallback for legacy rows predating games.strength
+# Admission bounds: the server is single-box and every live game may own a
+# Stockfish process and/or NN search. These caps keep anonymous traffic from
+# exhausting RAM/CPU/GPU. Tune via config when deployment sizing is known.
+MAX_ACTIVE_SESSIONS = 64
+MAX_STOCKFISH_SESSIONS = 8
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
+
+
+def new_play_token() -> str:
+    """High-entropy capability token for one game's mutations."""
+    return secrets.token_urlsafe(24)
+
+
+def hash_play_token(token: str) -> str:
+    """Stable SHA-256 digest stored server-side (the raw token is never stored)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_play_token(session: Session, token: str | None) -> bool:
+    """Constant-time capability check.
+
+    Rows written before capability tokens have ``play_token_hash IS NULL``.
+    They remain mutable for backward compatibility; every newly created game
+    has a hash and requires the token.
+    """
+    if session.play_token_hash is None:
+        return True
+    if not token:
+        return False
+    return secrets.compare_digest(hash_play_token(token), session.play_token_hash)
 
 
 class GameError(Exception):
@@ -79,10 +111,23 @@ class Session:
     last_activity: float = field(default_factory=time.time)  # TTL-reaper clock (FS-9)
     sf: chess.engine.SimpleEngine | None = field(default=None, repr=False, compare=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    # Monotonic per-session write version. Captured into PersistenceSnapshot
+    # under ``lock`` so the DB can reject an older racing writer.
+    persist_version: int = 0
+    # Capability token: the raw value exists only in memory for newly created
+    # games; SQLite stores only its SHA-256 hash. Restored sessions have the
+    # hash but not the raw token.
+    play_token: str | None = field(default=None, repr=False, compare=False)
+    play_token_hash: str | None = None
 
     @property
     def human_color(self) -> chess.Color:
         return chess.WHITE if self.orientation == "white" else chess.BLACK
+
+    @property
+    def persistence_version(self) -> int:
+        """Alias for :attr:`persist_version`."""
+        return self.persist_version
 
     def snapshot(self) -> dict[str, object]:
         last = self.board.move_stack[-1] if self.board.move_stack else None
@@ -101,6 +146,46 @@ class Session:
             "last_move": last.uci() if last is not None else None,
         }
 
+    def persistence_snapshot(self) -> PersistenceSnapshot:
+        """Capture an immutable write-through snapshot. Caller holds ``lock``.
+
+        The version is bumped here (under the same lock as the mutation that
+        preceded it), so snapshots are totally ordered per session. PGN is
+        rendered now, outside the DB transaction, from the same move list that
+        is stored in the snapshot.
+        """
+        self.persist_version += 1
+        last = self.board.move_stack[-1] if self.board.move_stack else None
+        sans = tuple(self.sans)
+        ucis = tuple(self.ucis)
+        fens = tuple(self.fens)
+        return PersistenceSnapshot(
+            game_id=self.id,
+            kind=self.kind,
+            orientation=self.orientation,
+            opponent=self.opponent,
+            strength=self.strength,
+            status=self.status,
+            winner=self.winner,
+            reason=self.reason,
+            created_at=self.created_at,
+            updated_at=time.time(),
+            fen=self.board.fen(),
+            in_check=self.board.is_check(),
+            last_move=last.uci() if last is not None else None,
+            sans=sans,
+            ucis=ucis,
+            fens=fens,
+            moves=tuple(zip(sans, ucis, fens, strict=True)),
+            pgn=self.pgn if self.status == "finished" else None,
+            version=self.persist_version,
+            play_token_hash=self.play_token_hash,
+        )
+
+    def persist_snapshot(self) -> PersistenceSnapshot:
+        """Alias for :meth:`persistence_snapshot`."""
+        return self.persistence_snapshot()
+
     def record(self) -> list[tuple[str, str, str]]:
         """(san, uci, fen_after) triples for persistence."""
         return list(zip(self.sans, self.ucis, self.fens))
@@ -108,7 +193,12 @@ class Session:
     @property
     def pgn(self) -> str:
         result = {None: "*", "white": "1-0", "black": "0-1", "draw": "1/2-1/2"}[self.winner]
-        return build_pgn(self.sans, self.orientation, result)
+        return build_pgn(
+            self.sans,
+            self.orientation,
+            result,
+            _OPPONENT_LABELS.get(self.opponent, "The Fool"),
+        )
 
 
 _sessions: dict[str, Session] = {}
@@ -120,13 +210,25 @@ _lock = threading.Lock()
 _PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
 
 
-def build_pgn(sans: list[str], orientation: str, result: str = "*") -> str:
+_OPPONENT_LABELS = {
+    "fool": "The Fool",
+    "stockfish": "Stockfish",
+    "nn": "The Fool (NN)",
+}
+
+
+def build_pgn(
+    sans: list[str],
+    orientation: str,
+    result: str = "*",
+    opponent: str = "The Fool",
+) -> str:
     import chess.pgn
 
     game = chess.pgn.Game()
     game.headers["Event"] = "The Fool's Gambit"
-    game.headers["White"] = "You" if orientation == "white" else "The Fool"
-    game.headers["Black"] = "The Fool" if orientation == "white" else "You"
+    game.headers["White"] = "You" if orientation == "white" else opponent
+    game.headers["Black"] = opponent if orientation == "white" else "You"
     game.headers["Result"] = result
     node: chess.pgn.GameNode = game
     board = chess.Board()
@@ -150,8 +252,12 @@ def all_sessions() -> list[Session]:
 def _finish_if_over(session: Session) -> None:
     if not session.board.is_game_over(claim_draw=True):
         return
-    outcome = session.board.outcome()
-    assert outcome is not None  # is_game_over() guarantees an outcome
+    # Same claim_draw semantics as the guard above: a claimable threefold / fifty-
+    # move draw is "over" for is_game_over(claim_draw=True) but outcome() without
+    # the flag returns None for it, which used to trip the assert below.
+    outcome = session.board.outcome(claim_draw=True)
+    if outcome is None:  # defensive: is_game_over(claim_draw=True) implies one
+        return
     session.status = "finished"
     if outcome.winner is chess.WHITE:
         session.winner, session.reason = "white", outcome.termination.name.lower()
@@ -252,25 +358,65 @@ def create_game(color: str, opponent: str, strength: str = "curious") -> Session
     if opponent == "nn" and not model_server.available():
         raise EngineUnavailable("no trained model yet - run scripts/train.py")
     orientation = color if color != "random" else random.choice(["white", "black"])
+    token = new_play_token()
     session = Session(
         id=uuid.uuid4().hex[:12],
         kind="play",
         orientation=orientation,
         opponent=opponent,
         strength=strength,
+        play_token=token,
+        play_token_hash=hash_play_token(token),
     )
     with _lock:
+        active = [s for s in _sessions.values() if s.status == "active"]
+        if len(active) >= MAX_ACTIVE_SESSIONS:
+            raise EngineUnavailable("server is at active-game capacity")
+        if opponent == "stockfish":
+            sf_active = sum(1 for s in active if s.opponent == "stockfish")
+            if sf_active >= MAX_STOCKFISH_SESSIONS:
+                raise EngineUnavailable("stockfish capacity reached; try The Fool")
         _sessions[session.id] = session
     return session
+
+
+async def _opening_reply_locked(session: Session) -> str | None:
+    """Apply the opener if needed. Caller must hold ``session.lock``."""
+    if session.status != "active" or session.board.turn == session.human_color:
+        return None  # human moves first — nothing to open with
+    await _opponent_turn(session)
+    return session.sans[-1] if session.sans else None
 
 
 async def opening_reply(session: Session) -> str | None:
     """Apply the opponent's opening reply when the human plays Black. Returns its SAN."""
     async with session.lock:
-        if session.status != "active" or session.board.turn == session.human_color:
-            return None  # human moves first — nothing to open with
-        await _opponent_turn(session)
-        return session.sans[-1] if session.sans else None
+        return await _opening_reply_locked(session)
+
+
+async def opening_reply_snapshot(session: Session) -> PersistenceSnapshot:
+    """Apply the opening reply (if any) and snapshot under one lock."""
+    async with session.lock:
+        await _opening_reply_locked(session)
+        return session.persistence_snapshot()
+
+
+async def discard_session(session: Session) -> None:
+    """Remove a partially initialized session after a failed creation.
+
+    Stops any UCI process that may have been started for the opening reply,
+    then drops the session so it cannot consume admission slots or appear in
+    the lobby.
+    """
+    await stockfish.stop(session)
+    with _lock:
+        _sessions.pop(session.id, None)
+
+
+async def capture_persistence_snapshot(session: Session) -> PersistenceSnapshot:
+    """Capture the current durable state without mutating the game."""
+    async with session.lock:
+        return session.persistence_snapshot()
 
 
 def _apply_human_move(session: Session, from_sq: str, to_sq: str, promotion: str | None) -> str:
@@ -291,12 +437,28 @@ def _apply_human_move(session: Session, from_sq: str, to_sq: str, promotion: str
     return san
 
 
+async def _player_move_locked(
+    session: Session, from_sq: str, to_sq: str, promotion: str | None
+) -> str:
+    """Apply one human turn. Caller must hold ``session.lock``."""
+    san = _apply_human_move(session, from_sq, to_sq, promotion)
+    await _opponent_turn(session)
+    return san
+
+
 async def player_move(session: Session, from_sq: str, to_sq: str, promotion: str | None) -> str:
     """Validate + apply the human move, then the opponent's reply. Returns the human's SAN."""
     async with session.lock:
-        san = _apply_human_move(session, from_sq, to_sq, promotion)
-        await _opponent_turn(session)
-        return san
+        return await _player_move_locked(session, from_sq, to_sq, promotion)
+
+
+async def player_move_snapshot(
+    session: Session, from_sq: str, to_sq: str, promotion: str | None
+) -> PersistenceSnapshot:
+    """Apply one human turn and return its persistence snapshot atomically."""
+    async with session.lock:
+        await _player_move_locked(session, from_sq, to_sq, promotion)
+        return session.persistence_snapshot()
 
 
 def _pop_plies(session: Session, pops: int) -> None:
@@ -353,6 +515,17 @@ def _undo_finished(session: Session) -> None:
     session.reason = None
 
 
+async def _undo_locked(session: Session) -> None:
+    """Undo one human turn. Caller must hold ``session.lock``."""
+    if session.status != "active":
+        _undo_finished(session)
+    else:
+        if not session.sans or session.board.turn != session.human_color:
+            return  # nothing of the human's to undo yet
+        _pop_plies(session, _pops_for_human_turn(session))
+    session.last_activity = time.time()
+
+
 async def undo(session: Session) -> None:
     """Pop the human's last move (+ the opponent's reply), landing on the human's turn.
 
@@ -363,24 +536,37 @@ async def undo(session: Session) -> None:
     games stay final.
     """
     async with session.lock:
-        if session.status != "active":
-            _undo_finished(session)
-        else:
-            if not session.sans or session.board.turn != session.human_color:
-                return  # nothing of the human's to undo yet
-            _pop_plies(session, _pops_for_human_turn(session))
-        session.last_activity = time.time()
+        await _undo_locked(session)
+
+
+async def undo_snapshot(session: Session) -> PersistenceSnapshot:
+    """Undo one human turn and return the resulting persistence snapshot."""
+    async with session.lock:
+        await _undo_locked(session)
+        return session.persistence_snapshot()
+
+
+async def _resign_locked(session: Session) -> None:
+    """Finish the game as a resignation. Caller must hold ``session.lock``."""
+    if session.status != "active":
+        raise Conflict("game is finished")
+    session.status = "finished"
+    session.winner = "black" if session.human_color is chess.WHITE else "white"
+    session.reason = "resign"
+    await stockfish.stop(session)
 
 
 async def resign(session: Session) -> None:
     """The human resigns; the UCI opponent process (if any) is stopped."""
     async with session.lock:
-        if session.status != "active":
-            raise Conflict("game is finished")
-        session.status = "finished"
-        session.winner = "black" if session.human_color is chess.WHITE else "white"
-        session.reason = "resign"
-        await stockfish.stop(session)
+        await _resign_locked(session)
+
+
+async def resign_snapshot(session: Session) -> PersistenceSnapshot:
+    """Resign and return the finished game's persistence snapshot."""
+    async with session.lock:
+        await _resign_locked(session)
+        return session.persistence_snapshot()
 
 
 async def shutdown_engines() -> int:
@@ -426,7 +612,7 @@ def get_session(gid: str) -> Session:
             finished = [
                 key
                 for key, sess in _sessions.items()
-                if key != gid and getattr(sess, "finished", False)
+                if key != gid and sess.status == "finished"
             ]
             for key in finished[: max(len(_sessions) - MAX_CACHED_SESSIONS, 0)]:
                 _sessions.pop(key, None)
@@ -504,6 +690,13 @@ def _session_from_row(row: dict[str, Any], ucis: list[str]) -> Session | None:
         reason=reason if finished else None,
         created_at=_parse_iso_ts(row.get("created_at")),
         last_activity=_parse_iso_ts(row.get("updated_at")),
+        # Continue the per-session write sequence from any snapshot this
+        # process already persisted, so a lazily restored game cannot be
+        # rejected as stale against its own newer durable row.
+        persist_version=db.persisted_version(gid),
+        play_token_hash=(
+            str(row["play_token_hash"]) if row.get("play_token_hash") else None
+        ),
     )
 
 

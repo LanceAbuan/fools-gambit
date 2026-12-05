@@ -15,15 +15,18 @@ behind.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import engine, journal
+from . import config, engine, journal
 from .api.train import metrics_snapshot
 
 router = APIRouter()
@@ -39,12 +42,6 @@ SUBSCRIBER_QUEUE_LIMIT = 512
 # A single socket send taking longer than this logs a warning (evidence for
 # transport-level wedges that survive until the drop).
 SLOW_SEND_WARN_SECONDS = 1.0
-# hub.send yields to the event loop every this-many enqueues so per-subscriber
-# pumps can drain DURING a burst (a tail flush after a trainer idle gap can
-# deliver hundreds of journal events back-to-back in one loop turn; without a
-# yield no pump would run until the burst ended, overflowing even healthy
-# consumers). Bounded: one yield per chunk, not per frame.
-FANOUT_YIELD_EVERY = 64
 # WebSocket close code for an overflow drop: RFC 6455 "Try Again Later". It is
 # the explicit retry signal that ends the endpoint's receive loop, so the
 # client's onclose reconnect path fires instead of leaving a deaf socket open.
@@ -53,6 +50,85 @@ OVERFLOW_CLOSE_CODE = 1013
 # not leak the `_drop` task forever.
 OVERFLOW_CLOSE_TIMEOUT_SECONDS = 5.0
 
+# WebSocket admission state (SRV-008). Guarded by ``_conn_lock``; the counts
+# include sockets that are accepted but not yet subscribed.
+_connections_total = 0
+_connections_by_ip: dict[str, int] = {}
+# The admission counters are plain synchronous critical sections (no awaits),
+# so a threading.Lock is both sufficient and safe across app/test loops.
+_conn_lock = threading.Lock()
+
+
+class _FrameTooLarge(Exception):
+    """Inbound WebSocket frame exceeded WS_MAX_FRAME_BYTES."""
+
+
+def _origin_allowed(ws: WebSocket) -> bool:
+    """Allow non-browser clients, configured dev origins, and same-origin.
+
+    A browser sends Origin on the WebSocket handshake. A missing Origin is a
+    non-browser client (CLI/tests) and is allowed. A present Origin must be in
+    FSG_ORIGINS or match the request Host (same-origin production).
+    """
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True
+    if origin in config.ALLOWED_ORIGINS:
+        return True
+    host = ws.headers.get("host")
+    if not host:
+        return False
+    try:
+        return urlsplit(origin).netloc == host
+    except ValueError:
+        return False
+
+
+def _admit_connection(ws: WebSocket) -> str | None:
+    """Reserve a connection slot, returning the client IP or None if full."""
+    global _connections_total
+    ip = ws.client.host if ws.client else "unknown"
+    with _conn_lock:
+        if _connections_total >= config.WS_MAX_CONNECTIONS:
+            return None
+        if _connections_by_ip.get(ip, 0) >= config.WS_MAX_CONNECTIONS_PER_IP:
+            return None
+        _connections_total += 1
+        _connections_by_ip[ip] = _connections_by_ip.get(ip, 0) + 1
+        return ip
+
+
+def _release_connection(ip: str) -> None:
+    global _connections_total
+    with _conn_lock:
+        _connections_total = max(0, _connections_total - 1)
+        remaining = _connections_by_ip.get(ip, 0) - 1
+        if remaining > 0:
+            _connections_by_ip[ip] = remaining
+        else:
+            _connections_by_ip.pop(ip, None)
+
+
+async def _receive_json(ws: WebSocket) -> object:
+    """Receive one JSON frame with an explicit size cap.
+
+    Starlette's ``receive_json`` has no frame limit, so a single oversized
+    message could be buffered before validation. Read the raw ASGI message,
+    enforce the cap, then decode.
+    """
+    message = await ws.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+    text = message.get("text")
+    if text is None:
+        data = message.get("bytes") or b""
+        if len(data) > config.WS_MAX_FRAME_BYTES:
+            raise _FrameTooLarge
+        text = data.decode("utf-8")
+    if len(text.encode("utf-8")) > config.WS_MAX_FRAME_BYTES:
+        raise _FrameTooLarge
+    return json.loads(text)
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
@@ -60,7 +136,10 @@ def _now() -> str:
 
 def lobby_state() -> list[dict[str, Any]]:
     """Active games for the Watch tab. ``opponent``/``strength`` added in WP-A slice 2;
-    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape."""
+    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape.
+
+    Finished sessions stay in the process cache (bounded, lazily rehydrated) but
+    are not live games, so they are excluded from the lobby payload."""
     return [
         {
             "game_id": s.id,
@@ -71,6 +150,7 @@ def lobby_state() -> list[dict[str, Any]]:
             "strength": s.strength,
         }
         for s in engine.all_sessions()
+        if s.status == "active"
     ]
 
 
@@ -115,6 +195,10 @@ class Hub:
     def __init__(self) -> None:
         self._subs: dict[str, dict[WebSocket, _Subscriber]] = {}
         self._seq: dict[str, int] = {}
+        # The event loop keeps only weak task references. Hold overflow-drop
+        # tasks until completion so a close cannot be garbage-collected
+        # mid-handshake; the done callback then releases the strong reference.
+        self._drop_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     async def subscribe(self, topic: str, ws: WebSocket) -> None:
@@ -127,7 +211,47 @@ class Hub:
                 return
             sub = _Subscriber(ws)
             existing[ws] = sub
-        sub.task = asyncio.create_task(_pump(self, topic, sub), name=f"hub-pump-{topic}")
+            # Create the pump while still holding the lock so a concurrent
+            # fan-out cannot observe a registered subscriber with no pump.
+            sub.task = asyncio.create_task(
+                _pump(self, topic, sub), name=f"hub-pump-{topic}"
+            )
+
+    async def subscribe_snapshot(
+        self,
+        topic: str,
+        ws: WebSocket,
+        mtype: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Atomically register a subscriber and enqueue its snapshot.
+
+        The snapshot is placed on the per-subscriber queue while holding the
+        hub lock, before the pump task starts, so a concurrent live fan-out can
+        never arrive ahead of it. Re-subscribing an existing connection keeps
+        its single pump and appends a fresh snapshot to the current stream.
+        """
+        async with self._lock:
+            existing = self._subs.setdefault(topic, {})
+            sub = existing.get(ws)
+            if sub is None:
+                sub = _Subscriber(ws)
+                existing[ws] = sub
+                # Same registration/pump atomicity as subscribe().
+                sub.task = asyncio.create_task(
+                    _pump(self, topic, sub), name=f"hub-pump-{topic}"
+                )
+            seq = self._seq.get(topic, 0) + 1
+            self._seq[topic] = seq
+            sub.queue.put_nowait(
+                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}
+            )
+            # Keep the task reference assignment inside the lock: a queue
+            # overflow drop must never see a registered subscriber with no pump.
+            if sub.task is None:
+                sub.task = asyncio.create_task(
+                    _pump(self, topic, sub), name=f"hub-pump-{topic}"
+                )
 
     async def unsubscribe(self, topic: str, ws: WebSocket) -> None:
         async with self._lock:
@@ -137,7 +261,8 @@ class Hub:
             sub = connections.pop(ws, None)
             if not connections:
                 self._subs.pop(topic, None)
-                self._seq.pop(topic, None)
+                # Keep the sequence counter: reconnect/resubscribe must resume
+                # the topic's monotonic stream, not restart at seq 1.
         if sub is not None and sub.task is not None:
             sub.task.cancel()
 
@@ -197,28 +322,31 @@ class Hub:
 
             if task is not None:
                 task.cancel()
-            asyncio.create_task(_drop(), name=f"hub-drop-{topic}")
+            drop_task = asyncio.create_task(_drop(), name=f"hub-drop-{topic}")
+            self._drop_tasks.add(drop_task)
+            drop_task.add_done_callback(self._drop_tasks.discard)
 
     async def send(self, topic: str, mtype: str, payload: dict[str, Any]) -> None:
         started = time.perf_counter()
+        # Sequence allocation and enqueue are one critical section. Releasing
+        # the lock between them let two concurrent senders deliver seq N+1
+        # before seq N; per-subscriber order must match the topic sequence.
         async with self._lock:
             subscribers = list(self._subs.get(topic, {}).values())
             seq = self._seq.get(topic, 0) + 1
             self._seq[topic] = seq
+            if subscribers:
+                message = {
+                    "seq": seq,
+                    "topic": topic,
+                    "type": mtype,
+                    "payload": payload,
+                    "ts": _now(),
+                }
+                for sub in subscribers:
+                    self._enqueue(sub, message, topic)
         if not subscribers:
             return
-        message = {
-            "seq": seq,
-            "topic": topic,
-            "type": mtype,
-            "payload": payload,
-            "ts": _now(),
-        }
-        for index, sub in enumerate(subscribers):
-            self._enqueue(sub, message, topic)
-            if (index + 1) % FANOUT_YIELD_EVERY == 0:
-                # Let per-subscriber pumps drain mid-burst (see FANOUT_YIELD_EVERY).
-                await asyncio.sleep(0)
         # Every fan-out is a yield point: a caller emitting many sends in one
         # loop turn (the tail task flushing a large journal delta) must give
         # the pumps slices between frames, or even healthy queues overflow.
@@ -230,13 +358,45 @@ class Hub:
             log.debug("hub: fan-out %s seq=%d to %d subscriber(s) in %.2fms", topic, seq, len(subscribers), elapsed * 1000.0)
 
     async def send_to(self, ws: WebSocket, topic: str, mtype: str, payload: dict[str, Any]) -> None:
-        """Targeted delivery (subscribe-time snapshots) through the same
-        per-subscriber queue, preserving that connection's frame order."""
-        sub = self._subs.get(topic, {}).get(ws)
-        if sub is None:
-            return
-        seq = await self.reserve_seq(topic)
-        self._enqueue(sub, {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}, topic)
+        """Targeted delivery (backlog/snapshot frames) through the same
+        per-subscriber queue, preserving that connection's frame order.
+
+        Sequence allocation and enqueue share the hub lock with :meth:`send`,
+        so a targeted frame cannot be overtaken by a concurrent live frame.
+        """
+        async with self._lock:
+            sub = self._subs.get(topic, {}).get(ws)
+            if sub is None:
+                return
+            seq = self._seq.get(topic, 0) + 1
+            self._seq[topic] = seq
+            self._enqueue(
+                sub,
+                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()},
+                topic,
+            )
+
+    async def close(self) -> None:
+        """Drop every subscriber and cancel its pump (app shutdown).
+
+        The hub is process-global, so without this an app instance that ends
+        with a live subscription leaks it into the next instance (tests, or an
+        embedded server restart): telemetry would keep broadcasting to a dead
+        socket and idle checks would never see zero subscribers. Connection
+        admission counters are reset for the same reason.
+        """
+        global _connections_total
+        async with self._lock:
+            subscribers = [
+                sub for connections in self._subs.values() for sub in connections.values()
+            ]
+            self._subs.clear()
+        for sub in subscribers:
+            if sub.task is not None:
+                sub.task.cancel()
+        with _conn_lock:
+            _connections_total = 0
+            _connections_by_ip.clear()
 
 
 hub = Hub()
@@ -262,15 +422,49 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     docstring; live frames are never replayed pre-subscribe). Heartbeats are
     protocol-level pings (uvicorn default 20s interval).
     """
-    await ws.accept()
+    if not _origin_allowed(ws):
+        await ws.close(code=1008)
+        return
+    ip = _admit_connection(ws)
+    if ip is None:
+        await ws.close(code=1013)
+        return
     joined: set[str] = set()
     try:
+        await ws.accept()
         while True:
-            raw = await ws.receive_json()
+            try:
+                raw = await _receive_json(ws)
+            except _FrameTooLarge:
+                await _reject(ws, "frame too large")
+                continue
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # Reject malformed input without a traceback and keep the
+                # socket usable.
+                await _reject(ws, "malformed JSON")
+                continue
             if not isinstance(raw, dict):
                 # A JSON list/number/string used to raise AttributeError on
                 # raw.get and kill the socket with a traceback.
                 await _reject(ws, "message must be a JSON object")
+                continue
+            if raw.get("type") == "unsubscribe":
+                topic = str(raw.get("topic", ""))
+                if not _TOPIC.match(topic):
+                    await _reject(ws, f"invalid topic {topic!r}")
+                    continue
+                if topic in joined:
+                    await hub.unsubscribe(topic, ws)
+                    joined.discard(topic)
+                await ws.send_json(
+                    {
+                        "seq": 0,
+                        "topic": topic,
+                        "type": "unsubscribed",
+                        "payload": {},
+                        "ts": _now(),
+                    }
+                )
                 continue
             if raw.get("type") != "subscribe":
                 await _reject(ws, "unsupported message type")
@@ -279,42 +473,55 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if not _TOPIC.match(topic):
                 await _reject(ws, f"invalid topic {topic!r}")
                 continue
-            if topic == "train":
+            if (
+                topic not in joined
+                and len(joined) >= config.WS_MAX_TOPICS_PER_SOCKET
+            ):
+                await _reject(ws, "too many subscriptions")
+                continue
+            if topic.startswith("game:"):
+                gid = topic.split(":", 1)[1]
+                try:
+                    session = engine.get_session(gid)
+                except engine.NotFound:
+                    await _reject(ws, f"unknown game {topic}")
+                    continue
+                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
+                if not engine.verify_play_token(session, token):
+                    await _reject(ws, "invalid play token")
+                    continue
+            if topic.startswith("game:"):
+                # Validate and build the snapshot before registration so the
+                # first frame on the wire is always the state snapshot.
+                await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
+            elif topic == "train":
                 # FS-6b: advance the journal cursor BEFORE this connection
                 # counts as subscribed (sync — no await between seek and
                 # subscribe), so live/game_end frames accumulated while
                 # nobody watched are never replayed: a client joining
                 # mid-stream gets live frames from subscription time onward.
                 # Recent aggregate history still arrives via journal.backlog().
-                # (seek_to_now stays on the loop deliberately: it is a stat +
-                # cursor assignment, and moving it would open a race window
-                # against the tail task's cursor advance.)
                 journal.seek_to_now()
-            await hub.subscribe(topic, ws)
-            joined.add(topic)
-            if topic.startswith("game:"):
-                try:
-                    session = engine.get_session(topic.split(":", 1)[1])
-                except engine.NotFound:
-                    await _reject(ws, f"unknown game {topic}")
-                    continue
-                await hub.send_to(ws, topic, "state", session.snapshot())
-            elif topic == "train":
                 # File scans (metrics file + ledger replay + journal tail
                 # window) run in a thread: they are ms-scale on a healthy
                 # disk but must never sit on the event loop where a stalled
-                # read would freeze every WS fan-out.
+                # read would freeze every WS fan-out. The metrics snapshot is
+                # queued atomically with registration; backlog lines follow.
                 snapshot = await asyncio.to_thread(metrics_snapshot)
-                await hub.send_to(ws, topic, "metrics", snapshot)
+                await hub.subscribe_snapshot(topic, ws, "metrics", snapshot)
                 for payload in await asyncio.to_thread(journal.backlog):
                     # Additive marker: these are replayed backlog lines, not
                     # the live tail — the client can drop its ts-sniffing
                     # heuristic and render them as history (or skip them).
                     await hub.send_to(ws, topic, "log", {**payload, "replayed": True})
             else:  # lobby
-                await hub.send_to(ws, topic, "lobby", {"active_games": lobby_state()})
+                await hub.subscribe_snapshot(
+                    topic, ws, "lobby", {"active_games": lobby_state()}
+                )
+            joined.add(topic)
     except WebSocketDisconnect:
         pass
     finally:
         for topic in joined:
             await hub.unsubscribe(topic, ws)
+        _release_connection(ip)

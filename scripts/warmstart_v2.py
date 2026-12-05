@@ -94,7 +94,10 @@ def probe_planes(n_plies: int, seed: int) -> np.ndarray:
     for _ply in range(n_plies):
         if board.is_game_over(claim_draw=True):
             break
-        out.append(encode_v2(board, history[-7:] if history else None))
+        # encode_v2 expects newest-first history; the local list is
+        # chronological, so reverse the latest <=7-ply window (t-1 first).
+        history_window = list(reversed(history[-7:]))
+        out.append(encode_v2(board, history_window if history_window else None))
         history.append(board.copy())
         moves = list(board.legal_moves)
         board.push(moves[int(rng.integers(len(moves)))])

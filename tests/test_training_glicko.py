@@ -437,11 +437,11 @@ class TestLedgerGlickoReplay:
         assert records["a"] == GlickoRating()
 
     def test_elo_recompute_still_agrees_with_tonights_ledger(self):
-        # The independent Elo path is untouched: 808 at promotion, then four
-        # 16-draw holds vs 800-seeded candidates each pull ~0.37 back ->
-        # ~806.5, matching the live feed's 806.6 sparkline point.
+        # MEAS-002 per-game residual replay: the 8W-8D promotion scores
+        # 12 - 16*0.5 = +4, i.e. +128 (800 -> 928); the four 16-draw holds
+        # vs 800-seeded candidates then pull the champion back to ~800.70.
         elos = recompute_elos(_TONIGHT_ROWS)
-        assert elos["ckpt-000128-0064"] == pytest.approx(806.5, abs=0.3)
+        assert elos["ckpt-000128-0064"] == pytest.approx(800.6956, abs=0.01)
 
 
 class TestResumeAcrossU9:
