@@ -40,12 +40,6 @@ SUBSCRIBER_QUEUE_LIMIT = 512
 # A single socket send taking longer than this logs a warning (evidence for
 # transport-level wedges that survive until the drop).
 SLOW_SEND_WARN_SECONDS = 1.0
-# hub.send yields to the event loop every this-many enqueues so per-subscriber
-# pumps can drain DURING a burst (a tail flush after a trainer idle gap can
-# deliver hundreds of journal events back-to-back in one loop turn; without a
-# yield no pump would run until the burst ended, overflowing even healthy
-# consumers). Bounded: one yield per chunk, not per frame.
-FANOUT_YIELD_EVERY = 64
 # WebSocket close code for an overflow drop: RFC 6455 "Try Again Later". It is
 # the explicit retry signal that ends the endpoint's receive loop, so the
 # client's onclose reconnect path fires instead of leaving a deaf socket open.
@@ -136,7 +130,11 @@ class Hub:
                 return
             sub = _Subscriber(ws)
             existing[ws] = sub
-        sub.task = asyncio.create_task(_pump(self, topic, sub), name=f"hub-pump-{topic}")
+            # Create the pump while still holding the lock so a concurrent
+            # fan-out cannot observe a registered subscriber with no pump.
+            sub.task = asyncio.create_task(
+                _pump(self, topic, sub), name=f"hub-pump-{topic}"
+            )
 
     async def subscribe_snapshot(
         self,
@@ -145,25 +143,34 @@ class Hub:
         mtype: str,
         payload: dict[str, Any],
     ) -> None:
-        """Atomically register a subscriber and enqueue its first snapshot.
+        """Atomically register a subscriber and enqueue its snapshot.
 
         The snapshot is placed on the per-subscriber queue while holding the
         hub lock, before the pump task starts, so a concurrent live fan-out can
-        never arrive ahead of it. Re-subscribing an existing connection is a
-        no-op (its current stream continues).
+        never arrive ahead of it. Re-subscribing an existing connection keeps
+        its single pump and appends a fresh snapshot to the current stream.
         """
         async with self._lock:
             existing = self._subs.setdefault(topic, {})
-            if ws in existing:
-                return
-            sub = _Subscriber(ws)
-            existing[ws] = sub
+            sub = existing.get(ws)
+            if sub is None:
+                sub = _Subscriber(ws)
+                existing[ws] = sub
+                # Same registration/pump atomicity as subscribe().
+                sub.task = asyncio.create_task(
+                    _pump(self, topic, sub), name=f"hub-pump-{topic}"
+                )
             seq = self._seq.get(topic, 0) + 1
             self._seq[topic] = seq
             sub.queue.put_nowait(
                 {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}
             )
-        sub.task = asyncio.create_task(_pump(self, topic, sub), name=f"hub-pump-{topic}")
+            # Keep the task reference assignment inside the lock: a queue
+            # overflow drop must never see a registered subscriber with no pump.
+            if sub.task is None:
+                sub.task = asyncio.create_task(
+                    _pump(self, topic, sub), name=f"hub-pump-{topic}"
+                )
 
     async def unsubscribe(self, topic: str, ws: WebSocket) -> None:
         async with self._lock:
@@ -240,24 +247,25 @@ class Hub:
 
     async def send(self, topic: str, mtype: str, payload: dict[str, Any]) -> None:
         started = time.perf_counter()
+        # Sequence allocation and enqueue are one critical section. Releasing
+        # the lock between them let two concurrent senders deliver seq N+1
+        # before seq N; per-subscriber order must match the topic sequence.
         async with self._lock:
             subscribers = list(self._subs.get(topic, {}).values())
             seq = self._seq.get(topic, 0) + 1
             self._seq[topic] = seq
+            if subscribers:
+                message = {
+                    "seq": seq,
+                    "topic": topic,
+                    "type": mtype,
+                    "payload": payload,
+                    "ts": _now(),
+                }
+                for sub in subscribers:
+                    self._enqueue(sub, message, topic)
         if not subscribers:
             return
-        message = {
-            "seq": seq,
-            "topic": topic,
-            "type": mtype,
-            "payload": payload,
-            "ts": _now(),
-        }
-        for index, sub in enumerate(subscribers):
-            self._enqueue(sub, message, topic)
-            if (index + 1) % FANOUT_YIELD_EVERY == 0:
-                # Let per-subscriber pumps drain mid-burst (see FANOUT_YIELD_EVERY).
-                await asyncio.sleep(0)
         # Every fan-out is a yield point: a caller emitting many sends in one
         # loop turn (the tail task flushing a large journal delta) must give
         # the pumps slices between frames, or even healthy queues overflow.
@@ -269,13 +277,23 @@ class Hub:
             log.debug("hub: fan-out %s seq=%d to %d subscriber(s) in %.2fms", topic, seq, len(subscribers), elapsed * 1000.0)
 
     async def send_to(self, ws: WebSocket, topic: str, mtype: str, payload: dict[str, Any]) -> None:
-        """Targeted delivery (subscribe-time snapshots) through the same
-        per-subscriber queue, preserving that connection's frame order."""
-        sub = self._subs.get(topic, {}).get(ws)
-        if sub is None:
-            return
-        seq = await self.reserve_seq(topic)
-        self._enqueue(sub, {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}, topic)
+        """Targeted delivery (backlog/snapshot frames) through the same
+        per-subscriber queue, preserving that connection's frame order.
+
+        Sequence allocation and enqueue share the hub lock with :meth:`send`,
+        so a targeted frame cannot be overtaken by a concurrent live frame.
+        """
+        async with self._lock:
+            sub = self._subs.get(topic, {}).get(ws)
+            if sub is None:
+                return
+            seq = self._seq.get(topic, 0) + 1
+            self._seq[topic] = seq
+            self._enqueue(
+                sub,
+                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()},
+                topic,
+            )
 
 
 hub = Hub()

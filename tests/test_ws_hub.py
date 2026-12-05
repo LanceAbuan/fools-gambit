@@ -186,20 +186,21 @@ def test_drop_task_is_strongly_referenced_until_close_finishes():
     asyncio.run(scenario())
 
 
-def test_subscribe_snapshot_is_first_frame_and_idempotent():
+def test_subscribe_snapshot_is_first_frame_and_resubscribe_is_safe():
     """Atomic registration + snapshot: a concurrent fan-out cannot overtake
-    the initial state, and re-subscribing does not duplicate the stream."""
+    the initial state, and re-subscribing refreshes the snapshot without
+    creating a second pump."""
 
     async def scenario() -> None:
         hub = Hub()
         eager = _EagerSocket()
         await hub.subscribe_snapshot("train", eager, "metrics", {"elo": 1.0})
         await hub.send("train", "log", {"message": "live"})
-        # A re-subscribe is a no-op: no second pump, no duplicate snapshot.
         await hub.subscribe_snapshot("train", eager, "metrics", {"elo": 2.0})
         await asyncio.sleep(0.05)
-        assert [m["type"] for m in eager.received] == ["metrics", "log"]
-        assert [m["seq"] for m in eager.received] == [1, 2]
+        assert [m["type"] for m in eager.received] == ["metrics", "log", "metrics"]
+        assert [m["seq"] for m in eager.received] == [1, 2, 3]
+        assert hub.subscriber_count("train") == 1
         await _cleanup(hub)
 
     asyncio.run(scenario())
