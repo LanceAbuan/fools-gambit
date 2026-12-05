@@ -97,7 +97,11 @@ def metrics_snapshot() -> dict[str, Any]:
     except (OSError, ValueError):
         data = None
     if isinstance(data, dict):
-        snapshot = {**defaults, **data, "available": True, "source": "metrics_file"}
+        snapshot = {**defaults, **data}
+        # A readable file is available by default, but a trainer-owned
+        # explicit retraction (available: false / source: ...) wins.
+        snapshot.setdefault("available", True)
+        snapshot.setdefault("source", "metrics_file")
     else:
         # No run has written metrics yet. Do not present a fully shaped,
         # zero-valued snapshot as if it were a real training run.
