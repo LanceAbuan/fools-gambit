@@ -11,10 +11,12 @@ below.
 import io
 import os
 import sys
+import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
+import pytest
 import torch
 
 from training.model import MODEL_TINY, GambitNet
@@ -74,6 +76,26 @@ def _restore_into(state, buffer: TrainingBuffer) -> None:
         buffer=buffer,
         play_rng=np.random.default_rng(99),
     )
+
+
+class TestStateVerification:
+    def test_failed_verification_preserves_previous_state(self, tmp_path, monkeypatch):
+        """PERF-006: a bad temp state never replaces the last valid resume point."""
+        paths = create_run(get_regime("scratch"), "verify", base_dir=tmp_path)
+        buffer = TrainingBuffer(max_size=100)
+        _save(paths, 1, buffer)
+        first = paths.state / "state-000001.pt"
+        assert first.exists()
+
+        def bad_testzip(self):
+            return "corrupt-member"
+
+        monkeypatch.setattr(zipfile.ZipFile, "testzip", bad_testzip)
+        with pytest.raises(OSError, match="corrupt state member"):
+            _save(paths, 2, buffer)
+        assert first.exists()
+        assert not (paths.state / "state-000002.pt").exists()
+        assert not (paths.state / "state-000002.pt.tmp").exists()
 
 
 class TestNpzRoundtrip:
