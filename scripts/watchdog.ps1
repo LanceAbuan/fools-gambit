@@ -71,7 +71,7 @@ function Save-FleetState([int]$DegradedObservations) {
 
 # Single-instance guard: Task Scheduler can overlap a slow run with the next
 # tick. A second instance must not race the first one's restarts.
-$mutex = New-Object System.Threading.Mutex($false, 'Global\FoolsGambitWatchdog')
+$mutex = New-Object System.Threading.Mutex($false, 'Local\FoolsGambitWatchdog')
 if (-not $mutex.WaitOne(0)) {
     Write-Output 'watchdog already running; exiting'
     exit 0
