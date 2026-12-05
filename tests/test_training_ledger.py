@@ -126,11 +126,12 @@ class TestMetricsWriter:
         assert data["custom_key"] == "keep-me"
         assert data["elo"] == 850.0
 
-    def test_none_values_are_not_written(self, tmp_path):
+    def test_none_values_retract_stale_metrics(self, tmp_path):
         writer = MetricsWriter(tmp_path / "metrics.json")
-        writer.update(elo=None, games_played=5)
+        writer.update(elo=800.0, games_played=5)
+        writer.update(elo=None)
         data = writer.read()
-        assert "elo" not in data
+        assert data["elo"] is None
         assert data["games_played"] == 5
 
     def test_file_is_valid_json_after_each_write(self, tmp_path):

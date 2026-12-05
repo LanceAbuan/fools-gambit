@@ -209,10 +209,15 @@ class MetricsWriter:
         return data if isinstance(data, dict) else {}
 
     def update(self, **metrics: object) -> dict[str, object]:
-        """Merge `metrics` into the file atomically; returns the new content."""
+        """Merge `metrics` into the file atomically; returns the new content.
+
+        Explicit ``None`` values are written as JSON null so a retraction
+        (e.g. a metric that is no longer meaningful) cannot leave a stale
+        number behind.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         merged = self._read_existing()
-        merged.update({k: v for k, v in metrics.items() if v is not None})
+        merged.update(metrics)
         merged["updated_at"] = time.time()
         tmp_path = self.path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")

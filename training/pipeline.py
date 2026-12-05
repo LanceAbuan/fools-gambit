@@ -1274,6 +1274,9 @@ def run_training(
                 loss=summary.final_loss,
                 champion=champion_tag,
                 regime=regime.name,
+                run_id=resolved_run_id,
+                source="trainer",
+                elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
             elapsed_minutes = (time.monotonic() - started) / 60.0
@@ -1559,6 +1562,9 @@ def run_training(
                 },
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
                 sprt=last_decision.to_dict() if last_decision is not None else None,
+                run_id=resolved_run_id,
+                source="trainer",
+                elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
 
