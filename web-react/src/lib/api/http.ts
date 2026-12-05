@@ -44,7 +44,11 @@ export interface MetricsSnapshot {
   elo: number | null;
   loss: number | null;
   win_rate: number | null;
-  games_played: number;
+  games_played: number | null;
+  /** False when the server has no metrics file yet (not a real zero run). */
+  available?: boolean;
+  /** Provenance marker: metrics_file | unavailable. */
+  source?: string;
   /** Active regime label (e.g. "scratch") when the backend reports one. */
   regime?: string | null;
   /** Champion checkpoint id when present. */
