@@ -30,10 +30,13 @@
     stockfish: { name: 'Stockfish', blurb: 'Traditional chess engine. The strongest opponent.' },
     nn: { name: 'The Fool (trained)', blurb: 'The neural network trained on this site.' },
   };
-  const cardName = $derived(OPPONENT_META[opponent].name);
-  const cardBlurb = $derived(OPPONENT_META[opponent].blurb);
+  // The card describes the ACTIVE game, not the settings dropdown. Changing
+  // the dropdown mid-game must not relabel the opponent being played.
+  const activeOpponent = $derived(game.gameStarted ? game.opponent : opponent);
+  const cardName = $derived(OPPONENT_META[activeOpponent].name);
+  const cardBlurb = $derived(OPPONENT_META[activeOpponent].blurb);
   /** Live Elo belongs to the trained NN; the other foes have no ledger number yet. */
-  const ratingText = $derived(opponent === 'nn' && nnEloText !== null ? nnEloText : '—');
+  const ratingText = $derived(activeOpponent === 'nn' && nnEloText !== null ? nnEloText : '—');
 
   // FS-8b: plain-English helper line + tooltip copy. No jargon: a newcomer
   // should know who they are playing without knowing what an NN is.
@@ -56,12 +59,14 @@
 
   /** Panel-top mode chip: honest about where the moves are coming from. */
   const modeLabel = $derived.by(() => {
+    if (game.startError) return 'BACKEND ERROR';
     if (game.mode === 'live' && game.gameId) return `LIVE · ${game.gameId.toUpperCase()}`;
     if (game.backendUp === false) return 'OFFLINE · DEMO';
     return 'DEMO · PRACTICE';
   });
 
   const statusText = $derived.by(() => {
+    if (game.startError) return `BACKEND ERROR · ${game.startError.message}`;
     if (game.notice) return game.notice;
     if (game.endReason === 'abandoned') return 'Claimed by time — auto-resigned after 30 idle minutes.';
     if (game.resigned) return 'You resign — The Fool prevails.';
@@ -78,7 +83,7 @@
       const iWon = game.winner === (game.playColor === 'white' ? 'w' : 'b');
       return iWon ? 'The game is decided — you prevail. ✦' : 'The game is decided — The Fool prevails.';
     }
-    if (game.thinking) return opponent === 'nn' ? 'The Fool (trained) is thinking…' : 'The Fool is thinking…';
+    if (game.thinking) return activeOpponent === 'nn' ? 'The Fool (trained) is thinking…' : 'The Fool is thinking…';
     if (game.turn !== (game.playColor === 'white' ? 'w' : 'b')) return 'The opponent is on the move…';
     if (game.inCheck) return 'You are in check.';
     return 'Awaiting your move';
@@ -100,6 +105,15 @@
     } finally {
       starting = false;
     }
+  }
+
+  function retryStart(): void {
+    const failure = game.startError;
+    if (!failure || starting) return;
+    starting = true;
+    void game.startGame(failure.color, failure.opponent, failure.strength).finally(() => {
+      starting = false;
+    });
   }
 
   async function pollMetrics(): Promise<void> {
@@ -170,7 +184,7 @@
 
     <aside class="side-stack">
       <section class="panel opponent-card">
-        <div class="mini-fool">{opponent === 'nn' ? '✦' : '0'}</div>
+        <div class="mini-fool">{activeOpponent === 'nn' ? '✦' : '0'}</div>
         <div>
           <div class="eyebrow">YOUR OPPONENT</div>
           <h2>{cardName}</h2>
@@ -229,6 +243,11 @@
         <button class="button gold full" disabled={starting} onclick={beginJourney}>
           {starting ? 'Summoning The Fool…' : 'Begin a new journey'} <span>→</span>
         </button>
+        {#if game.startError}
+          <button class="button full" disabled={starting} onclick={retryStart}>
+            Retry {OPPONENT_META[game.startError.opponent].name} <span>↻</span>
+          </button>
+        {/if}
       </section>
 
       <section class="panel moves">
