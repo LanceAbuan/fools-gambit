@@ -29,6 +29,7 @@ import asyncio
 import logging
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,6 +48,9 @@ PROCESS_TIMEOUT_S = 10.0  # SimpleEngine per-command timeout (spawn, move, quit)
 QUIT_TIMEOUT_S = 5.0  # graceful-quit budget before a hard kill
 CONFIG_OPTIONS: dict[str, int] = {"Threads": 1, "Hash": 16}  # keep games light
 DEFAULT_STRENGTH = "curious"
+# Hard ceiling on live UCI subprocesses (each is one game). The engine-level
+# active-game cap is the first line; this is the final process-level guard.
+MAX_PROCESSES = 8
 
 STRENGTH_PRESETS: dict[str, dict[str, int]] = {
     "wandering": {"skill": 2, "depth": 1},
@@ -57,6 +61,7 @@ STRENGTH_PRESETS: dict[str, dict[str, int]] = {
 _CANDIDATE_NAMES = ("stockfish.exe", "stockfish") if os.name == "nt" else ("stockfish", "stockfish.exe")
 
 _processes: dict[str, chess.engine.SimpleEngine] = {}
+_process_lock = threading.Lock()
 
 
 def resolve_binary() -> str | None:
@@ -106,21 +111,38 @@ def ensure(session: Session) -> chess.engine.SimpleEngine:
     Blocking (process spawn + UCI handshake) — call from a worker thread.
     Raises :class:`chess.engine.EngineError` when no binary resolves.
     """
-    existing = _processes.get(session.id)
-    if existing is not None:
-        return existing
-    path = resolve_binary()
-    if path is None:
-        raise chess.engine.EngineError("stockfish binary not found")
-    proc = chess.engine.SimpleEngine.popen_uci(path, timeout=PROCESS_TIMEOUT_S)
-    options = {**CONFIG_OPTIONS, "Skill Level": preset(session.strength)["skill"]}
-    proc.configure(options)
-    _processes[session.id] = proc
-    session.sf = proc
-    log.info(
-        "stockfish spawned for game %s (pid %s, strength %r)", session.id, pid_for(session.id), session.strength
-    )
-    return proc
+    with _process_lock:
+        existing = _processes.get(session.id)
+        if existing is not None:
+            return existing
+        if len(_processes) >= MAX_PROCESSES:
+            raise chess.engine.EngineError("stockfish process capacity reached")
+        path = resolve_binary()
+        if path is None:
+            raise chess.engine.EngineError("stockfish binary not found")
+        proc = chess.engine.SimpleEngine.popen_uci(path, timeout=PROCESS_TIMEOUT_S)
+        options = {**CONFIG_OPTIONS, "Skill Level": preset(session.strength)["skill"]}
+        try:
+            proc.configure(options)
+        except Exception:
+            # A half-configured engine never reaches the registry; kill it now or
+            # its OS process leaks for the lifetime of the server.
+            log.warning("stockfish configure failed for game %s; killing", session.id, exc_info=True)
+            _kill_hard(proc)
+            try:
+                proc.close()
+            except Exception:
+                log.debug("stockfish close after configure failure failed", exc_info=True)
+            raise
+        _processes[session.id] = proc
+        session.sf = proc
+        log.info(
+            "stockfish spawned for game %s (pid %s, strength %r)",
+            session.id,
+            pid_for(session.id),
+            session.strength,
+        )
+        return proc
 
 
 def best_move(session: Session) -> chess.Move | None:
@@ -136,7 +158,8 @@ def best_move(session: Session) -> chess.Move | None:
 
 def drop(session: Session) -> None:
     """Deregister + best-effort hard-stop the session's engine (crash path)."""
-    proc = _processes.pop(session.id, None)
+    with _process_lock:
+        proc = _processes.pop(session.id, None)
     if proc is None:
         return
     try:
@@ -152,7 +175,8 @@ async def stop(session: Session) -> bool:
 
     Returns True when a registered process was stopped.
     """
-    proc = _processes.pop(session.id, None)
+    with _process_lock:
+        proc = _processes.pop(session.id, None)
     if proc is None:
         return False
 
@@ -173,8 +197,10 @@ async def stop(session: Session) -> bool:
 
 def reset_for_tests() -> None:
     """Force-stop every registered engine (test isolation only, not for production)."""
-    for session_id in list(_processes):
-        proc = _processes.pop(session_id)
+    with _process_lock:
+        procs = list(_processes.items())
+        _processes.clear()
+    for session_id, proc in procs:
         try:
             proc.close()
             _kill_hard(proc)

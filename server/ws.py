@@ -15,6 +15,7 @@ behind.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -60,7 +61,10 @@ def _now() -> str:
 
 def lobby_state() -> list[dict[str, Any]]:
     """Active games for the Watch tab. ``opponent``/``strength`` added in WP-A slice 2;
-    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape."""
+    ``id`` is an additive alias of ``game_id`` aligning with the REST archive shape.
+
+    Finished sessions stay in the process cache (bounded, lazily rehydrated) but
+    are not live games, so they are excluded from the lobby payload."""
     return [
         {
             "game_id": s.id,
@@ -71,6 +75,7 @@ def lobby_state() -> list[dict[str, Any]]:
             "strength": s.strength,
         }
         for s in engine.all_sessions()
+        if s.status == "active"
     ]
 
 
@@ -115,6 +120,10 @@ class Hub:
     def __init__(self) -> None:
         self._subs: dict[str, dict[WebSocket, _Subscriber]] = {}
         self._seq: dict[str, int] = {}
+        # The event loop keeps only weak task references. Hold overflow-drop
+        # tasks until completion so a close cannot be garbage-collected
+        # mid-handshake; the done callback then releases the strong reference.
+        self._drop_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     async def subscribe(self, topic: str, ws: WebSocket) -> None:
@@ -137,7 +146,8 @@ class Hub:
             sub = connections.pop(ws, None)
             if not connections:
                 self._subs.pop(topic, None)
-                self._seq.pop(topic, None)
+                # Keep the sequence counter: reconnect/resubscribe must resume
+                # the topic's monotonic stream, not restart at seq 1.
         if sub is not None and sub.task is not None:
             sub.task.cancel()
 
@@ -197,7 +207,9 @@ class Hub:
 
             if task is not None:
                 task.cancel()
-            asyncio.create_task(_drop(), name=f"hub-drop-{topic}")
+            drop_task = asyncio.create_task(_drop(), name=f"hub-drop-{topic}")
+            self._drop_tasks.add(drop_task)
+            drop_task.add_done_callback(self._drop_tasks.discard)
 
     async def send(self, topic: str, mtype: str, payload: dict[str, Any]) -> None:
         started = time.perf_counter()
@@ -266,11 +278,35 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     joined: set[str] = set()
     try:
         while True:
-            raw = await ws.receive_json()
+            try:
+                raw = await ws.receive_json()
+            except json.JSONDecodeError:
+                # Starlette surfaces json.loads failures here. Reject the bad
+                # frame without a traceback and keep the socket usable.
+                await _reject(ws, "malformed JSON")
+                continue
             if not isinstance(raw, dict):
                 # A JSON list/number/string used to raise AttributeError on
                 # raw.get and kill the socket with a traceback.
                 await _reject(ws, "message must be a JSON object")
+                continue
+            if raw.get("type") == "unsubscribe":
+                topic = str(raw.get("topic", ""))
+                if not _TOPIC.match(topic):
+                    await _reject(ws, f"invalid topic {topic!r}")
+                    continue
+                if topic in joined:
+                    await hub.unsubscribe(topic, ws)
+                    joined.discard(topic)
+                await ws.send_json(
+                    {
+                        "seq": 0,
+                        "topic": topic,
+                        "type": "unsubscribed",
+                        "payload": {},
+                        "ts": _now(),
+                    }
+                )
                 continue
             if raw.get("type") != "subscribe":
                 await _reject(ws, "unsupported message type")
@@ -279,6 +315,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if not _TOPIC.match(topic):
                 await _reject(ws, f"invalid topic {topic!r}")
                 continue
+            if topic.startswith("game:"):
+                gid = topic.split(":", 1)[1]
+                try:
+                    session = engine.get_session(gid)
+                except engine.NotFound:
+                    await _reject(ws, f"unknown game {topic}")
+                    continue
+                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
+                if not engine.verify_play_token(session, token):
+                    await _reject(ws, "invalid play token")
+                    continue
             if topic == "train":
                 # FS-6b: advance the journal cursor BEFORE this connection
                 # counts as subscribed (sync — no await between seek and
@@ -293,11 +340,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             await hub.subscribe(topic, ws)
             joined.add(topic)
             if topic.startswith("game:"):
-                try:
-                    session = engine.get_session(topic.split(":", 1)[1])
-                except engine.NotFound:
-                    await _reject(ws, f"unknown game {topic}")
-                    continue
                 await hub.send_to(ws, topic, "state", session.snapshot())
             elif topic == "train":
                 # File scans (metrics file + ledger replay + journal tail

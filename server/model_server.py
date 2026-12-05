@@ -41,9 +41,13 @@ log = logging.getLogger(__name__)
 
 CHAMPION_FILENAME = "champion.json"
 DEFAULT_STRENGTH = "curious"
+DEFAULT_ELO = 800.0
 
 # FS-1 sims ladder, mirroring the Stockfish skill presets (wandering/curious/enlightened).
 NN_SIMS: dict[str, int] = {"wandering": 32, "curious": 96, "enlightened": 256}
+# One GPU evaluator; cap concurrent searches so anonymous NN games cannot
+# queue unbounded worker threads behind the model.
+_NN_SLOTS = threading.BoundedSemaphore(2)
 
 
 @dataclass(frozen=True)
@@ -86,12 +90,13 @@ def _load_champion(pointer: Path, mtime: float) -> Champion:
     model = GambitNet(model_config).to(device)
     model.load_state_dict(payload["model_state"])
     model.eval()
+    elo_raw = data.get("elo")
     return Champion(
         model=model,
         evaluator=BatchNNEvaluator(model, device),
         device=device,
         tag=str(payload.get("tag", data.get("tag", "unknown"))),
-        elo=float(data.get("elo", 800.0)),
+        elo=DEFAULT_ELO if elo_raw is None else float(elo_raw),
         regime=pointer.parent.name,
         mtime=mtime,
     )
@@ -173,9 +178,17 @@ class ModelServer:
             raise RuntimeError("no trained model available")
         from training.selfplay import MCTSSearch, SearchConfig
 
-        sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
-        search = MCTSSearch(champion.evaluator, SearchConfig(num_simulations=sims, root_noise=False))
-        return search.search(board).chosen_move
+        if not _NN_SLOTS.acquire(timeout=0.05):
+            raise RuntimeError("nn search capacity reached; try again shortly")
+        try:
+            sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
+            search = MCTSSearch(
+                champion.evaluator,
+                SearchConfig(num_simulations=sims, root_noise=False),
+            )
+            return search.search(board).chosen_move
+        finally:
+            _NN_SLOTS.release()
 
     def shutdown(self) -> None:
         """Drop the loaded model and free device memory (app shutdown / tests)."""
@@ -187,7 +200,10 @@ class ModelServer:
             import torch
 
             device_type = champion.device.type
-            del champion.model, champion.evaluator
+            # Champion is a frozen dataclass: its fields cannot be deleted.
+            # Drop our reference to the snapshot instead; the tensors are
+            # released once no caller holds it either.
+            champion = None
             if device_type == "cuda":
                 torch.cuda.empty_cache()
             log.info("champion model released (device %s)", device_type)

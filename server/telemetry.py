@@ -28,7 +28,8 @@ workers code against THIS docstring; every frame also carries the standard
   "run_id": <str>, "ts": <num>}`` — one frame per flushed training-game
   position event. NOT replayed on subscribe.
 - ``game_end``: ``{"game": <int>, "result": <str>, "plies": <int>,
-  "ts": <num>}`` — terminal event for a game slot. NOT replayed on subscribe.
+  "run_id": <str>, "ts": <num>}`` — terminal event for a game slot. NOT
+  replayed on subscribe.
 
 Subscribe-time delivery: metrics snapshot first, then the aggregate-log
 backlog (last ≤50 journal lines, live/game_end excluded), then live frames
