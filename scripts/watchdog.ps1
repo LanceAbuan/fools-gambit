@@ -87,6 +87,12 @@ $feederCmd  = Join-Path $Root 'scripts\launch_feeder.cmd'
 # --- 1/2. trainer ------------------------------------------------------------
 $trainer = Get-Procs '*train.py*'
 if ($trainer.Count -eq 0) {
+    $lastHeartbeat = Read-JsonFile $HeartbeatPath
+    if ($lastHeartbeat -and $lastHeartbeat.stage -eq "done") {
+        Write-Log ("NOTE trainer run {0} completed (iteration {1}); not restarting" -f `
+            $lastHeartbeat.run_id, $lastHeartbeat.iteration)
+    }
+    else {
     # Crash-loop guard: a trainer that cannot START (bad import, unreadable
     # state) used to be restarted every 5 minutes forever, always exiting 0.
     $counterPath = Join-Path $Root 'data\watchdog.restarts'
@@ -110,6 +116,7 @@ if ($trainer.Count -eq 0) {
         Set-Content -Path $counterPath -Value ($count + 1) -Encoding utf8
         Write-Log ("ACTION trainer not running -> starting (attempt {0})" -f ($count + 1))
         Start-Hidden $trainerCmd
+    }
     }
 }
 else {
