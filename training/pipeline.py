@@ -37,6 +37,7 @@ from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
 from .evaluator import QueuedNNEvaluator
 from .glicko import GlickoRating, expected_games_to_accept, match_honesty
+from .heartbeat import HEARTBEAT_FILENAME, write_heartbeat
 from .hf import upload_checkpoint
 from .journal import TrainingJournal
 from .ladder import (
@@ -866,6 +867,24 @@ def run_training(
         games_played=0 if state is None else int(state.get("games_played", 0) or 0),
         resumed=state is not None,
     )
+    heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
+
+    def _beat(stage: str, *, iteration: int = 0, **extra: object) -> None:
+        """Best-effort liveness heartbeat; a full disk must not kill training."""
+        try:
+            write_heartbeat(
+                heartbeat_path,
+                run_id=resolved_run_id,
+                stage=stage,
+                iteration=iteration,
+                step=summary.steps,
+                games=summary.games_played,
+                extra=dict(extra),
+            )
+        except Exception:
+            log.warning("[HEARTBEAT] could not write %s", heartbeat_path, exc_info=True)
+
+    _beat("starting", iteration=iteration_start)
     last_snapshot_minute = 0.0
     last_iteration_lr = -1.0  # WP-A: forces the first iteration's LR log line
     arena_games_total = 0
@@ -930,6 +949,7 @@ def run_training(
 
         for iteration in range(iteration_start, profile.iterations):
             # --- collect (provider-driven, §5.2) ----------------------------
+            _beat("collect", iteration=iteration)
             model.eval()
             if rust_backend:
                 # WP-H H4: games come from external rust worker processes;
@@ -1087,6 +1107,7 @@ def run_training(
                 len(buffer),
                 [r.result for r in games_this_iter],
             )
+            _beat("train", iteration=iteration, collected=len(games_this_iter))
 
             # --- optimize ---------------------------------------------------
             # WP-A: per-iteration LR (constant when no schedule is configured).
@@ -1143,6 +1164,7 @@ def run_training(
             if last_loss is not None:
                 summary.final_loss = last_loss
                 log.info("[TRAIN] iter %d: loss %.4f", iteration, last_loss)
+            _beat("eval", iteration=iteration)
 
             # WP5: training-health metrics on a fresh sampled batch:
             # policy CE, policy entropy, P UL (CE vs uniform) and value
@@ -1452,9 +1474,22 @@ def run_training(
                 )
                 if profile.ladder.screen_games > 0:
                     arena_config = replace(arena_config, games=profile.ladder.screen_games)
+
+                def _gate_progress(
+                    done: int, total: int, _iteration: int = iteration
+                ) -> None:
+                    _beat(
+                        "gate",
+                        iteration=_iteration,
+                        gate_games=done,
+                        gate_total=total,
+                    )
+
+                _beat("gate", iteration=iteration)
                 match: MatchResult = _arena_match(
                     eval_model if eval_model is not None else model,
-                    champion_model, device, arena_config, tag, champion_tag or "unknown"
+                    champion_model, device, arena_config, tag, champion_tag or "unknown",
+                    on_progress=_gate_progress,
                 )
                 # WP6 stage 2: confirmation on FRESH openings (a different
                 # seed namespace) once the screen clears its threshold.
@@ -1473,6 +1508,7 @@ def run_training(
                         eval_model if eval_model is not None else model,
                         champion_model, device, confirm_config, tag,
                         champion_tag or "unknown",
+                        on_progress=_gate_progress,
                     )
                     arena_games_total += confirm_match.games
                     log.info(
@@ -1709,6 +1745,7 @@ def run_training(
         provider.close()
         journal.close()  # FS-6b: release the persistent stream handle
 
+    _beat("done", iteration=profile.iterations)
     summary.elapsed_seconds = time.monotonic() - started
     summary.iterations_completed = profile.iterations - iteration_start
     if collect_seconds_total > 0 and session_games > 0:
@@ -1733,6 +1770,8 @@ def _arena_match(
     arena_config: ArenaConfig,
     candidate_tag: str,
     champion_tag: str,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> MatchResult:
     """Candidate vs champion, both colors, reduced sims (§5.1)."""
     arena = Arena(
@@ -1740,7 +1779,7 @@ def _arena_match(
         BatchNNEvaluator(champion, device),
         arena_config,
     )
-    return arena.match(candidate_tag, champion_tag)
+    return arena.match(candidate_tag, champion_tag, on_progress=on_progress)
 
 
 def _save_champion(

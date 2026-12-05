@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from training.heartbeat import HEARTBEAT_FILENAME, read_heartbeat
 from training.journal import TrainingJournal
 from training.ledger import ArenaLedger
 from training.model import MODEL_TINY, GambitNet, ModelConfig
@@ -87,6 +88,14 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
 
     # smoke must be genuinely fast
     assert summary.elapsed_seconds < 120.0
+
+    # OPS-001: the watchdog-facing heartbeat is written by the run and ends
+    # in the terminal stage with the run identity.
+    heartbeat = read_heartbeat(tmp_path / "data" / HEARTBEAT_FILENAME)
+    assert heartbeat is not None
+    assert heartbeat["run_id"] == "smoke-test"
+    assert heartbeat["stage"] == "done"
+    assert heartbeat["iteration"] == profile.iterations
 
 
 def test_durability_checkpoint_without_gate(tmp_path):

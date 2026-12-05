@@ -17,7 +17,7 @@ parallelizing later is config work, not a rewrite.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Literal
@@ -393,7 +393,12 @@ class Arena:
                 yield future.result()
 
     def match(
-        self, candidate_tag: str, champion_tag: str, *, stop_on_sprt: bool | None = None
+        self,
+        candidate_tag: str,
+        champion_tag: str,
+        *,
+        stop_on_sprt: bool | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> MatchResult:
         """Play the match and aggregate from the candidate's perspective.
 
@@ -413,6 +418,8 @@ class Arena:
         played_openings: list[str] = []
         for result, candidate_color, _termination in self.run(candidate_tag, champion_tag):
             games += 1
+            if on_progress is not None:
+                on_progress(games, planned)
             if openings:
                 played_openings.append(openings[games - 1])
             # SCORE FROM THE CANDIDATE'S PERSPECTIVE. Counting "1-0" as a win
