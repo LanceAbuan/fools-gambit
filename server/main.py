@@ -16,6 +16,7 @@ from . import backfill, config, db, engine, model_server, reaper, telemetry
 from .api import analyze, games, play, train
 from .config import ALLOWED_ORIGINS
 from .ratelimit import TokenBucketRateLimit
+from .ws import hub
 from .ws import router as ws_router
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await backfill.stop()
         await telemetry.stop()
         await reaper.stop()
+        await hub.close()
         stopped = await engine.shutdown_engines()
         if stopped:
             log.info("stopped %d stockfish process(es) on shutdown", stopped)
