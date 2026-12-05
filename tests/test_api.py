@@ -41,6 +41,16 @@ def test_new_game_shape(client):
     assert body["fen"].startswith("rnbqkbnr/pppppppp")
 
 
+def test_failed_opening_reply_discards_session(client, monkeypatch):
+    async def boom(_session):
+        raise engine.EngineUnavailable("boom")
+
+    monkeypatch.setattr(engine, "opening_reply_snapshot", boom)
+    r = _new_game(client, color="black")
+    assert r.status_code == 503
+    assert engine.all_sessions() == []
+
+
 def test_active_game_cap_rejects_new_sessions(client, monkeypatch):
     monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS", 1)
     assert _new_game(client).status_code == 200
