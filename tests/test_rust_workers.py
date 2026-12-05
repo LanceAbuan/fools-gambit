@@ -33,6 +33,8 @@ from training.rust_workers import (
     ModelPointerError,
     ModelWatcher,
     RecordError,
+    ack_spool_claims,
+    claim_names,
     collect_from_spool,
     export_model_to_onnx,
     game_record_from_rust,
@@ -40,6 +42,7 @@ from training.rust_workers import (
     read_model_pointer,
     record_to_buffer_examples,
     record_to_selfplay_result,
+    recover_spool_claims,
     write_game_record,
     write_model_pointer,
 )
@@ -255,6 +258,28 @@ def test_prune_processed_keeps_recent_and_newest(tmp_path):
     assert len(list(processed.glob("game-*.jsonl"))) == 2
 
 
+def test_prune_processed_enforces_byte_cap_even_for_recent(tmp_path):
+    """TRN-008: a byte ceiling can reach files inside the count/age windows."""
+    import os
+
+    from training.rust_workers import prune_processed_games
+
+    processed = tmp_path / "inbox" / "processed"
+    processed.mkdir(parents=True)
+    base = time.time() - 60
+    for i in range(5):
+        path = processed / f"game-w0-{i}-h.jsonl"
+        path.write_text("0123456789", encoding="utf-8")
+        os.utime(path, (base + i, base + i))
+
+    # 5 x 10 bytes = 50 bytes; cap 25 -> keep only the newest two (20 bytes),
+    # even though keep=5 and every file is recent.
+    assert prune_processed_games(tmp_path, keep=5, keep_hours=48.0, max_bytes=25) == 3
+    remaining = sorted(processed.glob("game-*.jsonl"))
+    assert len(remaining) == 2
+    assert [p.name for p in remaining] == ["game-w0-3-h.jsonl", "game-w0-4-h.jsonl"]
+
+
 def test_collect_claims_and_quarantines(tmp_path):
     write_game_record(tmp_path, _fake_record(weight_version=1))
     time.sleep(0.02)  # distinct mtimes -> deterministic drain order
@@ -264,15 +289,42 @@ def test_collect_claims_and_quarantines(tmp_path):
     games = collect_from_spool(tmp_path, want=2, timeout_s=2.0, poll_s=0.05)
     assert len(games) == 2
     assert {g["weight_version"] for g in games} == {1, 2}
-    # the two good games are claimed; the malformed file is left for the
-    # next drain pass (quarantine is lazy - the drain stops at `want`)
+    # TRN-005: good games are claimed, not yet processed; acknowledgement is
+    # a separate step after durable state.
     assert not list((tmp_path / "inbox").glob("game-w0-*.jsonl")), "good games claimed"
+    claimed = list((tmp_path / "inbox" / "claimed").glob("game-*.jsonl"))
+    assert len(claimed) == 2
+    assert not list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))
+
+    names = claim_names(games)
+    assert len(names) == 2
+    assert ack_spool_claims(tmp_path, names) == 2
     processed = list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))
     assert len(processed) == 2
+
     # a second drain quarantines the bad file and returns nothing
     assert collect_from_spool(tmp_path, want=1, timeout_s=0.2, poll_s=0.05) == []
     rejected = list((tmp_path / "inbox" / "rejected").glob("game-*.jsonl"))
     assert len(rejected) == 1
+
+
+def test_claim_recovery_requeues_uncommitted_and_commits_named(tmp_path):
+    write_game_record(tmp_path, _fake_record(weight_version=1))
+    time.sleep(0.02)
+    write_game_record(tmp_path, _fake_record(weight_version=2))
+    games = collect_from_spool(tmp_path, want=2, timeout_s=2.0, poll_s=0.05)
+    names = claim_names(games)
+
+    # Simulate a crash: only the first claim made it into durable state.
+    requeued, committed = recover_spool_claims(tmp_path, committed_names=[names[0]])
+    assert (requeued, committed) == (1, 1)
+    assert len(list((tmp_path / "inbox").glob("game-*.jsonl"))) == 1
+    assert len(list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))) == 1
+
+    # The re-queued game is claimable again; the committed one is not.
+    again = collect_from_spool(tmp_path, want=1, timeout_s=0.2, poll_s=0.05)
+    assert len(again) == 1
+    assert again[0]["_spool_claim"] != names[0]
 
 
 def test_collect_timeout_returns_shortfall(tmp_path):
@@ -285,7 +337,9 @@ def test_buffer_examples_match_python_schema(tmp_path):
     """The drained payload is the pipeline buffer.add contract, key-for-key."""
     record = read_game_record(write_game_record(tmp_path, _fake_record()))
     examples = record_to_buffer_examples(record)
-    assert all(set(ex) == {"board_tensor", "policy", "value"} for ex in examples)
+    assert all(
+        set(ex) == {"board_tensor", "policy", "value", "policy_mask"} for ex in examples
+    )
     assert all(ex["board_tensor"].shape == (104, 8, 8) for ex in examples)
     assert all(ex["policy"].shape == (4672,) for ex in examples)
 
@@ -558,7 +612,13 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
     )
     assert py.ply_count == len(py.examples) > 0
     py_examples = [
-        {"board_tensor": ex.planes, "policy": ex.policy, "value": ex.value} for ex in py.examples
+        {
+            "board_tensor": ex.planes,
+            "policy": ex.policy,
+            "value": ex.value,
+            "policy_mask": ex.policy_mask,
+        }
+        for ex in py.examples
     ]
 
     # rust side: same seed/config, through the SPOOL (what the trainer eats)
@@ -577,8 +637,13 @@ def test_example_parity_rust_vs_python_same_seed(selfplay_env, tmp_path):
     decoded = read_game_record(write_game_record(tmp_path, record))
     rust_examples = record_to_buffer_examples(decoded)
 
-    # identical record schema on both sides
-    assert set(rust_examples[0]) == set(py_examples[0]) == {"board_tensor", "policy", "value"}
+    # identical record schema on both sides (including the PCR policy mask)
+    assert set(rust_examples[0]) == set(py_examples[0]) == {
+        "board_tensor",
+        "policy",
+        "value",
+        "policy_mask",
+    }
     assert len(rust_examples) == len(py_examples)
     for examples in (rust_examples, py_examples):
         for ex in examples:

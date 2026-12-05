@@ -5,6 +5,7 @@ Key proof: a run killed after N iterations and resumed via a second
 continues, the replay buffer contents carry over, and the resumed run's
 final loss matches a fresh uninterrupted run of the same seed.
 """
+import io
 import os
 import sys
 import types
@@ -66,6 +67,30 @@ def buffer_fingerprint(buffer: TrainingBuffer) -> tuple[int, str]:
         first["board_tensor"].tobytes()[:64],
     )
     return len(buffer), repr(summary)
+
+
+def test_spool_claims_are_persisted_with_state(tmp_path):
+    paths = create_run(get_regime("scratch"), "claims-rt", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=10)
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=1,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        spool_claims=["game-a.jsonl", "game-b.jsonl"],
+    )
+    loaded = load_latest_run_state(paths)
+    assert loaded is not None
+    assert loaded["spool_claims"] == ["game-a.jsonl", "game-b.jsonl"]
 
 
 class TestRunStateRoundtrip:
@@ -162,6 +187,125 @@ class TestRunStateRoundtrip:
         (paths.state / "state-000096.pt").write_bytes(b"garbage")
         with pytest.raises(RuntimeError, match="refusing to silently restart"):
             load_latest_run_state(paths)
+
+
+class TestEmaStatePairing:
+    def test_ema_state_roundtrips_with_run_state(self, tmp_path):
+        paths = create_run(get_regime("scratch"), "ema-rt", base_dir=tmp_path)
+        model = GambitNet(MODEL_TINY)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        buffer = TrainingBuffer(max_size=10)
+        ema_state = {"weight": torch.tensor([1.0, 2.0, 3.0])}
+        save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+            steps=1,
+            games_played=1,
+            champion_tag=None,
+            champion_elo=800.0,
+            profile=tiny_profile(),
+            ema_state=ema_state,
+        )
+        loaded = load_latest_run_state(paths)
+        assert loaded is not None
+        restored = restore_run_state(
+            loaded,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(1),
+        )
+        assert restored.ema_state is not None
+        assert torch.equal(restored.ema_state["weight"], ema_state["weight"])
+
+
+class TestPolicyMaskPersistence:
+    """TRN-006: PCR value-only rows must stay masked across a crash/restart."""
+
+    @staticmethod
+    def _examples() -> list[dict[str, object]]:
+        planes = np.zeros((29, 8, 8), dtype=np.float32)
+        policy = np.zeros(4672, dtype=np.float32)
+        policy[5] = 1.0
+        return [
+            {"board_tensor": planes, "policy": policy, "value": 0.5, "policy_mask": 0.0},
+            {"board_tensor": planes, "policy": policy, "value": -0.5, "policy_mask": 1.0},
+        ]
+
+    def test_npz_stores_policy_masks(self):
+        from training.resume import _buffer_npz_bytes
+
+        with np.load(io.BytesIO(_buffer_npz_bytes(self._examples()))) as npz:
+            assert npz["policy_masks"].tolist() == [0.0, 1.0]
+
+    def test_masked_and_unmasked_rows_survive_roundtrip(self, tmp_path):
+        paths = create_run(get_regime("scratch"), "mask-rt", base_dir=tmp_path)
+        model = GambitNet(MODEL_TINY)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        buffer = TrainingBuffer(max_size=100)
+        buffer.add(self._examples())
+        save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(7),
+            steps=4,
+            games_played=2,
+            champion_tag=None,
+            champion_elo=800.0,
+            profile=tiny_profile(),
+        )
+        buffer.clear()
+        loaded = load_latest_run_state(paths)
+        assert loaded is not None
+        restore_run_state(
+            loaded,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(999),
+        )
+        assert [ex["policy_mask"] for ex in buffer.buffer] == [0.0, 1.0]
+        batch = buffer.sample(2)
+        assert batch is not None
+        assert sorted(batch[3].tolist()) == [0.0, 1.0]
+
+    def test_legacy_blob_defaults_to_unmasked_with_warning(self, caplog):
+        from training.resume import _examples_from_npz
+
+        handle = io.BytesIO()
+        np.savez(
+            handle,
+            planes=np.zeros((2, 29, 8, 8), dtype=np.float32),
+            policies=np.zeros((2, 4672), dtype=np.float32),
+            values=np.zeros((2,), dtype=np.float32),
+        )
+        with caplog.at_level("WARNING"):
+            examples = _examples_from_npz(handle.getvalue())
+        assert [ex["policy_mask"] for ex in examples] == [1.0, 1.0]
+        assert "policy_masks" in caplog.text
+
+    def test_short_mask_array_defaults_to_unmasked_with_warning(self, caplog):
+        from training.resume import _examples_from_npz
+
+        handle = io.BytesIO()
+        np.savez(
+            handle,
+            planes=np.zeros((2, 29, 8, 8), dtype=np.float32),
+            policies=np.zeros((2, 4672), dtype=np.float32),
+            values=np.zeros((2,), dtype=np.float32),
+            policy_masks=np.zeros((1,), dtype=np.float32),
+        )
+        with caplog.at_level("WARNING"):
+            examples = _examples_from_npz(handle.getvalue())
+        assert [ex["policy_mask"] for ex in examples] == [1.0, 1.0]
+        assert "policy_masks" in caplog.text
 
 
 class TestKillAndResume:

@@ -19,9 +19,11 @@ must degrade to a fresh run, never crash one.
 State-file format (audit F-2): the replay buffer persists as an fp16 npz blob
 (`buffer_npz`) instead of a pickled per-example list -- planes are 0/1 and
 value targets are game outcomes, both exact in fp16; policy targets round at
-~1e-3 relative (see _BUFFER_FP16). Legacy state files (pickled
-`buffer_examples`) still restore, and only the newest STATE_FILES_TO_KEEP
-state files are kept on disk.
+~1e-3 relative (see _BUFFER_FP16). TRN-006 adds the per-row `policy_masks`
+vector so PCR value-only rows (mask 0.0) stay masked across a restart; blobs
+written before it default every row to 1.0 with a warning. Legacy state files
+(pickled `buffer_examples`) still restore, and only the newest
+STATE_FILES_TO_KEEP state files are kept on disk.
 """
 from __future__ import annotations
 
@@ -73,6 +75,9 @@ class RunState:
     # state files written before U9 (restore falls back to the ledger
     # replay, then the default prior — never a crash).
     champion_glicko: dict[str, float] | None = None
+    # TRN-006: EMA shadow tensors paired with this exact model/optimizer state.
+    # None on state files written before EMA pairing (or when EMA is disabled).
+    ema_state: dict[str, torch.Tensor] | None = None
 
 
 def profile_signature(profile: object) -> dict[str, object]:
@@ -87,12 +92,15 @@ def profile_signature(profile: object) -> dict[str, object]:
         "iterations": profile.iterations,
         "games_per_iteration": profile.games_per_iteration,
         "max_plies": profile.max_plies,
+        "temperature_plies": profile.temperature_plies,
+        "censored_value_policy": profile.censored_value_policy,
         "sims": profile.sims,
         "train_steps": profile.train_steps,
         "batch_size": profile.batch_size,
         "min_examples": profile.min_examples,
         "buffer_size": profile.buffer_size,
         "parallel_games": profile.parallel_games,
+        "use_fastpath": profile.use_fastpath,
         # WP-A: the LR schedule rides in the signature as a NON-strict key —
         # a changed schedule warns (it changes optimization dynamics) but old
         # state files without the key resume silently (additive key).
@@ -102,6 +110,8 @@ def profile_signature(profile: object) -> dict[str, object]:
             "repeat_every_minutes": profile.ladder.repeat_every_minutes,
             "promote_win_rate": profile.ladder.promote_win_rate,
             "arena_games": profile.ladder.arena.games,
+            "min_games": profile.ladder.min_games,
+            "min_decisive_games": profile.ladder.min_decisive_games,
         },
     }
 
@@ -167,7 +177,7 @@ class ReplayBufferLike(Protocol):
 
 
 def _buffer_npz_bytes(examples: list[dict[str, Any]]) -> bytes:
-    """Encode replay examples as an in-memory npz (planes, policies, values).
+    """Encode replay examples as an in-memory npz (planes, policies, values, masks).
 
     Built row-by-row into a preallocated fp16 array: the old np.stack of 100k
     float32 planes materialised a 2.6 GB temporary and, with the fleet running
@@ -175,6 +185,11 @@ def _buffer_npz_bytes(examples: list[dict[str, Any]]) -> bytes:
     allocate 2.48 GiB` - which killed the trainer every few iterations
     (2026-11-27 crash loop). Persisting the newest MAX_PERSISTED_EXAMPLES keeps
     the blob bounded regardless of the in-RAM buffer size.
+
+    TRN-006: `policy_masks` rides in the same npz as an fp32 vector (0.0 on PCR
+    value-only rows, 1.0 elsewhere). It is stored separately from the fp16
+    tensors so a mask is never lost to quantisation; rows without the key
+    (legacy callers) persist as 1.0.
     """
     dtype = np.float16 if _BUFFER_FP16 else np.float32
     if len(examples) > MAX_PERSISTED_EXAMPLES:
@@ -195,24 +210,64 @@ def _buffer_npz_bytes(examples: list[dict[str, Any]]) -> bytes:
         values = np.fromiter(
             (float(ex["value"]) for ex in examples), dtype=np.float32, count=count
         )
+        policy_masks = np.fromiter(
+            (float(ex.get("policy_mask", 1.0)) for ex in examples),
+            dtype=np.float32,
+            count=count,
+        )
     else:
         planes = np.zeros((0, 0, 0, 0), dtype=dtype)
         policies = np.zeros((0, 0), dtype=dtype)
         values = np.zeros((0,), dtype=np.float32)
+        policy_masks = np.zeros((0,), dtype=np.float32)
     handle = io.BytesIO()
-    np.savez(handle, planes=planes, policies=policies, values=values)
+    np.savez(handle, planes=planes, policies=policies, values=values, policy_masks=policy_masks)
     return handle.getvalue()
 
 
 def _examples_from_npz(data: bytes) -> list[dict[str, Any]]:
-    """Decode an npz blob back into replay-example dicts (fp16 -> fp32)."""
+    """Decode an npz blob back into replay-example dicts (fp16 -> fp32).
+
+    TRN-006: each row carries its persisted `policy_mask`. A blob written
+    before the mask was persisted has no `policy_masks` array; those rows
+    default to 1.0 (train policy) with a warning, which is the pre-TRN-006
+    behaviour made explicit instead of silent.
+    """
     with np.load(io.BytesIO(data)) as npz:
         planes = npz["planes"].astype(np.float32)
         policies = npz["policies"].astype(np.float32)
         values = npz["values"].astype(np.float32)
+        stored_masks = (
+            npz["policy_masks"].astype(np.float32).reshape(-1)
+            if "policy_masks" in npz.files
+            else None
+        )
+    count = values.shape[0]
+    if stored_masks is None:
+        log.warning(
+            "[RESUME] legacy replay blob has no policy_masks; defaulting all "
+            "%d rows to policy_mask=1.0 (pre-TRN-006 state file)",
+            count,
+        )
+        policy_masks = np.ones((count,), dtype=np.float32)
+    elif stored_masks.shape[0] != count:
+        log.warning(
+            "[RESUME] replay blob policy_masks has %d rows for %d examples; "
+            "defaulting all rows to policy_mask=1.0",
+            stored_masks.shape[0],
+            count,
+        )
+        policy_masks = np.ones((count,), dtype=np.float32)
+    else:
+        policy_masks = stored_masks
     return [
-        {"board_tensor": planes[i], "policy": policies[i], "value": float(values[i])}
-        for i in range(values.shape[0])
+        {
+            "board_tensor": planes[i],
+            "policy": policies[i],
+            "value": float(values[i]),
+            "policy_mask": float(policy_masks[i]),
+        }
+        for i in range(count)
     ]
 
 
@@ -241,15 +296,21 @@ def save_run_state(
     champion_elo: float,
     profile: object,
     champion_glicko: dict[str, float] | None = None,
+    ema_state: dict[str, torch.Tensor] | None = None,
+    spool_claims: list[str] | tuple[str, ...] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
     Buffer tensors go in as an fp16 npz blob (see _BUFFER_FP16): the pickled
     per-example list this replaced cost ~26 KB/example and made night-profile
-    state files multi-GB. Older state files are pruned to the newest
-    STATE_FILES_TO_KEEP. `champion_glicko` (U9) is additive: state files
-    from before it existed simply lack the key, and restore reads it with a
-    default so a crash-restart across the upgrade stays resume-exact.
+    state files multi-GB. The blob also carries the per-row policy mask
+    (TRN-006), so PCR value-only rows stay masked after a restart. `ema_state`
+    (TRN-006) pairs the EMA shadow with this exact model/optimizer generation;
+    it is None when EMA is disabled or the state predates pairing. Older state
+    files are pruned to the newest STATE_FILES_TO_KEEP. `champion_glicko` (U9)
+    is additive: state files from before it existed simply lack the key, and
+    restore reads it with a default so a crash-restart across the upgrade
+    stays resume-exact.
     """
     examples = list(buffer.buffer)
     try:
@@ -283,6 +344,11 @@ def save_run_state(
         "champion_tag": champion_tag,
         "champion_elo": champion_elo,
         "champion_glicko": champion_glicko,
+        "ema_state": ema_state,
+        # TRN-005: claims whose games are in this state's replay buffer. On
+        # resume, claimed/ files named here are committed to processed/;
+        # all other claims are re-queued.
+        "spool_claims": list(spool_claims or ()),
         "profile_signature": profile_signature(profile),
         "regime": paths.regime,
         "run_id": paths.run_id,
@@ -392,6 +458,7 @@ def restore_run_state(
         champion_elo=float(state.get("champion_elo", 800.0)),  # type: ignore[arg-type]
         profile_signature=dict(state.get("profile_signature", {})),  # type: ignore[arg-type]
         champion_glicko=state.get("champion_glicko") if isinstance(state.get("champion_glicko"), dict) else None,
+        ema_state=state.get("ema_state") if isinstance(state.get("ema_state"), dict) else None,
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",
