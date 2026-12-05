@@ -41,6 +41,9 @@ jobs:
       # The pytest job builds the gambit_core extension (maturin develop)
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Lockfile is current
+        run: uv lock --check
+
       - name: Lint (ruff)
         run: uv run --no-project --with "ruff>=0.17,<0.18" ruff check .
 
@@ -48,6 +51,9 @@ jobs:
         run: |
           if [ -d tests ]; then
             uv sync --frozen
+            # Export/benchmark tooling imports onnxruntime directly; fail fast
+            # when the declared dependency is missing from the environment.
+            uv run python -c "import onnxruntime; print('onnxruntime', onnxruntime.__version__)"
             # Build the gambit_core Rust extension into the venv first:
             # without it, import gambit_core resolves to the crate source
             # directory (namespace package) and every gambit test fails with
