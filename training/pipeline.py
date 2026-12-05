@@ -696,17 +696,7 @@ def run_training(
         )
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
-    # WP4: EMA shadow (created empty; state restored from the resume sidecar).
-    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
     tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
-    if ema is not None:
-        sidecars = sorted(paths.state.glob("ema-*.pt"))
-        if sidecars:
-            try:
-                ema.load_state_dict(torch.load(sidecars[-1], map_location="cpu", weights_only=True))
-                log.info("[EMA] restored %s", sidecars[-1].name)
-            except Exception as exc:  # noqa: BLE001 - sidecar must not kill the run
-                log.warning("[EMA] sidecar restore failed: %s", exc)
     buffer: TrainingBuffer = TrainingBuffer(max_size=profile.buffer_size)
     # WP-B: encoder-layout stamp for every journal record this run writes.
     encoder_version = encoder_version_for(model.config.in_channels)
@@ -760,6 +750,21 @@ def run_training(
             _apply_init_checkpoint(model, Path(init_checkpoint))
         else:
             _apply_warmstart(model, regime, Path(base_dir))
+
+    # WP4 / TRN-006: construct EMA AFTER model restoration so the shadow is
+    # paired with the exact resumed weights. The state payload carries the EMA
+    # tensors; the old unpaired `ema-*.pt` sidecars are no longer consulted.
+    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
+    if ema is not None:
+        saved_ema = state.get("ema_state") if state is not None else None
+        if isinstance(saved_ema, dict):
+            ema.load_state_dict(saved_ema)
+            log.info("[EMA] restored paired shadow from run state")
+        elif state is not None:
+            log.warning(
+                "[EMA] resumed state has no paired EMA payload; "
+                "rebuilding the shadow from restored weights"
+            )
 
     # --- reigning champion (regime-level pointer, §5.1) ---------------------
     # A resumed run first tries ITS OWN checkpoint for the restored champion
@@ -1269,6 +1274,7 @@ def run_training(
                         champion_glicko=(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
+                        ema_state=ema.state_dict() if ema is not None else None,
                     )
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
@@ -1285,12 +1291,6 @@ def run_training(
                 ckpt_path, tag, regime.name, resolved_run_id, summary.steps, summary.games_played,
             )
             summary.checkpoints.append(tag)
-            if ema is not None:
-                ema_dir = paths.state
-                torch.save(ema.state_dict(), ema_dir / f"ema-{summary.steps:06d}.pt")
-                old_emas = sorted(ema_dir.glob("ema-*.pt"))[:-2]
-                for stale in old_emas:
-                    stale.unlink(missing_ok=True)
 
             # F-5 (audit): each checkpoint is a FRESH candidate with no rating
             # history. base_elo is only the provisional rating inside the Elo
@@ -1592,6 +1592,7 @@ def run_training(
                 champion_elo=champion_elo,
                 profile=profile,
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
+                ema_state=ema.state_dict() if ema is not None else None,
             )
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------

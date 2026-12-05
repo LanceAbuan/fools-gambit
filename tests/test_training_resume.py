@@ -164,6 +164,40 @@ class TestRunStateRoundtrip:
             load_latest_run_state(paths)
 
 
+class TestEmaStatePairing:
+    def test_ema_state_roundtrips_with_run_state(self, tmp_path):
+        paths = create_run(get_regime("scratch"), "ema-rt", base_dir=tmp_path)
+        model = GambitNet(MODEL_TINY)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        buffer = TrainingBuffer(max_size=10)
+        ema_state = {"weight": torch.tensor([1.0, 2.0, 3.0])}
+        save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+            steps=1,
+            games_played=1,
+            champion_tag=None,
+            champion_elo=800.0,
+            profile=tiny_profile(),
+            ema_state=ema_state,
+        )
+        loaded = load_latest_run_state(paths)
+        assert loaded is not None
+        restored = restore_run_state(
+            loaded,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(1),
+        )
+        assert restored.ema_state is not None
+        assert torch.equal(restored.ema_state["weight"], ema_state["weight"])
+
+
 class TestKillAndResume:
     def test_two_calls_continue_iteration_counter_and_buffer(self, tmp_path):
         runs = tmp_path / "runs"
