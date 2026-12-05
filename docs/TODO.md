@@ -39,7 +39,8 @@ Additional hardening now carried by the integration branch: atomic WebSocket
 sequence allocation/enqueue, hub shutdown cleanup, per-IP/global connection
 caps, per-socket topic caps, inbound frame-size limits, same-origin WebSocket
 admission, continuous trainer heartbeats with progress-gated watchdog recovery,
-and an indexable ring replay buffer.
+an indexable ring replay buffer, single-decode spool ingestion, and
+non-destructive state-container verification.
 
 The owner has directed implementation to proceed without running project code,
 tests, builds, servers, or training on the development PC. Changes must be
