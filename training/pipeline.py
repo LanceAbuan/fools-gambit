@@ -71,8 +71,8 @@ from .rust_workers import (
     prune_processed_games,
     purge_stale_games,
     read_model_pointer,
-    recover_spool_claims,
     record_to_selfplay_result,
+    recover_spool_claims,
     reject_spool_claims,
 )
 from .selfplay import (
@@ -291,12 +291,6 @@ NIGHT_V2_PROFILE = replace(
         value_fc=512,
         value_head="wdl",
     ),
-    ladder=replace(
-        NIGHT_PROFILE.ladder,
-        min_games=32,
-        min_decisive_games=8,
-        arena=replace(NIGHT_PROFILE.ladder.arena, games=32),
-    ),
     parallel_games=32,
     sims=600,
     use_fastpath=True,
@@ -361,6 +355,8 @@ NIGHT_V2_PROFILE = replace(
         # ~16 min and the match returns a real MatchResult.
         markers_minutes=(180.0,),
         repeat_every_minutes=180.0,
+        min_games=32,
+        min_decisive_games=8,
         arena=replace(
             NIGHT_PROFILE.ladder.arena,
             games=32,

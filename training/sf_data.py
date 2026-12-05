@@ -86,13 +86,13 @@ def _encode_example_planes(
     prev_board: chess.Board | None,
     encoder_version: int,
 ) -> np.ndarray:
-    \"\"\"Encode one recorded example with the model's configured layout.
+    """Encode one recorded example with the model's configured layout.
 
     v2 derives its newest-first history from ``board.move_stack``, matching the
     search-time encoding (encode_state_v2); the v1 path keeps the explicit
     1-ply prev_board contract. This keeps sf-* rows aligned with self-play
     rows for the same SelfPlayConfig.encoder_version.
-    \"\"\"
+    """
     if encoder_version == 2:
         return encode_state_v2(board)
     return encode_state(board, prev_board)

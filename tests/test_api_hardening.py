@@ -43,6 +43,7 @@ def test_importing_app_does_not_create_database(tmp_path: Path):
         [sys.executable, "-c", "import server.main"],
         cwd=root,
         env=env,
+        check=False,
         capture_output=True,
         text=True,
         timeout=120,

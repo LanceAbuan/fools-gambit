@@ -482,7 +482,7 @@ class TestTRN007AtomicCheckpoint:
             fh.write(b"torn")
 
         monkeypatch.setattr(torch, "save", torn_save)
-        with pytest.raises(Exception):
+        with pytest.raises((ValueError, RuntimeError, EOFError)):
             _save_checkpoint(model, ckpt, ckpt.stem, "scratch", "run", 2, 2)
         assert not ckpt.exists()
         assert not tmp.exists()

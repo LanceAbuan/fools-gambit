@@ -22,6 +22,7 @@ from training.selfplay import (
     parallel_self_play,
 )
 
+
 def test_journal_rotates_by_size(tmp_path):
     path = tmp_path / "train_log.jsonl"
     journal = TrainingJournal(path, max_bytes=180, backup_count=2)
