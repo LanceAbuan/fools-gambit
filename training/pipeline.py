@@ -1766,7 +1766,7 @@ def run_training(
                 )
     finally:
         heartbeat_stop.set()
-        if heartbeat_thread is not None:
+        if heartbeat_thread is not None and heartbeat_thread.ident is not None:
             heartbeat_thread.join(timeout=5.0)
         if queued_evaluator is not None:
             queued_evaluator.close()
