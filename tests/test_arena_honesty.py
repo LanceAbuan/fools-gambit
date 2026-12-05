@@ -449,7 +449,7 @@ def test_metrics_survives_missing_files(tmp_path: Path, monkeypatch: pytest.Monk
 def test_metrics_respects_explicit_retraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A trainer-owned available:false/source survives the server merge."""
     (tmp_path / "metrics.json").write_text(
-        json.dumps({"available": False, "source": "trainer", "games_played": None}),
+        json.dumps({"available": False, "source": "trainer"}),
         encoding="utf-8",
     )
     with _boot(tmp_path, monkeypatch) as client:
