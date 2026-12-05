@@ -452,9 +452,9 @@ impl PySearchConfig {
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
         root_noise: bool,
-        num_simulations: i64,
+        num_simulations: i128,
         virtual_loss: f64,
-        batch_size: i64,
+        batch_size: i128,
         seed: u64,
         forced_playouts: bool,
         fp_k: f64,
@@ -735,8 +735,8 @@ mod tests {
         epsilon: f64,
         virtual_loss: f64,
         fp_k: f64,
-        sims: i64,
-        batch_size: i64,
+        sims: i128,
+        batch_size: i128,
     }
 
     impl Default for ConfigArgs {
@@ -790,7 +790,7 @@ mod tests {
             ConfigArgs { sims: 1, ..ConfigArgs::default() }.build(),
             ConfigArgs { batch_size: 1, ..ConfigArgs::default() }.build(),
             ConfigArgs {
-                sims: i64::from(u32::MAX),
+                sims: i128::from(u32::MAX),
                 ..ConfigArgs::default()
             }
             .build(),
@@ -836,13 +836,23 @@ mod tests {
             ConfigArgs { sims: 0, ..ConfigArgs::default() }.build(),
             ConfigArgs { sims: -1, ..ConfigArgs::default() }.build(),
             ConfigArgs {
-                sims: i64::from(u32::MAX) + 1,
+                sims: i128::from(u32::MAX) + 1,
                 ..ConfigArgs::default()
             }
             .build(),
             ConfigArgs { batch_size: 0, ..ConfigArgs::default() }.build(),
             ConfigArgs {
                 batch_size: -1,
+                ..ConfigArgs::default()
+            }
+            .build(),
+            ConfigArgs {
+                sims: i128::MAX,
+                ..ConfigArgs::default()
+            }
+            .build(),
+            ConfigArgs {
+                batch_size: i128::MAX,
                 ..ConfigArgs::default()
             }
             .build(),
