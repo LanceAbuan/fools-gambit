@@ -293,6 +293,7 @@ def save_run_state(
     profile: object,
     champion_glicko: dict[str, float] | None = None,
     ema_state: dict[str, torch.Tensor] | None = None,
+    spool_claims: list[str] | tuple[str, ...] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -340,6 +341,10 @@ def save_run_state(
         "champion_elo": champion_elo,
         "champion_glicko": champion_glicko,
         "ema_state": ema_state,
+        # TRN-005: claims whose games are in this state's replay buffer. On
+        # resume, claimed/ files named here are committed to processed/;
+        # all other claims are re-queued.
+        "spool_claims": list(spool_claims or ()),
         "profile_signature": profile_signature(profile),
         "regime": paths.regime,
         "run_id": paths.run_id,

@@ -77,8 +77,12 @@ BOARD_PLANES = 104
 POLICY_MOVES = 4672
 
 INBOX_DIRNAME = "inbox"
+CLAIMED_DIRNAME = "claimed"
 PROCESSED_DIRNAME = "processed"
 REJECTED_DIRNAME = "rejected"
+# Internal record key carrying the claim filename through the pipeline. It is
+# never written back to the spool and is ignored by schema validation.
+CLAIM_KEY = "_spool_claim"
 
 POINTER_FILENAME = "latest.json"
 
@@ -273,11 +277,16 @@ def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
 def record_to_buffer_examples(record: dict[str, Any]) -> list[dict[str, Any]]:
     """Spool record -> the exact ``TrainingBuffer.add`` payload shape.
 
-    Same keys the python self-play path feeds the buffer (pipeline.py):
-    ``{"board_tensor": (104,8,8) f32, "policy": (4672,) f32, "value": float}``.
+    Mirrors the python self-play path (pipeline.py): board tensor, policy,
+    value, and the PCR policy mask.
     """
     return [
-        {"board_tensor": ex["board_tensor"], "policy": ex["policy"], "value": ex["value"]}
+        {
+            "board_tensor": ex["board_tensor"],
+            "policy": ex["policy"],
+            "value": ex["value"],
+            "policy_mask": 0.0 if ex.get("policy_masked") else 1.0,
+        }
         for ex in record["examples"]
     ]
 
@@ -485,6 +494,88 @@ def prune_exported_models(onnx_dir: Path | str, keep: int = 60) -> int:
     return removed
 
 
+def claim_names(records: list[dict[str, Any]]) -> list[str]:
+    """Claim filenames carried by records returned from :func:`collect_from_spool`."""
+    return [str(r[CLAIM_KEY]) for r in records if isinstance(r.get(CLAIM_KEY), str)]
+
+
+def ack_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Move committed claims ``claimed/ -> processed/`` after a durable save.
+
+    Called only after the run state that contains the claimed games is safely
+    on disk. Missing files are ignored (already acknowledged or recovered).
+    """
+    if not names:
+        return 0
+    claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
+    processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
+    processed.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for name in names:
+        src = claimed / name
+        if not src.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            os.replace(src, processed / name)
+            moved += 1
+    if moved:
+        log.info("[RUST-SPOOL] acknowledged %d claimed game(s)", moved)
+    return moved
+
+
+def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Move poison claims ``claimed/ -> rejected/`` after a conversion failure."""
+    claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
+    rejected = Path(spool_dir) / INBOX_DIRNAME / REJECTED_DIRNAME
+    rejected.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for name in names:
+        src = claimed / name
+        if not src.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            os.replace(src, rejected / name)
+            moved += 1
+    if moved:
+        log.warning("[RUST-SPOOL] quarantined %d unconvertible claim(s)", moved)
+    return moved
+
+
+def recover_spool_claims(
+    spool_dir: Path | str, committed_names: list[str] | tuple[str, ...] = ()
+) -> tuple[int, int]:
+    """Reconcile ``claimed/`` at startup.
+
+    Claims named by the latest durable run state are committed, so they move
+    to ``processed/``. All other claims were in flight when the process died;
+    they go back to ``inbox/`` and will be re-drained. Returns
+    ``(requeued, committed)`` counts.
+    """
+    inbox = Path(spool_dir) / INBOX_DIRNAME
+    claimed = inbox / CLAIMED_DIRNAME
+    processed = inbox / PROCESSED_DIRNAME
+    for directory in (inbox, claimed, processed):
+        directory.mkdir(parents=True, exist_ok=True)
+    committed = set(committed_names)
+    requeued = 0
+    committed_moved = 0
+    for path in claimed.glob("game-*.jsonl"):
+        target_dir = processed if path.name in committed else inbox
+        with contextlib.suppress(OSError):
+            os.replace(path, target_dir / path.name)
+            if target_dir is inbox:
+                requeued += 1
+            else:
+                committed_moved += 1
+    if requeued or committed_moved:
+        log.info(
+            "[RUST-SPOOL] claim recovery: %d re-queued, %d committed",
+            requeued,
+            committed_moved,
+        )
+    return requeued, committed_moved
+
+
 def collect_from_spool(
     spool_dir: Path | str,
     want: int,
@@ -492,19 +583,24 @@ def collect_from_spool(
     poll_s: float = 1.0,
     min_weight_version: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Drain up to ``want`` finished games from the spool, NEWEST FIRST.
+    """Claim up to ``want`` finished games from the spool, NEWEST FIRST.
 
     Newest-first keeps training data fresh when workers outproduce the trainer
     (the old mtime-ascending order trained on the oldest backlog). Games whose
     weight version is below ``min_weight_version`` are skipped entirely (never
     read, never claimed) - they are too many policy versions stale to train on.
-    Each claimed file is read + validated fully, THEN moved into
-    ``inbox/processed/``; invalid records are quarantined into ``inbox/rejected/``.
+
+    TRN-005: each validated record is moved to ``inbox/claimed/`` (not
+    ``processed/``) and carries a ``_spool_claim`` filename. The pipeline must
+    persist those claim names in its run state, then call
+    :func:`ack_spool_claims` after the state is durable. A crash before that
+    leaves the claims recoverable via :func:`recover_spool_claims`. Invalid
+    records are quarantined into ``inbox/rejected/``.
     """
     inbox = Path(spool_dir) / INBOX_DIRNAME
-    processed = inbox / PROCESSED_DIRNAME
+    claimed = inbox / CLAIMED_DIRNAME
     rejected = inbox / REJECTED_DIRNAME
-    for d in (inbox, processed, rejected):
+    for d in (inbox, claimed, rejected):
         d.mkdir(parents=True, exist_ok=True)
 
     games: list[dict[str, Any]] = []
@@ -540,8 +636,13 @@ def collect_from_spool(
                 with contextlib.suppress(OSError):
                     os.replace(path, rejected / path.name)
                 continue
+            try:
+                os.replace(path, claimed / path.name)
+            except OSError as exc:
+                log.warning("[RUST-SPOOL] could not claim %s: %s", path.name, exc)
+                continue
+            record[CLAIM_KEY] = path.name
             games.append(record)
-            os.replace(path, processed / path.name)
     return games
 
 # --- model pointer store (weight versioning + hot-reload) --------------------

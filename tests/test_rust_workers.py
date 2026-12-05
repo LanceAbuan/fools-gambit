@@ -33,6 +33,8 @@ from training.rust_workers import (
     ModelPointerError,
     ModelWatcher,
     RecordError,
+    ack_spool_claims,
+    claim_names,
     collect_from_spool,
     export_model_to_onnx,
     game_record_from_rust,
@@ -40,6 +42,7 @@ from training.rust_workers import (
     read_model_pointer,
     record_to_buffer_examples,
     record_to_selfplay_result,
+    recover_spool_claims,
     write_game_record,
     write_model_pointer,
 )
@@ -286,15 +289,42 @@ def test_collect_claims_and_quarantines(tmp_path):
     games = collect_from_spool(tmp_path, want=2, timeout_s=2.0, poll_s=0.05)
     assert len(games) == 2
     assert {g["weight_version"] for g in games} == {1, 2}
-    # the two good games are claimed; the malformed file is left for the
-    # next drain pass (quarantine is lazy - the drain stops at `want`)
+    # TRN-005: good games are claimed, not yet processed; acknowledgement is
+    # a separate step after durable state.
     assert not list((tmp_path / "inbox").glob("game-w0-*.jsonl")), "good games claimed"
+    claimed = list((tmp_path / "inbox" / "claimed").glob("game-*.jsonl"))
+    assert len(claimed) == 2
+    assert not list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))
+
+    names = claim_names(games)
+    assert len(names) == 2
+    assert ack_spool_claims(tmp_path, names) == 2
     processed = list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))
     assert len(processed) == 2
+
     # a second drain quarantines the bad file and returns nothing
     assert collect_from_spool(tmp_path, want=1, timeout_s=0.2, poll_s=0.05) == []
     rejected = list((tmp_path / "inbox" / "rejected").glob("game-*.jsonl"))
     assert len(rejected) == 1
+
+
+def test_claim_recovery_requeues_uncommitted_and_commits_named(tmp_path):
+    write_game_record(tmp_path, _fake_record(weight_version=1))
+    time.sleep(0.02)
+    write_game_record(tmp_path, _fake_record(weight_version=2))
+    games = collect_from_spool(tmp_path, want=2, timeout_s=2.0, poll_s=0.05)
+    names = claim_names(games)
+
+    # Simulate a crash: only the first claim made it into durable state.
+    requeued, committed = recover_spool_claims(tmp_path, committed_names=[names[0]])
+    assert (requeued, committed) == (1, 1)
+    assert len(list((tmp_path / "inbox").glob("game-*.jsonl"))) == 1
+    assert len(list((tmp_path / "inbox" / "processed").glob("game-*.jsonl"))) == 1
+
+    # The re-queued game is claimable again; the committed one is not.
+    again = collect_from_spool(tmp_path, want=1, timeout_s=0.2, poll_s=0.05)
+    assert len(again) == 1
+    assert again[0]["_spool_claim"] != names[0]
 
 
 def test_collect_timeout_returns_shortfall(tmp_path):
@@ -307,7 +337,9 @@ def test_buffer_examples_match_python_schema(tmp_path):
     """The drained payload is the pipeline buffer.add contract, key-for-key."""
     record = read_game_record(write_game_record(tmp_path, _fake_record()))
     examples = record_to_buffer_examples(record)
-    assert all(set(ex) == {"board_tensor", "policy", "value"} for ex in examples)
+    assert all(
+        set(ex) == {"board_tensor", "policy", "value", "policy_mask"} for ex in examples
+    )
     assert all(ex["board_tensor"].shape == (104, 8, 8) for ex in examples)
     assert all(ex["policy"].shape == (4672,) for ex in examples)
 
