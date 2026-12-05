@@ -93,43 +93,80 @@ supported `uv` path.
 
 ## Running locally
 
-The owner may keep all services stopped during development. When runtime
-verification is authorized:
+```bash
+# API with reload on http://127.0.0.1:8000
+uv run python scripts/serve.py --reload
+
+# In a second terminal: Svelte/Vite dev server on http://127.0.0.1:5173
+cd web
+npm run dev
+```
+
+For a single-origin production-style run, build the client first
+(`npm --prefix web run build`), then:
 
 ```bash
 # API + built Svelte client on http://127.0.0.1:8000
 uv run python scripts/serve.py
+```
 
-# Or use the Windows launcher (loopback by default; --lan is explicit)
-scripts\launch_web.cmd
+On Windows, `scripts\launch_web.cmd` provides the same single-origin launcher.
+It binds `127.0.0.1` unless `--lan` is passed explicitly. The trainer, fleet,
+and feeder launchers are tied to `runs\scratch\second-light-v2`; they create
+`data/` and `runs/`, check their required paths, and write logs under `data/`.
 
+```bash
 # Training (example profile; see scripts/train.py --help)
 uv run python scripts/train.py --profile night-v2 --regime scratch --run-id my-run
 ```
-
-The launcher preflights the virtual environment, model artifacts, and
-`web/dist`. It does not silently expose the server on all interfaces.
 
 ## Configuration
 
 The process environment is authoritative; `.env` is not auto-loaded.
 See `.env.example` for the full reference.
 
-| Variable | Purpose |
-|----------|---------|
-| `FSG_DB` | SQLite path |
-| `FSG_ADMIN_TOKEN` | Admin token for protected control routes |
-| `FSG_ORIGINS` | Allowed browser origins |
-| `FSG_STOCKFISH` | Stockfish binary for the web/API opponent |
-| `FSG_GAME_TTL_MIN` | Idle game TTL |
-| `FSG_RATE_CAPACITY` / `FSG_RATE_REFILL` | HTTP token-bucket settings |
-| `GAMBIT_CORE_FASTPATH` | Enable the Rust board fast path |
-| `GAMBIT_ORT_CUDA` | `0` forces CPU ORT; default tries CUDA |
-| `GAMBIT_ORT_INTRA_THREADS` | ORT compute threads per worker |
-| `ORT_DYLIB_PATH` | Explicit ONNX Runtime shared library |
-| `HF_TOKEN` | Optional Hugging Face publishing credential |
-| `CUDA_VISIBLE_DEVICES` | GPU selection |
-| `STOCKFISH_PATH` | Stockfish path for training/CLI helpers |
+#### FastAPI / web server
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `FSG_DB` | `data/gambit.db` | SQLite archive path |
+| `FSG_ADMIN_TOKEN` | empty | Admin token; empty disables protected control routes (503) |
+| `FSG_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated CORS origins |
+| `FSG_METRICS` | `data/metrics.json` | Trainer metrics snapshot |
+| `FSG_CHECKPOINTS` | `data/checkpoints` | Checkpoint listing directory |
+| `FSG_RUNS` | `runs` | Run-lineage root used by the model server |
+| `FSG_TRAIN_LOG` | `data/train_log.jsonl` | Training journal |
+| `FSG_ARENA_LEDGER` | `data/arena.jsonl` | Arena result ledger |
+| `FSG_WEB_DIST` | `web/dist` | Built Svelte client directory |
+| `FSG_GAME_TTL_MIN` | `30` | Idle-game timeout in minutes |
+| `FSG_RATE_CAPACITY` | `20` | Per-IP POST burst capacity |
+| `FSG_RATE_REFILL` | `2.0` | Per-IP POST refill per second |
+| `FSG_STOCKFISH` | auto-detect | Web Stockfish binary; then `tools/`, then `PATH` |
+
+#### Training / Stockfish / Hugging Face
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `STOCKFISH_PATH` | auto-detect | Training/CLI Stockfish binary; then `tools/`, then `PATH` |
+| `HF_TOKEN` | empty | Hugging Face token; empty skips checkpoint uploads |
+| `HF_REPO` | `LanceAbuan/chess-alpha-zero` | Legacy `training.trainer` repo; v2 uses per-regime repos |
+| `MODEL_DIR` | `/tmp/chess-models` | Legacy `training.trainer` checkpoint directory |
+| `CUDA_VISIBLE_DEVICES` | all visible | GPU selection for PyTorch/training |
+
+#### Rust fast path / ONNX Runtime
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `GAMBIT_CORE_FASTPATH` | off | `1`/`true`/`yes`/`on` enables the Rust hot path; read at import |
+| `GAMBIT_ORT_CUDA` | `1` | `0` forces CPU; any other value tries CUDA first |
+| `GAMBIT_ORT_INTRA_THREADS` | `1` | ONNX Runtime compute threads per worker session |
+| `ORT_DYLIB_PATH` | auto-detect | ONNX Runtime DLL; `launch_fleet.cmd` defaults to the uv venv copy |
+
+#### Svelte / Vite
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `VITE_API_URL` | auto | Build-time API base override; dev targets `127.0.0.1:8000`, production is same-origin |
 
 ## Validation
 
