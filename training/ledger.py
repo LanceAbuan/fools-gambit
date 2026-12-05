@@ -116,7 +116,9 @@ def recompute_elos(
     """Replay the ledger chronologically and return per-checkpoint Elo.
 
     A checkpoint's first appearance starts at `base_elo`; each match applies a
-    symmetric K-factor update from the recorded score rate.
+    symmetric K-factor update from the per-game score residual
+    ``wins + 0.5*draws - games*expected`` (MEAS-002), so match size scales
+    the update rather than only the recorded score rate.
     """
     elos: dict[str, float] = {}
     for entry in entries:
@@ -129,11 +131,11 @@ def recompute_elos(
             continue
         wins = float(entry.get("wins", 0) or 0)
         draws = float(entry.get("draws", 0) or 0)
-        rate = (wins + 0.5 * draws) / games
+        score = wins + 0.5 * draws
         cand_elo = elos.get(candidate, base_elo)
         opp_elo = elos.get(opponent, base_elo)
         expected = 1.0 / (1.0 + 10.0 ** ((opp_elo - cand_elo) / 400.0))
-        delta = k_factor * (rate - expected)
+        delta = k_factor * (score - games * expected)
         elos[candidate] = cand_elo + delta
         elos[opponent] = opp_elo - delta
     return elos

@@ -154,8 +154,8 @@ class TestEloUpdate:
     def test_beating_a_equal_opponent_gains_elo(self):
         match = MatchResult("cand", "champ", games=10, wins=10, draws=0, losses=0)
         cand, champ = update_elo(800.0, 800.0, match, k_factor=32.0)
-        assert cand == 816.0
-        assert champ == 784.0
+        assert cand == 960.0  # 800 + 32 * (10 - 10*0.5)
+        assert champ == 640.0
         assert (cand - 800.0) == (800.0 - champ)  # symmetric transfer
 
     def test_losing_drops_elo(self):
@@ -169,6 +169,18 @@ class TestEloUpdate:
         assert abs(cand - 800.0) < 1e-9
         assert abs(champ - 800.0) < 1e-9
 
+    def test_match_size_scales_the_update(self):
+        """MEAS-002: 1-0 and 64-0 share a score rate but not a delta."""
+        one_game = MatchResult("cand", "champ", games=1, wins=1, draws=0, losses=0)
+        shutout = MatchResult("cand", "champ", games=64, wins=64, draws=0, losses=0)
+        one_cand, one_champ = update_elo(800.0, 800.0, one_game, k_factor=32.0)
+        many_cand, many_champ = update_elo(800.0, 800.0, shutout, k_factor=32.0)
+        assert one_cand - 800.0 == 16.0
+        assert many_cand - 800.0 == 1024.0
+        assert many_cand - 800.0 == 64.0 * (one_cand - 800.0)
+        assert one_champ == 800.0 - (one_cand - 800.0)
+        assert many_champ == 800.0 - (many_cand - 800.0)
+
     def test_empty_match_no_change(self):
         match = MatchResult("cand", "champ", games=0, wins=0, draws=0, losses=0)
         assert update_elo(800.0, 900.0, match, 32.0) == (800.0, 900.0)
@@ -178,7 +190,7 @@ class TestEloUpdate:
         match = MatchResult("cand", "champ", games=10, wins=0, draws=0, losses=10)
         cand, _champ = update_elo(800.0, 1200.0, match, k_factor=32.0)
         expected = 1.0 / (1.0 + 10.0 ** (400.0 / 400.0))
-        assert abs((cand - 800.0) - 32.0 * (0.0 - expected)) < 1e-9
+        assert abs((cand - 800.0) - 32.0 * (0.0 - 10.0 * expected)) < 1e-9
 
 
 def test_gate_rust_backend_completes():
