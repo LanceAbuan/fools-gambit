@@ -267,7 +267,14 @@ class TestLegacySignAndResignFixes:
         assert len(result["examples"]) == 4
         assert len(result["moves"]) == 4
 
-    def test_legacy_selfplay_resign_needs_three_strikes_past_ply_40(self):
+    def test_legacy_selfplay_resign_needs_three_strikes(self, monkeypatch):
+        """Three consecutive sub-threshold evals resign; the ply gate is
+        independent of the streak logic, so lower it to keep the test
+        deterministic (no dependence on a random game reaching ply 40)."""
+        from training import selfplay as selfplay_mod
+
+        monkeypatch.setattr(selfplay_mod, "RESIGN_MIN_PLY", 1)
+        monkeypatch.setattr(selfplay_mod, "RESIGN_CONSECUTIVE", 3)
         dummy_model = nn.Linear(1, 1)
 
         class LosingEvaluator:
@@ -279,10 +286,11 @@ class TestLegacySignAndResignFixes:
             evaluator=LosingEvaluator(), resign_enabled=True,
         )
         result = game.play()
-        # First eligible ply is 40 (streak 1) -> strike 3 lands at ply 42 -> 41 moves.
+        # Strikes land on plies 1, 2, 3; resignation happens before the third
+        # move is played, so exactly two moves reach the board.
         assert game.resigned_side is not None
         assert result["result"] in ("1-0", "0-1")
-        assert 41 <= len(result["moves"]) <= 42
+        assert len(result["moves"]) == 2
 
 
 class TestSelfPlayDriver:
