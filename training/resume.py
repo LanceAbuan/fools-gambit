@@ -75,6 +75,9 @@ class RunState:
     # state files written before U9 (restore falls back to the ledger
     # replay, then the default prior — never a crash).
     champion_glicko: dict[str, float] | None = None
+    # TRN-006: EMA shadow tensors paired with this exact model/optimizer state.
+    # None on state files written before EMA pairing (or when EMA is disabled).
+    ema_state: dict[str, torch.Tensor] | None = None
 
 
 def profile_signature(profile: object) -> dict[str, object]:
@@ -289,13 +292,16 @@ def save_run_state(
     champion_elo: float,
     profile: object,
     champion_glicko: dict[str, float] | None = None,
+    ema_state: dict[str, torch.Tensor] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
     Buffer tensors go in as an fp16 npz blob (see _BUFFER_FP16): the pickled
     per-example list this replaced cost ~26 KB/example and made night-profile
     state files multi-GB. The blob also carries the per-row policy mask
-    (TRN-006), so PCR value-only rows stay masked after a restart. Older state
+    (TRN-006), so PCR value-only rows stay masked after a restart. `ema_state`
+    (TRN-006) pairs the EMA shadow with this exact model/optimizer generation;
+    it is None when EMA is disabled or the state predates pairing. Older state
     files are pruned to the newest STATE_FILES_TO_KEEP. `champion_glicko` (U9)
     is additive: state files from before it existed simply lack the key, and
     restore reads it with a default so a crash-restart across the upgrade
@@ -333,6 +339,7 @@ def save_run_state(
         "champion_tag": champion_tag,
         "champion_elo": champion_elo,
         "champion_glicko": champion_glicko,
+        "ema_state": ema_state,
         "profile_signature": profile_signature(profile),
         "regime": paths.regime,
         "run_id": paths.run_id,
@@ -442,6 +449,7 @@ def restore_run_state(
         champion_elo=float(state.get("champion_elo", 800.0)),  # type: ignore[arg-type]
         profile_signature=dict(state.get("profile_signature", {})),  # type: ignore[arg-type]
         champion_glicko=state.get("champion_glicko") if isinstance(state.get("champion_glicko"), dict) else None,
+        ema_state=state.get("ema_state") if isinstance(state.get("ema_state"), dict) else None,
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",

@@ -165,14 +165,42 @@ class TestRunStateRoundtrip:
             load_latest_run_state(paths)
 
 
-class TestPolicyMaskPersistence:
-    """TRN-006: PCR value-only rows must stay masked across a crash/restart.
+class TestEmaStatePairing:
+    def test_ema_state_roundtrips_with_run_state(self, tmp_path):
+        paths = create_run(get_regime("scratch"), "ema-rt", base_dir=tmp_path)
+        model = GambitNet(MODEL_TINY)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        buffer = TrainingBuffer(max_size=10)
+        ema_state = {"weight": torch.tensor([1.0, 2.0, 3.0])}
+        save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+            steps=1,
+            games_played=1,
+            champion_tag=None,
+            champion_elo=800.0,
+            profile=tiny_profile(),
+            ema_state=ema_state,
+        )
+        loaded = load_latest_run_state(paths)
+        assert loaded is not None
+        restored = restore_run_state(
+            loaded,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(1),
+        )
+        assert restored.ema_state is not None
+        assert torch.equal(restored.ema_state["weight"], ema_state["weight"])
 
-    The live buffer carries `policy_mask` per row (pipeline.py); the npz blob
-    used to drop it, so every restored row defaulted back to 1.0 in
-    `TrainingBuffer.sample` and silently re-enabled policy training on the
-    all-zero PCR policies.
-    """
+
+class TestPolicyMaskPersistence:
+    """TRN-006: PCR value-only rows must stay masked across a crash/restart."""
 
     @staticmethod
     def _examples() -> list[dict[str, object]]:
@@ -196,7 +224,6 @@ class TestPolicyMaskPersistence:
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
         buffer = TrainingBuffer(max_size=100)
         buffer.add(self._examples())
-
         save_run_state(
             paths,
             iterations_completed=1,
@@ -220,9 +247,7 @@ class TestPolicyMaskPersistence:
             buffer=buffer,
             play_rng=np.random.default_rng(999),
         )
-
         assert [ex["policy_mask"] for ex in buffer.buffer] == [0.0, 1.0]
-        # The training-facing sampler must see the same mask split.
         batch = buffer.sample(2)
         assert batch is not None
         assert sorted(batch[3].tolist()) == [0.0, 1.0]

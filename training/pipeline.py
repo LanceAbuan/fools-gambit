@@ -16,14 +16,18 @@ Profiles are dataclasses — `smoke` finishes in well under two minutes on CPU,
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import math
+import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import torch
@@ -401,6 +405,27 @@ def encoder_version_for(in_channels: int) -> int:
         ) from None
 
 
+def _atomic_write_bytes(path: Path, write_fn: Callable[[BinaryIO], None]) -> None:
+    """Write `path` atomically: sibling temp file, flush+fsync, `os.replace`.
+
+    The previous file at `path` (if any) is untouched until the replace, so a
+    failed write/fsync/replace leaves the last valid artifact in place and the
+    temp file is removed. Callers that need the new artifact to be *readable*
+    (checkpoints) verify it after the replace.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            write_fn(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _save_checkpoint(
     model: GambitNet,
     path: Path,
@@ -410,28 +435,50 @@ def _save_checkpoint(
     step: int,
     games: int,
 ) -> None:
-    torch.save(
-        {
-            "model_state": model.state_dict(),
-            "config": model.config.to_dict(),
-            "tag": tag,
-            "regime": regime,
-            "run_id": run_id,
-            "step": step,
-            "games": games,
-            # WP-B: encoder-layout stamp — derived from the model's input
-            # plane count (29 -> v1, 104 -> v2) so loaders can branch without
-            # guessing (WP-D warm-start reads this).
-            "in_channels": int(model.config.in_channels),
-            "encoder_version": encoder_version_for(model.config.in_channels),
-            # WP-C: value-head layout stamp ("scalar" | "wdl") — the loader
-            # rebuilds the matching head from the checkpoint's config dict.
-            "value_head": model.config.value_head,
-            "ts": time.time(),
-        },
-        path,
-    )
-    log.info("[CKPT] saved %s", path)
+    """Write a checkpoint atomically, then prove it reloads.
+
+    The temp+fsync+replace sequence means a kill mid-write can never leave a
+    truncated file at the final checkpoint path. Reload verification runs
+    BEFORE this function returns, and `_save_champion` is only called after a
+    successful return, so a bad artifact can never become the published
+    champion (the previous champion.json and its Elo lineage survive).
+    """
+    resolved = Path(path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state": model.state_dict(),
+        "config": model.config.to_dict(),
+        "tag": tag,
+        "regime": regime,
+        "run_id": run_id,
+        "step": step,
+        "games": games,
+        # WP-B: encoder-layout stamp - derived from the model input planes
+        # (29 -> v1, 104 -> v2) so loaders can branch without guessing
+        # (WP-D warm-start reads this).
+        "in_channels": int(model.config.in_channels),
+        "encoder_version": encoder_version_for(model.config.in_channels),
+        # WP-C: value-head layout stamp (scalar or wdl) - the loader
+        # rebuilds the matching head from the checkpoint config dict.
+        "value_head": model.config.value_head,
+        "ts": time.time(),
+    }
+    _atomic_write_bytes(resolved, lambda fh: torch.save(payload, fh))
+    # Reload verification: a checkpoint that cannot be read back must never be
+    # published. fork_rng keeps the random init of the verification model from
+    # perturbing the training RNG stream.
+    try:
+        data = torch.load(resolved, map_location="cpu", weights_only=False)
+        config = ModelConfig.from_dict(data["config"])
+        with torch.random.fork_rng(devices=[]):
+            reloaded = GambitNet(config)
+            reloaded.load_state_dict(data["model_state"])
+    except Exception:
+        with contextlib.suppress(OSError):
+            resolved.unlink()
+        log.exception("[CKPT] %s failed reload verification; removed", resolved)
+        raise
+    log.info("[CKPT] saved %s", resolved)
 
 
 def _load_champion(
@@ -658,17 +705,7 @@ def run_training(
         )
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
-    # WP4: EMA shadow (created empty; state restored from the resume sidecar).
-    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
     tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
-    if ema is not None:
-        sidecars = sorted(paths.state.glob("ema-*.pt"))
-        if sidecars:
-            try:
-                ema.load_state_dict(torch.load(sidecars[-1], map_location="cpu", weights_only=True))
-                log.info("[EMA] restored %s", sidecars[-1].name)
-            except Exception as exc:  # noqa: BLE001 - sidecar must not kill the run
-                log.warning("[EMA] sidecar restore failed: %s", exc)
     buffer: TrainingBuffer = TrainingBuffer(max_size=profile.buffer_size)
     # WP-B: encoder-layout stamp for every journal record this run writes.
     encoder_version = encoder_version_for(model.config.in_channels)
@@ -722,6 +759,21 @@ def run_training(
             _apply_init_checkpoint(model, Path(init_checkpoint))
         else:
             _apply_warmstart(model, regime, Path(base_dir))
+
+    # WP4 / TRN-006: construct EMA AFTER model restoration so the shadow is
+    # paired with the exact resumed weights. The state payload carries the EMA
+    # tensors; the old unpaired `ema-*.pt` sidecars are no longer consulted.
+    ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
+    if ema is not None:
+        saved_ema = state.get("ema_state") if state is not None else None
+        if isinstance(saved_ema, dict):
+            ema.load_state_dict(saved_ema)
+            log.info("[EMA] restored paired shadow from run state")
+        elif state is not None:
+            log.warning(
+                "[EMA] resumed state has no paired EMA payload; "
+                "rebuilding the shadow from restored weights"
+            )
 
     # --- reigning champion (regime-level pointer, §5.1) ---------------------
     # A resumed run first tries ITS OWN checkpoint for the restored champion
@@ -1233,6 +1285,7 @@ def run_training(
                         champion_glicko=(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
+                        ema_state=ema.state_dict() if ema is not None else None,
                     )
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
@@ -1249,12 +1302,6 @@ def run_training(
                 ckpt_path, tag, regime.name, resolved_run_id, summary.steps, summary.games_played,
             )
             summary.checkpoints.append(tag)
-            if ema is not None:
-                ema_dir = paths.state
-                torch.save(ema.state_dict(), ema_dir / f"ema-{summary.steps:06d}.pt")
-                old_emas = sorted(ema_dir.glob("ema-*.pt"))[:-2]
-                for stale in old_emas:
-                    stale.unlink(missing_ok=True)
 
             # F-5 (audit): each checkpoint is a FRESH candidate with no rating
             # history. base_elo is only the provisional rating inside the Elo
@@ -1556,6 +1603,7 @@ def run_training(
                 champion_elo=champion_elo,
                 profile=profile,
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
+                ema_state=ema.state_dict() if ema is not None else None,
             )
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
@@ -1644,17 +1692,17 @@ def _save_champion(
             "same resolved checkpoint object"
         )
     champion_file.parent.mkdir(parents=True, exist_ok=True)
-    champion_file.write_text(
-        json.dumps(
-            {
-                "tag": tag,
-                "checkpoint_path": str(checkpoint_path),
-                "elo": elo,
-                "glicko": glicko.to_dict() if glicko is not None else None,
-                "run_id": run_id,
-                "model_config": model.config.to_dict(),
-                "updated_at": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload = json.dumps(
+        {
+            "tag": tag,
+            "checkpoint_path": str(checkpoint_path),
+            "elo": elo,
+            "glicko": glicko.to_dict() if glicko is not None else None,
+            "run_id": run_id,
+            "model_config": model.config.to_dict(),
+            "updated_at": time.time(),
+        }
+    ).encode("utf-8")
+    # Same atomic protocol as checkpoints: a torn champion.json must never
+    # replace the last valid pointer (and its Elo lineage) on disk.
+    _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))
