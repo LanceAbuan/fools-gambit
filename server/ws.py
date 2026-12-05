@@ -279,6 +279,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if not _TOPIC.match(topic):
                 await _reject(ws, f"invalid topic {topic!r}")
                 continue
+            if topic.startswith("game:"):
+                gid = topic.split(":", 1)[1]
+                try:
+                    session = engine.get_session(gid)
+                except engine.NotFound:
+                    await _reject(ws, f"unknown game {topic}")
+                    continue
+                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
+                if not engine.verify_play_token(session, token):
+                    await _reject(ws, "invalid play token")
+                    continue
             if topic == "train":
                 # FS-6b: advance the journal cursor BEFORE this connection
                 # counts as subscribed (sync — no await between seek and
@@ -293,11 +304,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             await hub.subscribe(topic, ws)
             joined.add(topic)
             if topic.startswith("game:"):
-                try:
-                    session = engine.get_session(topic.split(":", 1)[1])
-                except engine.NotFound:
-                    await _reject(ws, f"unknown game {topic}")
-                    continue
                 await hub.send_to(ws, topic, "state", session.snapshot())
             elif topic == "train":
                 # File scans (metrics file + ledger replay + journal tail

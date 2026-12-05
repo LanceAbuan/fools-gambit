@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS games (
   status TEXT NOT NULL,
   winner TEXT,
   reason TEXT,
-  pgn TEXT
+  pgn TEXT,
+  play_token_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS moves (
   game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
@@ -114,8 +115,8 @@ def persist_session(session: Any) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO games"
             " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-            " status, winner, reason, pgn)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " status, winner, reason, pgn, play_token_hash)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 session.id,
                 session.kind,
@@ -128,6 +129,7 @@ def persist_session(session: Any) -> None:
                 session.winner,
                 session.reason,
                 session.pgn if session.status == "finished" else None,
+                session.play_token_hash,
             ),
         )
         conn.execute("DELETE FROM moves WHERE game_id = ?", (session.id,))
@@ -232,6 +234,11 @@ def migrate() -> None:
         if "strength" not in columns:
             conn.execute("ALTER TABLE games ADD COLUMN strength TEXT NOT NULL DEFAULT 'curious'")
             log.info("db migration: games.strength column added (existing rows -> 'curious')")
+        if "play_token_hash" not in columns:
+            # Legacy rows keep NULL and remain mutable for backward
+            # compatibility; every newly created game writes a hash.
+            conn.execute("ALTER TABLE games ADD COLUMN play_token_hash TEXT")
+            log.info("db migration: games.play_token_hash column added (legacy rows -> NULL)")
         _migrate_arena_nullability(conn)
 
     tx(_op)
@@ -316,7 +323,8 @@ def downgrade_arena() -> None:
 RestoreSource = tuple[dict[str, Any], list[str]]  # (games row, ordered UCIs)
 
 _GAME_COLUMNS = (
-    "id, kind, created_at, updated_at, orientation, opponent, strength, status, winner, reason"
+    "id, kind, created_at, updated_at, orientation, opponent, strength, status, winner, reason,"
+    " play_token_hash"
 )
 
 

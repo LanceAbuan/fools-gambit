@@ -163,12 +163,18 @@ def test_restart_cycle_restores_state_lobby_ws_and_continuation(
     """Moves persist -> full restart -> identical state, lobby entry, WS resubscribe,
     persisted strength, and the game accepts further moves."""
     with _boot(tmp_path, monkeypatch, "cycle.db") as client:
-        gid = client.post(
+        created = client.post(
             "/api/play/new", json={"color": "white", "opponent": "fool", "strength": "enlightened"}
-        ).json()["game_id"]
+        ).json()
+        gid = created["game_id"]
+        token = created["play_token"]
         empty_gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
         for frm, to in (("e2", "e4"), ("d2", "d4")):
-            assert client.post(f"/api/play/{gid}/move", json={"from": frm, "to": to}).status_code == 200
+            assert client.post(
+                f"/api/play/{gid}/move",
+                json={"from": frm, "to": to},
+                headers={"X-Play-Token": token},
+            ).status_code == 200
         before = client.get(f"/api/play/{gid}").json()
         empty_before = client.get(f"/api/play/{empty_gid}").json()
         assert empty_before["moves"] == []  # zero-move game also hits the DB
@@ -192,14 +198,25 @@ def test_restart_cycle_restores_state_lobby_ws_and_continuation(
 
         # WS game:{gid} resubscribes with the restored state snapshot
         with client.websocket_connect("/ws") as ws:
-            ws.send_json({"seq": 1, "type": "subscribe", "topic": f"game:{gid}"})
+            ws.send_json(
+                {
+                    "seq": 1,
+                    "type": "subscribe",
+                    "topic": f"game:{gid}",
+                    "token": token,
+                }
+            )
             snap = ws.receive_json()
         assert snap["type"] == "state"
         assert snap["payload"]["game_id"] == gid
         assert snap["payload"]["fen"] == before["fen"]
 
         # play continues on the rehydrated session
-        assert client.post(f"/api/play/{gid}/move", json={"from": "a2", "to": "a3"}).status_code == 200
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "a2", "to": "a3"},
+            headers={"X-Play-Token": token},
+        ).status_code == 200
 
 
 def test_reaper_still_reaps_rehydrated_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -315,9 +332,15 @@ def test_finished_game_restores_lazily_with_result_state(tmp_path: Path, monkeyp
     """Finished games are not boot-rehydrated (memory stays bounded by real play)
     but rebuild on first access with their stored result state."""
     with _boot(tmp_path, monkeypatch, "finished.db") as client:
-        gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
-        client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
-        client.post(f"/api/play/{gid}/resign")
+        created = client.post("/api/play/new", json={"color": "white"}).json()
+        gid = created["game_id"]
+        token = created["play_token"]
+        client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "e2", "to": "e4"},
+            headers={"X-Play-Token": token},
+        )
+        client.post(f"/api/play/{gid}/resign", headers={"X-Play-Token": token})
 
     with _boot(tmp_path, monkeypatch, "finished.db") as client:
         assert engine.all_sessions() == []  # not restored at boot
@@ -325,8 +348,14 @@ def test_finished_game_restores_lazily_with_result_state(tmp_path: Path, monkeyp
         assert len(engine.all_sessions()) == 1
         assert snap["status"] == "finished"
         assert snap["winner"] == "black"
-        assert client.post(f"/api/play/{gid}/move", json={"from": "a2", "to": "a3"}).status_code == 409
-        assert client.post(f"/api/play/{gid}/resign").status_code == 409
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "a2", "to": "a3"},
+            headers={"X-Play-Token": token},
+        ).status_code == 409
+        assert client.post(
+            f"/api/play/{gid}/resign", headers={"X-Play-Token": token}
+        ).status_code == 409
         # PGN now round-trips the real result post-restart (memory fallback used '*')
         pgn = client.get(f"/api/games/{gid}/pgn").text
         assert "1. e4" in pgn
@@ -341,14 +370,20 @@ def test_unknown_game_still_404s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_rehydrated_session_reports_oriented_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """A Black game restores the opener so the human is back on turn."""
     with _boot(tmp_path, monkeypatch, "black.db") as client:
-        gid = client.post("/api/play/new", json={"color": "black"}).json()["game_id"]
+        created = client.post("/api/play/new", json={"color": "black"}).json()
+        gid = created["game_id"]
+        token = created["play_token"]
         before = client.get(f"/api/play/{gid}").json()
         assert len(before["moves"]) == 1
     with _boot(tmp_path, monkeypatch, "black.db") as client:
         after = client.get(f"/api/play/{gid}").json()
         assert after == before
         # the human's first move is accepted (it is Black's turn, not a stranded position)
-        assert client.post(f"/api/play/{gid}/move", json={"from": "e7", "to": "e5"}).status_code == 200
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "e7", "to": "e5"},
+            headers={"X-Play-Token": token},
+        ).status_code == 200
 
 
 def test_restore_helpers_reject_bad_payloads() -> None:

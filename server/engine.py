@@ -12,8 +12,10 @@ session's asyncio lock; the blocking opponent search runs inside
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
+import secrets
 import threading
 import time
 import uuid
@@ -33,6 +35,30 @@ DEFAULT_STRENGTH = "curious"  # fallback for legacy rows predating games.strengt
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
+
+
+def new_play_token() -> str:
+    """High-entropy capability token for one game's mutations."""
+    return secrets.token_urlsafe(24)
+
+
+def hash_play_token(token: str) -> str:
+    """Stable SHA-256 digest stored server-side (the raw token is never stored)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_play_token(session: Session, token: str | None) -> bool:
+    """Constant-time capability check.
+
+    Rows written before capability tokens have ``play_token_hash IS NULL``.
+    They remain mutable for backward compatibility; every newly created game
+    has a hash and requires the token.
+    """
+    if session.play_token_hash is None:
+        return True
+    if not token:
+        return False
+    return secrets.compare_digest(hash_play_token(token), session.play_token_hash)
 
 
 class GameError(Exception):
@@ -79,6 +105,11 @@ class Session:
     last_activity: float = field(default_factory=time.time)  # TTL-reaper clock (FS-9)
     sf: chess.engine.SimpleEngine | None = field(default=None, repr=False, compare=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    # Capability token: the raw value exists only in memory for newly created
+    # games; SQLite stores only its SHA-256 hash. Restored sessions have the
+    # hash but not the raw token.
+    play_token: str | None = field(default=None, repr=False, compare=False)
+    play_token_hash: str | None = None
 
     @property
     def human_color(self) -> chess.Color:
@@ -252,12 +283,15 @@ def create_game(color: str, opponent: str, strength: str = "curious") -> Session
     if opponent == "nn" and not model_server.available():
         raise EngineUnavailable("no trained model yet - run scripts/train.py")
     orientation = color if color != "random" else random.choice(["white", "black"])
+    token = new_play_token()
     session = Session(
         id=uuid.uuid4().hex[:12],
         kind="play",
         orientation=orientation,
         opponent=opponent,
         strength=strength,
+        play_token=token,
+        play_token_hash=hash_play_token(token),
     )
     with _lock:
         _sessions[session.id] = session
@@ -504,6 +538,9 @@ def _session_from_row(row: dict[str, Any], ucis: list[str]) -> Session | None:
         reason=reason if finished else None,
         created_at=_parse_iso_ts(row.get("created_at")),
         last_activity=_parse_iso_ts(row.get("updated_at")),
+        play_token_hash=(
+            str(row["play_token_hash"]) if row.get("play_token_hash") else None
+        ),
     )
 
 
