@@ -43,7 +43,13 @@ def main() -> int:
 
     from training.glicko import GlickoRating
     from training.ladder import LadderConfig, MatchResult, decide_promotion, score_rate
-    from training.ledger import ArenaLedger, LedgerEntry, recompute_elos, recompute_glickos
+    from training.ledger import (
+        ArenaLedger,
+        LedgerEntry,
+        MetricsWriter,
+        recompute_elos,
+        recompute_glickos,
+    )
     from training.model import ModelConfig
 
     candidate = pathlib.Path(args.candidate).resolve()
@@ -140,17 +146,15 @@ def main() -> int:
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp.replace(target)
     # 3) Live metrics, so the dashboard stops advertising the old rating.
-    metrics_path = data_dir / "metrics.json"
-    try:
-        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        metrics = {}
-    metrics.update({"elo": payload["elo"], "champion": candidate.stem,
-                    "win_rate": round(score, 4), "updated_at": time.time()})
-    metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    mtmp = metrics_path.with_suffix(".json.tmp")
-    mtmp.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    mtmp.replace(metrics_path)
+    metrics = MetricsWriter(data_dir / "metrics.json")
+    metrics.update(
+        elo=payload["elo"],
+        champion=candidate.stem,
+        win_rate=round(score, 4),
+        run_id=args.run_id,
+        source="manual-promotion",
+        elo_estimator="per-game-v1",
+    )
 
     elos = recompute_elos(ledger.read(), base, 32.0)
     print(f"[promote] champion.json -> {candidate.stem} (elo {payload['elo']}); "
