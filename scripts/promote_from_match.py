@@ -19,6 +19,7 @@ import json
 import pathlib
 import sys
 import time
+from dataclasses import replace
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -40,8 +41,9 @@ def main() -> int:
 
     import torch
 
-    from training.ladder import MatchResult, score_rate, update_elo
-    from training.ledger import ArenaLedger, recompute_elos
+    from training.glicko import GlickoRating
+    from training.ladder import LadderConfig, MatchResult, decide_promotion, score_rate
+    from training.ledger import ArenaLedger, LedgerEntry, recompute_elos, recompute_glickos
     from training.model import ModelConfig
 
     candidate = pathlib.Path(args.candidate).resolve()
@@ -64,25 +66,46 @@ def main() -> int:
     score = score_rate(args.wins, args.draws, args.games)
     print(f"[promote] {match.candidate} vs {match.champion}: score {score:.3f}")
 
-    # Champion's current rating: newest ledger row for it, else base.
+    # Replay the ledger with this match appended so Elo/Glicko come from the
+    # same estimator as automatic gates. The old code used update_elo(champ,
+    # champ, ...) and a literal RD of 60, fabricating both provenance fields.
     data_dir = ROOT / "data"
     ledger = ArenaLedger(data_dir / "arena.jsonl")
     base = 800.0
-    champ_elo = base
-    for row in ledger.read():
-        try:
-            if row.get("checkpoint") == champion.stem and row.get("elo") is not None:
-                champ_elo = float(row["elo"])
-        except (TypeError, ValueError):
-            continue
-
-    cand_elo, _champ_after = update_elo(champ_elo, champ_elo, match, 32.0)
-    promoted = score >= args.min_score
-    print(f"[promote] champion elo {champ_elo:.1f} -> candidate {cand_elo:.1f} "
-          f"({'PROMOTE' if promoted else 'hold'})")
+    existing = ledger.read()
+    entry = LedgerEntry(
+        run_id=args.run_id,
+        regime=args.regime,
+        checkpoint=candidate.stem,
+        opponent=champion.stem,
+        games=args.games,
+        wins=args.wins,
+        draws=args.draws,
+        losses=args.losses,
+        elo=None,
+        kind="gate-manual",
+        promoted=False,
+    )
+    projected = [*existing, entry.to_dict()]
+    pre_elos = recompute_elos(existing, base, 32.0)
+    champ_elo = pre_elos.get(champion.stem, base)
+    elos = recompute_elos(projected, base, 32.0)
+    glickos = recompute_glickos(projected)
+    cand_elo = elos.get(candidate.stem, base)
+    cand_glicko = glickos.get(candidate.stem, GlickoRating())
+    decision = decide_promotion(
+        match,
+        cand_glicko,
+        LadderConfig(promote_win_rate=args.min_score),
+    )
+    promoted = decision.promote
+    print(
+        f"[promote] champion elo {champ_elo:.1f} -> candidate {cand_elo:.1f} "
+        f"({'PROMOTE' if promoted else 'hold'}: {decision.reason})"
+    )
 
     if not promoted:
-        print(f"[promote] {score:.3f} < {args.min_score}: not promoting")
+        print(f"[promote] not promoting ({decision.reason})")
         return 0
     cfg = ModelConfig.from_dict(
         torch.load(candidate, map_location="cpu", weights_only=False)["config"]
@@ -91,7 +114,7 @@ def main() -> int:
         "tag": candidate.stem,
         "checkpoint_path": str(candidate),
         "elo": round(cand_elo, 1),
-        "glicko": {"r": round(champ_elo + 400.0 * (score - 0.5), 1), "rd": 60.0},
+        "glicko": cand_glicko.to_dict(),
         "run_id": args.run_id,
         "model_config": cfg.to_dict(),
         "updated_at": time.time(),
@@ -102,25 +125,14 @@ def main() -> int:
         return 0
 
     # 1) Ledger row (append-only): the audit trail for this promotion.
-    from training.ledger import LedgerEntry
-
-    ledger.append(
-        LedgerEntry(
-            run_id=args.run_id,
-            regime=args.regime,
-            checkpoint=candidate.stem,
-            opponent=champion.stem,
-            games=args.games,
-            wins=args.wins,
-            draws=args.draws,
-            losses=args.losses,
-            elo=cand_elo,
-            glicko_r=payload["glicko"]["r"],
-            glicko_rd=payload["glicko"]["rd"],
-            kind="gate-manual",
-            promoted=True,
-        )
+    entry = replace(
+        entry,
+        elo=cand_elo,
+        glicko_r=cand_glicko.r,
+        glicko_rd=cand_glicko.rd,
+        promoted=True,
     )
+    ledger.append(entry)
     # 2) champion.json (atomic) at the REGIME level, which is what the server scans.
     target = ROOT / "runs" / args.regime / "champion.json"
     tmp = target.with_suffix(".json.tmp")

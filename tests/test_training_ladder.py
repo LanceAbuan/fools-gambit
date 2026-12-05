@@ -7,10 +7,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np
 import pytest
 
+from training.glicko import GlickoRating
 from training.ladder import (
     Arena,
     LadderConfig,
     MatchResult,
+    decide_promotion,
     due_snapshot_minutes,
     score_rate,
     should_promote,
@@ -148,6 +150,27 @@ class TestArena:
         assert LadderConfig().arena.num_simulations == 128
         tiny = LadderConfig(arena=ArenaConfig(num_simulations=2))
         assert tiny.arena.num_simulations == 2
+
+
+class TestPromotionFloors:
+    def test_min_games_floor_holds(self):
+        match = MatchResult("cand", "champ", games=4, wins=4, draws=0, losses=0)
+        cfg = LadderConfig(min_games=10)
+        decision = decide_promotion(match, GlickoRating(), cfg)
+        assert decision.promote is False
+        assert decision.reason == "insufficient_games"
+
+    def test_min_decisive_games_floor_holds(self):
+        match = MatchResult("cand", "champ", games=20, wins=2, draws=16, losses=2)
+        cfg = LadderConfig(min_decisive_games=8)
+        decision = decide_promotion(match, GlickoRating(), cfg)
+        assert decision.promote is False
+        assert decision.reason == "insufficient_decisive_games"
+
+    def test_zero_floors_preserve_legacy_behavior(self):
+        match = MatchResult("cand", "champ", games=2, wins=2, draws=0, losses=0)
+        decision = decide_promotion(match, GlickoRating(rd=100.0), LadderConfig())
+        assert decision.promote is True
 
 
 class TestEloUpdate:
