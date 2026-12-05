@@ -75,7 +75,7 @@ from .selfplay import (
     StreamContext,
 )
 from .tablebase import TablebaseCorrector
-from .trainer import TrainingBuffer, wdl_targets
+from .trainer import TrainingBuffer, wdl_targets, wdl_value_loss
 
 log = logging.getLogger(__name__)
 # Cached frozen eval-set tensors; scoring reloads only when the path changes.
@@ -991,12 +991,11 @@ def run_training(
                 per_row_policy = -(policies * log_probs).sum(dim=-1)
                 policy_loss = (per_row_policy * masks).sum() / masks.sum().clamp(min=1.0)
                 if profile.model.value_head == "wdl":
-                    # WP-C: cross-entropy on the one-hot game result (W/D/L
-                    # from the mover's perspective); the MSE term is dropped
-                    # for this head (policy CE + value CE + nothing else).
-                    value_loss = torch.nn.functional.cross_entropy(
-                        pred_value, wdl_targets(values)
-                    )
+                    # TRN-001: soft cross-entropy on W/D/L distributions from
+                    # the mover's perspective. Exact terminal results remain
+                    # one-hot while continuous values keep their expected
+                    # score; the MSE term is dropped for this head.
+                    value_loss = wdl_value_loss(pred_value, values)
                 else:
                     value_loss = torch.nn.functional.mse_loss(pred_value, values)
                 loss = policy_loss + value_loss
