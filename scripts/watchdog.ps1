@@ -194,9 +194,16 @@ if (Test-Path $fleetLauncher) {
 }
 # Consume supervisor alerts. ALERT_FLEET means a slot exhausted its restart
 # budget; surface it once, clear it, and require operator attention.
-$alertRoot = Join-Path $Root 'runs'
-if (Test-Path $alertRoot) {
-    Get-ChildItem -Path $alertRoot -Filter 'ALERT_FLEET' -Recurse -ErrorAction SilentlyContinue |
+# Alerts live beside the regime dir (parent of <run>/spool), or in data/.
+# Use bounded wildcard paths rather than recursing through millions of spool
+# files on a large run.
+$alertPaths = @(
+    (Join-Path $Root 'runs\*\ALERT_FLEET'),
+    (Join-Path $Root 'data\ALERT_FLEET')
+)
+$alertFiles = Get-ChildItem -Path $alertPaths -File -ErrorAction SilentlyContinue
+if ($alertFiles) {
+    $alertFiles |
         ForEach-Object {
             $content = [string](Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue)
             Write-Log ("ALERT_FLEET consumed: {0}" -f ($content.Trim()))
