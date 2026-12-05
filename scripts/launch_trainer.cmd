@@ -33,6 +33,9 @@ if not exist "%ROOT%\scripts\train.py" (
 )
 
 set "PYTHONPATH=%ROOT%"
+REM A new process must not inherit the previous run's terminal heartbeat:
+REM the watchdog uses it to distinguish "completed" from "failed to start".
+if exist "%ROOT%\data\trainer_heartbeat.json" del /q "%ROOT%\data\trainer_heartbeat.json"
 "%PYTHON%" "%ROOT%\scripts\train.py" ^
   --profile night-v2 --regime scratch ^
   --run-id second-light-v2 --resume second-light-v2 ^
