@@ -382,8 +382,10 @@ class Hub:
         The hub is process-global, so without this an app instance that ends
         with a live subscription leaks it into the next instance (tests, or an
         embedded server restart): telemetry would keep broadcasting to a dead
-        socket and idle checks would never see zero subscribers.
+        socket and idle checks would never see zero subscribers. Connection
+        admission counters are reset for the same reason.
         """
+        global _connections_total
         async with self._lock:
             subscribers = [
                 sub for connections in self._subs.values() for sub in connections.values()
@@ -392,6 +394,9 @@ class Hub:
         for sub in subscribers:
             if sub.task is not None:
                 sub.task.cancel()
+        with _conn_lock:
+            _connections_total = 0
+            _connections_by_ip.clear()
 
 
 hub = Hub()
