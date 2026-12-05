@@ -41,6 +41,18 @@ def test_invalid_topic_rejected(client):
         assert msg["type"] == "error"
 
 
+def test_malformed_json_rejected_without_traceback(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text('{"seq": 1, "type": "subscribe"')
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["payload"]["message"] == "malformed JSON"
+
+        # The bad frame is rejected in place; the same socket remains usable.
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "lobby"
+
+
 def test_train_topic_sends_metrics(client):
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
