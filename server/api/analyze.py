@@ -13,10 +13,13 @@ Successful payloads are cached in-process by
 error payloads are never cached, so a debounced client re-analysis of the same
 position is essentially free.
 
-Blocking work (torch MCTS, UCI round-trips) always runs in a worker thread.
-Two module-level locks keep the box sane: :data:`_FOOL_LOCK` serializes MCTS
-searches (one GPU evaluator, one search at a time) and :data:`_SF_LOCK`
-serializes the single warm analysis engine.
+Blocking work (torch MCTS, UCI round-trips) always runs on a dedicated
+bounded analysis executor, never on the default executor that gameplay
+persistence uses. Two module-level locks keep the box sane:
+:data:`_FOOL_LOCK` serializes MCTS searches (one GPU evaluator, one search at
+a time) and :data:`_SF_LOCK` serializes the single warm analysis engine. An
+admission semaphore in front of both engine paths fails fast instead of
+parking an unbounded queue of worker threads.
 """
 from __future__ import annotations
 
@@ -26,6 +29,8 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 import chess
@@ -73,12 +78,21 @@ MAX_EXPECTED_WHITE = 0.998
 
 # One search at a time: the champion evaluator is a single model instance.
 _FOOL_LOCK = threading.Lock()
-# Admission control: _FOOL_LOCK serialises the actual MCTS, but an unbounded
-# queue of to_thread callers still parks a default-executor thread each - 20
-# concurrent requests (allowed by the burst limit) starved gameplay, SQLite
-# writes and the reaper. Two in flight, the rest get a fast 503.
+# Admission control: the engine locks serialise the actual work, but an
+# unbounded queue of callers would still park a worker thread each. Two engine
+# calls in flight, the rest fail fast with an in-band "queue full" report.
 _ANALYZE_SLOTS = 2
+# One admitted request can run both engines concurrently, so the pool holds
+# two requests' worth of work. Bounded: analysis must never grow the default
+# executor that gameplay persistence depends on.
+_ANALYZE_WORKERS = 4
+_ANALYZE_ADMIT_TIMEOUT_S = 0.05
+QUEUE_FULL_ERROR = "analysis queue is full; retry shortly"
+
 _analyze_semaphore: asyncio.Semaphore | None = None
+_ANALYZE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ANALYZE_WORKERS, thread_name_prefix="fsg-analyze"
+)
 
 
 def _semaphore() -> asyncio.Semaphore:
@@ -87,11 +101,28 @@ def _semaphore() -> asyncio.Semaphore:
     if _analyze_semaphore is None:
         _analyze_semaphore = asyncio.Semaphore(_ANALYZE_SLOTS)
     return _analyze_semaphore
+
+
+async def _admit() -> bool:
+    """Take one analysis slot, failing fast instead of queueing a worker."""
+    try:
+        await asyncio.wait_for(_semaphore().acquire(), timeout=_ANALYZE_ADMIT_TIMEOUT_S)
+    except TimeoutError:
+        return False
+    return True
+
+
+async def _run_analysis(func: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+    """Run one blocking engine call on the dedicated analysis executor."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_ANALYZE_EXECUTOR, func, *args)
+
+
 # One UCI round-trip at a time on the shared warm analysis engine.
 _SF_LOCK = threading.Lock()
 _sf_engine: chess.engine.SimpleEngine | None = None
 
-CacheKey = tuple[str, tuple[str, ...], int, int, int]
+CacheKey = tuple[str, tuple[str, ...], int, int, int, str]
 
 
 class _NoChampionError(RuntimeError):
@@ -512,15 +543,10 @@ def _fool_analyze_sync(board: chess.Board, visits: int, multipv: int) -> dict[st
 async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
     """Fool report for one board; failures become an unavailable entry, never a 500."""
     started = time.perf_counter()
-    sem = _semaphore()
+    if not await _admit():
+        return _unavailable_fool(QUEUE_FULL_ERROR, _elapsed_ms(started))
     try:
-        # Non-blocking admission: if both slots are busy, fail fast instead of
-        # parking another executor thread behind the lock.
-        await asyncio.wait_for(sem.acquire(), timeout=0.05)
-    except TimeoutError:
-        return _unavailable_fool("analysis queue is full; retry shortly", _elapsed_ms(started))
-    try:
-        payload = await asyncio.to_thread(_fool_analyze_sync, board, visits, multipv)
+        payload = await _run_analysis(_fool_analyze_sync, board, visits, multipv)
     except _NoChampionError as exc:
         return _unavailable_fool(str(exc), _elapsed_ms(started))
     except Exception as exc:
@@ -528,7 +554,7 @@ async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str
         detail = str(exc) or exc.__class__.__name__
         return _unavailable_fool(f"fool analysis failed: {detail}", _elapsed_ms(started))
     finally:
-        sem.release()
+        _semaphore().release()
     payload["elapsed_ms"] = _elapsed_ms(started)
     return payload
 
@@ -688,14 +714,18 @@ def _stockfish_analyze_sync(board: chess.Board, depth: int, multipv: int) -> dic
 async def _stockfish_entry(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
     """Stockfish report for one board; failures become an unavailable entry."""
     started = time.perf_counter()
+    if not await _admit():
+        return _unavailable_stockfish(QUEUE_FULL_ERROR, depth, _elapsed_ms(started))
     try:
-        payload = await asyncio.to_thread(_stockfish_analyze_sync, board, depth, multipv)
+        payload = await _run_analysis(_stockfish_analyze_sync, board, depth, multipv)
     except _StockfishUnavailableError as exc:
         return _unavailable_stockfish(str(exc), depth, _elapsed_ms(started))
     except Exception as exc:
         log.exception("stockfish analysis failed")
         detail = str(exc) or exc.__class__.__name__
         return _unavailable_stockfish(f"stockfish analysis failed: {detail}", depth, _elapsed_ms(started))
+    finally:
+        _semaphore().release()
     payload["elapsed_ms"] = _elapsed_ms(started)
     return payload
 
@@ -733,7 +763,7 @@ async def shutdown() -> bool:
 
 def reset_for_tests() -> None:
     """Test isolation: drop the warm engine + cached payloads (not for production)."""
-    global _sf_engine
+    global _sf_engine, _analyze_semaphore
     with _SF_LOCK:
         proc, _sf_engine = _sf_engine, None
     if proc is not None:
@@ -743,6 +773,7 @@ def reset_for_tests() -> None:
         except Exception:
             log.warning("analysis stockfish cleanup failed", exc_info=True)
     _CACHE.clear()
+    _analyze_semaphore = None
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +792,21 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     board = _parse_fen(body.fen)
     fen = board.fen()
     engines = tuple(sorted(body.engines))  # stable engine order (and cache identity)
-    cache_key: CacheKey = (fen, engines, body.visits, body.depth, body.multipv)
+    # Fool analysis depends on the loaded champion, so a promotion must not
+    # serve the previous champion's cached best moves/Elo for the TTL window.
+    champion_token = "fool=none"
+    if "fool" in engines:
+        champion = model_server.current()
+        if champion is not None:
+            champion_token = f"{champion.tag}:{champion.mtime}"
+    cache_key: CacheKey = (
+        fen,
+        engines,
+        body.visits,
+        body.depth,
+        body.multipv,
+        champion_token,
+    )
     cached = _CACHE.get(cache_key)
     if cached is not None:
         log.debug("analyze cache hit: %s", fen)

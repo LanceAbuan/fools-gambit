@@ -83,7 +83,9 @@ export function Play() {
   // Champion's CURRENT arena Elo — the same number Home and Watch show.
   const nnElo = typeof metrics?.elo === 'number' ? metrics.elo : null;
   const nnReady = nnElo !== null;
-  const card = OPPONENT_META[opponent];
+  // The card describes the active game, not the settings dropdown.
+  const activeOpponent = state.gameStarted ? state.opponent : opponent;
+  const card = OPPONENT_META[activeOpponent];
 
   const setGlyphsPersist = (value: boolean) => {
     setGlyphs(value);
@@ -98,8 +100,9 @@ export function Play() {
     void game.probeBackend();
   }, []);
 
-  const modeLabel =
-    state.mode === 'live' && state.gameId
+  const modeLabel = state.startError
+    ? 'BACKEND ERROR'
+    : state.mode === 'live' && state.gameId
       ? `LIVE · ${state.gameId.toUpperCase()}`
       : state.backendUp === false
         ? 'OFFLINE · DEMO'
@@ -108,6 +111,7 @@ export function Play() {
   const humanColor = state.playColor === 'white' ? 'w' : 'b';
 
   const statusText = (() => {
+    if (state.startError) return `BACKEND ERROR · ${state.startError.message}`;
     if (state.notice) return state.notice;
     if (state.endReason === 'abandoned') return 'Auto-resigned after 30 idle minutes.';
     if (state.resigned) return 'You resigned.';
@@ -120,7 +124,8 @@ export function Play() {
       if (game.winner === null) return 'Draw.';
       return game.winner === humanColor ? 'Game over — you win.' : 'Game over — The Fool wins.';
     }
-    if (state.thinking) return opponent === 'nn' ? 'The Fool (trained) is thinking…' : 'The Fool is thinking…';
+    if (state.thinking)
+      return activeOpponent === 'nn' ? 'The Fool (trained) is thinking…' : 'The Fool is thinking…';
     if (state.turn !== humanColor) return 'The opponent is on the move…';
     if (state.inCheck) return 'You are in check.';
     return 'Awaiting your move';
@@ -249,7 +254,7 @@ export function Play() {
                     </Text>
                   </Stack>
                   <Stack gap={0} align="flex-end" style={{ flexShrink: 0 }}>
-                    {opponent === 'nn' && nnElo !== null ? (
+                    {activeOpponent === 'nn' && nnElo !== null ? (
                       <>
                         <Text fz={20} fw={600} lh={1.1} className="tabular">
                           {Math.round(nnElo)}
@@ -342,6 +347,20 @@ export function Play() {
                   >
                     {starting ? 'Starting…' : 'Start game'}
                   </Button>
+                  {state.startError && (
+                    <Button
+                      fullWidth
+                      variant="light"
+                      color="orange"
+                      disabled={starting}
+                      onClick={() => {
+                        setStarting(true);
+                        void game.retryStart().finally(() => setStarting(false));
+                      }}
+                    >
+                      Retry {OPPONENT_META[state.startError?.opponent ?? 'fool'].name}
+                    </Button>
+                  )}
                 </Stack>
               </Card>
 

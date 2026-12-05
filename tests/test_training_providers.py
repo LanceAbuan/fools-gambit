@@ -15,6 +15,7 @@ import chess
 import numpy as np
 import pytest
 
+from training.encoder import NUM_PLANES_V2, encode_state_v2
 from training.model import MODEL_TINY, GambitNet
 from training.regimes import (
     FinetuneProvider,
@@ -24,7 +25,7 @@ from training.regimes import (
     SFGamesProvider,
     get_regime,
 )
-from training.selfplay import BatchNNEvaluator, SearchConfig, SelfPlayConfig
+from training.selfplay import BatchNNEvaluator, SearchConfig, SelfPlayConfig, SelfPlayResult
 from training.sf_data import sf_skill_for_progress, skill_share_plan
 from training.stockfish_engine import TOOLS_DIR, resolve_stockfish_path
 
@@ -62,6 +63,22 @@ class FakeSF:
 
     def close(self) -> None:
         self.closed = True
+
+
+def _assert_v2_examples_match_replay(
+    result: SelfPlayResult, *, only_color: chess.Color | None = None
+) -> None:
+    """Every emitted row is exactly encode_state_v2 of its pre-move board."""
+    expected: list[np.ndarray] = []
+    board = chess.Board()
+    for san in result.moves:
+        if only_color is None or board.turn == only_color:
+            expected.append(encode_state_v2(board))
+        board.push_san(san)
+    assert len(result.examples) == len(expected)
+    for example, expected_planes in zip(result.examples, expected, strict=True):
+        assert example.planes.shape == (NUM_PLANES_V2, 8, 8)
+        assert np.array_equal(example.planes, expected_planes)
 
 
 def make_provider(cls, regime_name, **regime_overrides):
@@ -208,6 +225,22 @@ class TestSFGamesProvider:
                 board.push_uci(uci)
             assert board.is_valid()
 
+    def test_v2_encoder_config_emits_move_stack_history_rows(self):
+        """sf-games rows follow SelfPlayConfig.encoder_version, not 29 by default."""
+        provider, _engine = make_provider(SFGamesProvider, "sf-games", sf_games_share=1.0)
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=6,
+            encoder_version=2,
+        )
+        results = provider.collect(
+            make_evaluator(), 1, config, rng=np.random.default_rng(7)
+        )
+        assert len(results) == 1
+        # sf game index 0 seats the NN as White (alternate_colors).
+        _assert_v2_examples_match_replay(results[0], only_color=chess.WHITE)
+        provider.close()
+
 
 class TestSFDistillProvider:
     def test_distill_targets_are_sf_one_hot_and_eval(self):
@@ -249,6 +282,21 @@ class TestSFDistillProvider:
         for san in results[0].moves:
             board.push_san(san)
         assert len(results[0].moves) == results[0].ply_count
+        provider.close()
+
+    def test_v2_encoder_config_emits_move_stack_history_rows(self):
+        """sf-distill rows use the same 104-plane config-selected encoder."""
+        provider, _engine = make_provider(SFDistillProvider, "sf-distill")
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=6,
+            encoder_version=2,
+        )
+        results = provider.collect(
+            make_evaluator(), 1, config, rng=np.random.default_rng(11)
+        )
+        assert len(results) == 1
+        _assert_v2_examples_match_replay(results[0])
         provider.close()
 
 

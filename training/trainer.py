@@ -1,6 +1,15 @@
 """Training loop with Hugging Face persistence.
 
 Auto-pushes model checkpoints to HF Hub. Model persists if local machine goes down.
+
+WDL target conventions (TRN-001)
+--------------------------------
+WDL heads use class order ``[win, draw, loss]`` and scalar values in the
+mover's perspective (``+1`` win, ``0`` draw, ``-1`` loss). Exact terminal
+results map to one-hot rows. Continuous values use a linear interpolation
+between the adjacent exact outcomes, which preserves the expected score
+``p_win + 0.5 * p_draw = (value + 1) / 2`` while remaining a valid
+probability distribution. Out-of-range values are clamped to ``[-1, 1]``.
 """
 import json
 import logging
@@ -20,6 +29,13 @@ torch.backends.cudnn.benchmark = True
 from .model import ChessNet
 from .selfplay import SelfPlayGame
 from .tensorize import board_to_tensor, move_to_idx
+from .value_targets import (
+    wdl_class_targets,
+    wdl_distributions,
+    wdl_soft_cross_entropy,
+)
+
+__all__ = ["wdl_distributions", "wdl_targets", "wdl_value_loss"]
 
 log = logging.getLogger(__name__)
 log.setLevel(logging.INFO)
@@ -40,33 +56,28 @@ LEARNING_RATE = 1e-3
 
 
 # ---------------------------------------------------------------------------
-# WP-C: W/D/L value-head loss. The scalar game result carried on every
-# self-play example ({1.0 win, 0.0 draw, -1.0 loss}, mover's perspective) maps
-# to a 3-way class index; the wdl head trains with cross-entropy on that
-# one-hot label (the MSE term is dropped for this head). The legacy Trainer
-# below stays scalar-only — these helpers serve the v2 pipeline's optimize
-# loop (training/pipeline.py) and the wdl unit tests.
+# WP-C / TRN-001: W/D/L value-head targets and loss. Scalar values from the
+# mover's perspective ({1.0 win, 0.0 draw, -1.0 loss}) become soft probability
+# rows so continuous Stockfish, soft-Z, and tablebase targets retain their
+# signal. Exact terminal values stay one-hot. The legacy Trainer below stays
+# scalar-only — these helpers serve the v2 pipeline's optimize loop
+# (training/pipeline.py) and the wdl unit tests.
 # ---------------------------------------------------------------------------
 
 
 def wdl_targets(values: torch.Tensor) -> torch.Tensor:
-    """Scalar game results -> W/D/L class indices (0=win, 1=draw, 2=loss).
+    """Hard W/D/L class indices for metrics/compatibility (0=win, 1=draw, 2=loss).
 
-    `values`: (B,) floats from the mover's perspective. Exactly {-1, 0, 1} on
-    real self-play data; the thresholds tolerate float noise (fp16 buffer
-    round-trips) without ever mislabelling a draw as a decisive result.
+    WDL training uses :func:`wdl_distributions` so continuous values are not
+    thresholded away. This helper remains for metric call sites and for
+    compatibility with pre-TRN-001 tests.
     """
-    targets = torch.ones(values.shape, dtype=torch.long, device=values.device)
-    return torch.where(
-        values > 0.5,
-        torch.zeros_like(targets),
-        torch.where(values < -0.5, torch.full_like(targets, 2), targets),
-    )
+    return wdl_class_targets(values)
 
 
 def wdl_value_loss(pred_value_logits: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Cross-entropy of (B, 3) W/D/L logits against scalar game results."""
-    return torch.nn.functional.cross_entropy(pred_value_logits, wdl_targets(values))
+    """Soft cross-entropy of (B, 3) W/D/L logits against scalar game results."""
+    return wdl_soft_cross_entropy(pred_value_logits, values)
 
 
 def push_to_hf(model_path, metadata=None):

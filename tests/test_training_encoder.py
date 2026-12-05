@@ -1,7 +1,9 @@
 """Encoder v2 tests: 29-plane correctness + 73x64 policy round-trips (plan §2)."""
+import importlib.util
 import os
 import random
 import sys
+from types import ModuleType
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -26,7 +28,19 @@ from training.encoder import (
     legal_mask,
     legal_move_map,
     repetition_counts,
+    v2_history_from_stack,
 )
+
+
+def _load_script_module(filename: str) -> ModuleType:
+    """Load one scripts/*.py file without importing it as a package."""
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", filename)
+    spec = importlib.util.spec_from_file_location(f"encoder_contract_{filename[:-3]}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 STARTPOS_OUR_PLANES = {  # white to move: our = white
     0: [(1, f) for f in range(8)],                      # pawns rank 2
@@ -420,3 +434,28 @@ class TestEncoderV2:
         own, opp = repetition_counts(board, history)
         assert own == 0
         assert opp == 0
+
+
+class TestScriptProbeHistory:
+    @pytest.mark.parametrize("script_name", ["export_onnx.py", "warmstart_v2.py"])
+    def test_probe_planes_passes_newest_first_seven_ply_window(
+        self, monkeypatch: pytest.MonkeyPatch, script_name: str
+    ) -> None:
+        """The script probes must feed encode_v2 [t-1, t-2, ...] history."""
+        module = _load_script_module(script_name)
+        seen: list[tuple[chess.Board, list[chess.Board]]] = []
+
+        def capture(
+            board: chess.Board, history: list[chess.Board] | None = None
+        ) -> np.ndarray:
+            seen.append((board.copy(), list(history) if history is not None else []))
+            return np.zeros((NUM_PLANES_V2, 8, 8), dtype=np.float32)
+
+        monkeypatch.setattr(module, "encode_v2", capture)
+        planes = module.probe_planes(12, seed=20261123)
+        assert planes.shape == (len(seen), NUM_PLANES_V2, 8, 8)
+        assert len(seen) >= 8
+        assert any(len(history) == 7 for _board, history in seen)
+        for board, history in seen:
+            expected = v2_history_from_stack(board)
+            assert [b.fen() for b in history] == [b.fen() for b in expected]
