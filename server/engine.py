@@ -161,7 +161,12 @@ class Session:
     @property
     def pgn(self) -> str:
         result = {None: "*", "white": "1-0", "black": "0-1", "draw": "1/2-1/2"}[self.winner]
-        return build_pgn(self.sans, self.orientation, result)
+        return build_pgn(
+            self.sans,
+            self.orientation,
+            result,
+            _OPPONENT_LABELS.get(self.opponent, "The Fool"),
+        )
 
 
 _sessions: dict[str, Session] = {}
@@ -173,13 +178,25 @@ _lock = threading.Lock()
 _PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
 
 
-def build_pgn(sans: list[str], orientation: str, result: str = "*") -> str:
+_OPPONENT_LABELS = {
+    "fool": "The Fool",
+    "stockfish": "Stockfish",
+    "nn": "The Fool (NN)",
+}
+
+
+def build_pgn(
+    sans: list[str],
+    orientation: str,
+    result: str = "*",
+    opponent: str = "The Fool",
+) -> str:
     import chess.pgn
 
     game = chess.pgn.Game()
     game.headers["Event"] = "The Fool's Gambit"
-    game.headers["White"] = "You" if orientation == "white" else "The Fool"
-    game.headers["Black"] = "The Fool" if orientation == "white" else "You"
+    game.headers["White"] = "You" if orientation == "white" else opponent
+    game.headers["Black"] = opponent if orientation == "white" else "You"
     game.headers["Result"] = result
     node: chess.pgn.GameNode = game
     board = chess.Board()

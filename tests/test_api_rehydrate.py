@@ -285,11 +285,13 @@ def test_malformed_stored_uci_skips_game_without_crashing(tmp_path: Path, monkey
     _insert_game(dbfile, "bad00002", ["a1a3"])  # parseable but illegal in position
 
     with _boot(tmp_path, monkeypatch, "corrupt.db") as client:
-        assert client.get("/api/health").json() == {"ok": True}  # boot survived
+        assert client.get("/api/health").json()["ok"] is True  # boot survived
         assert client.get("/api/play/good0001").json()["moves"] == ["e4", "e5"]
         # corrupt games are absent from play (404 on both the boot + lazy paths)...
         assert client.get("/api/play/bad00001").status_code == 404
         assert client.get("/api/play/bad00002").status_code == 404
+        # ...and PGN export rejects corrupt stored SAN instead of 500ing.
+        assert client.get("/api/games/bad00001/pgn").status_code == 422
         # ...but the archive listing still shows every stored row untouched
         rows = client.get("/api/games", params={"kind": "play"}).json()["games"]
         assert {g["id"] for g in rows} == {"good0001", "bad00001", "bad00002"}

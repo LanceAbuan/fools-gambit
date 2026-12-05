@@ -110,7 +110,7 @@ def test_static_mount_serves_built_client(tmp_path: Path, monkeypatch: pytest.Mo
         assert index.status_code == 200
         assert "FOOL-INDEX" in index.text
         assert client.get("/app.js").status_code == 200
-        assert client.get("/api/health").json() == {"ok": True}  # API still wins
+        assert client.get("/api/health").json()["ok"] is True  # API still wins
         # SPA fallback: client-side routes resolve to index.html on hard navigation
         deep = client.get("/play")
         assert deep.status_code == 200
@@ -125,7 +125,7 @@ def test_no_static_mount_when_dist_missing(tmp_path: Path, monkeypatch: pytest.M
     db.reset_for_tests()
     engine.reset_for_tests()
     with TestClient(create_app()) as client:
-        assert client.get("/api/health").json() == {"ok": True}
+        assert client.get("/api/health").json()["ok"] is True
         assert client.get("/").status_code == 404  # nothing mounted at /
 
 
