@@ -50,10 +50,13 @@ async def reap_once() -> int:
             session.status = "finished"
             session.winner = "black" if session.human_color is chess.WHITE else "white"
             session.reason = "abandoned"
+            # Capture under the same lock as the mutation: the worker thread
+            # gets an immutable snapshot, never a live session mid-mutation.
+            persisted = session.persistence_snapshot()
         reaped += 1
         log.info("reaped idle game %s (auto-resign)", session.id)
-        await asyncio.to_thread(db.persist_session, session)
-        await hub.send(f"game:{session.id}", "state", session.snapshot())
+        await asyncio.to_thread(db.persist_session, persisted)
+        await hub.send(f"game:{session.id}", "state", persisted.state())
         await hub.send("lobby", "lobby", {"active_games": lobby_state()})
         await stockfish.stop(session)
     return reaped

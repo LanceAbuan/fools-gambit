@@ -1,6 +1,9 @@
 """Production hardening (FS-9): TTL reaper, static mount of web/dist, POST rate limit."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -8,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from server import config, db, engine, reaper
+from server import config, db, engine, ratelimit, reaper
 from server.main import create_app
 
 REAP_SCAN = 0.05  # test scan interval (real: 30s)
@@ -22,6 +25,31 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     engine.reset_for_tests()
     with TestClient(create_app()) as c:
         yield c
+
+
+def test_importing_app_does_not_create_database(tmp_path: Path):
+    """Importing ``server.main`` is side-effect free; lifespan owns DB setup."""
+    root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "import-only.db"
+    env = dict(os.environ)
+    env["FSG_DB"] = str(db_path)
+    inherited_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        str(root) + os.pathsep + inherited_pythonpath
+        if inherited_pythonpath
+        else str(root)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", "import server.main"],
+        cwd=root,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert not db_path.exists()
 
 
 def test_reaper_auto_resigns_idle_game(client: TestClient, monkeypatch: pytest.MonkeyPatch):
@@ -83,7 +111,7 @@ def test_static_mount_serves_built_client(tmp_path: Path, monkeypatch: pytest.Mo
         assert index.status_code == 200
         assert "FOOL-INDEX" in index.text
         assert client.get("/app.js").status_code == 200
-        assert client.get("/api/health").json() == {"ok": True}  # API still wins
+        assert client.get("/api/health").json()["ok"] is True  # API still wins
         # SPA fallback: client-side routes resolve to index.html on hard navigation
         deep = client.get("/play")
         assert deep.status_code == 200
@@ -98,7 +126,7 @@ def test_no_static_mount_when_dist_missing(tmp_path: Path, monkeypatch: pytest.M
     db.reset_for_tests()
     engine.reset_for_tests()
     with TestClient(create_app()) as client:
-        assert client.get("/api/health").json() == {"ok": True}
+        assert client.get("/api/health").json()["ok"] is True
         assert client.get("/").status_code == 404  # nothing mounted at /
 
 
@@ -115,8 +143,33 @@ def test_post_rate_limit_429(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         limited = client.post("/api/play/new", json={"color": "white"})
         assert limited.status_code == 429
         assert limited.json()["detail"] == "rate limit exceeded"
+        retry_after = limited.headers.get("Retry-After")
+        assert retry_after is not None
+        assert int(retry_after) >= 1
         for _ in range(5):  # GETs are never limited
             assert client.get("/api/health").status_code == 200
+
+
+def test_rate_limit_bucket_map_has_hard_cap_and_evicts_oldest(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A flood of distinct, non-idle buckets cannot grow the map past the cap."""
+
+    async def noop_app(scope: Any, receive: Any, send: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ratelimit, "_MAX_BUCKETS", 2)
+    limiter = ratelimit.TokenBucketRateLimit(noop_app)
+    now = time.monotonic()
+    limiter._buckets = {
+        "oldest": (0.0, now - 30.0),
+        "newer": (0.0, now - 10.0),
+    }
+
+    assert limiter._take("fresh")
+
+    assert len(limiter._buckets) == 2
+    assert set(limiter._buckets) == {"newer", "fresh"}
 
 
 def test_rate_limit_refills_over_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

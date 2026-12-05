@@ -96,7 +96,17 @@ def metrics_snapshot() -> dict[str, Any]:
         data = json.loads(config.METRICS_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = None
-    snapshot = {**defaults, **data} if isinstance(data, dict) else dict(defaults)
+    if isinstance(data, dict):
+        snapshot = {**defaults, **data, "available": True, "source": "metrics_file"}
+    else:
+        # No run has written metrics yet. Do not present a fully shaped,
+        # zero-valued snapshot as if it were a real training run.
+        snapshot = {
+            **defaults,
+            "games_played": None,
+            "available": False,
+            "source": "unavailable",
+        }
     # Never raises: the arena module serves the last known map on failure.
     snapshot["elo_by_regime"] = arena.elo_by_regime()
     last_arena = arena.last_arena_ts()

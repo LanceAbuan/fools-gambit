@@ -204,8 +204,22 @@ def test_classify_routes_live_game_end_and_log():
         "live",
         {"game": 1, "ply": 5, "move": "e2e4", "fen": "F", "run_id": "r", "ts": 100.5},
     )
-    routed = journal_mod.classify_line('{"kind": "game_end", "game": 2, "result": "1-0", "plies": 84, "ts": 7.0}')
-    assert routed == ("game_end", {"game": 2, "result": "1-0", "plies": 84, "ts": 7.0})
+    routed = journal_mod.classify_line(
+        '{"kind": "game_end", "game": 2, "result": "1-0", "plies": 84,'
+        ' "run_id": "r-end", "ts": 7.0}'
+    )
+    assert routed == (
+        "game_end",
+        {"game": 2, "result": "1-0", "plies": 84, "run_id": "r-end", "ts": 7.0},
+    )
+    # The schema key is stable even for older writer lines without a run id.
+    routed = journal_mod.classify_line(
+        '{"kind": "game_end", "game": 2, "result": "1-0", "plies": 84, "ts": 7.0}'
+    )
+    assert routed == (
+        "game_end",
+        {"game": 2, "result": "1-0", "plies": 84, "run_id": "", "ts": 7.0},
+    )
     # alias-tolerant: other field names + string numerics still route
     routed = journal_mod.classify_line(
         '{"kind": "Live", "game_id": "3", "move_number": "7", "uci": "d2d4", "position": "P", "run": "r2", "timestamp": 9}'
@@ -300,14 +314,30 @@ def test_game_end_frame_forwarded(client: TestClient, tmp_path: Path):
 
         with path.open("a", encoding="utf-8") as handle:
             handle.write(
-                json.dumps({"kind": "game_end", "game": 7, "result": "0-1", "plies": 84, "ts": 200.25}) + "\n"
+                json.dumps(
+                    {
+                        "kind": "game_end",
+                        "game": 7,
+                        "result": "0-1",
+                        "plies": 84,
+                        "run_id": "run-end",
+                        "ts": 200.25,
+                    }
+                )
+                + "\n"
             )
 
         frames = _drain(out)
         ends = [f for f in frames if f["type"] == "game_end"]
         assert len(ends) == 1
         assert ends[0]["topic"] == "train"
-        assert ends[0]["payload"] == {"game": 7, "result": "0-1", "plies": 84, "ts": 200.25}
+        assert ends[0]["payload"] == {
+            "game": 7,
+            "result": "0-1",
+            "plies": 84,
+            "run_id": "run-end",
+            "ts": 200.25,
+        }
 
 
 def test_backlog_excludes_live_and_game_end(client: TestClient, tmp_path: Path):

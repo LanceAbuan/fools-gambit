@@ -38,6 +38,17 @@ def _new(client: TestClient, **overrides: Any) -> dict[str, Any]:
     return r.json()
 
 
+def test_stockfish_capacity_zero_rejected(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(stockfish, "resolve_binary", lambda: "fake-stockfish")
+    monkeypatch.setattr(engine, "MAX_STOCKFISH_SESSIONS", 0)
+    r = client.post(
+        "/api/play/new",
+        json={"color": "white", "opponent": "stockfish", "strength": "wandering"},
+    )
+    assert r.status_code == 503
+    assert "capacity" in r.json()["detail"]
+
+
 def test_strength_preset_ladder():
     """The documented mapping covers exactly the contract's strength strings, ascending."""
     assert set(stockfish.STRENGTH_PRESETS) == {"wandering", "curious", "enlightened"}
@@ -64,6 +75,50 @@ def test_create_without_binary_503(client: TestClient, monkeypatch: pytest.Monke
     r = client.post("/api/play/new", json={"color": "white", "opponent": "stockfish"})
     assert r.status_code == 503
     assert "stockfish binary not found" in r.json()["detail"]
+
+
+class _FakeTransport:
+    def __init__(self, pid: int) -> None:
+        self._pid = pid
+
+    def get_pid(self) -> int:
+        return self._pid
+
+
+class _FakeEngine:
+    def __init__(self, pid: int, configure_error: Exception) -> None:
+        self.transport = _FakeTransport(pid)
+        self._configure_error = configure_error
+        self.closed = False
+
+    def configure(self, options: dict[str, int]) -> None:
+        raise self._configure_error
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_configure_failure_kills_spawned_process(monkeypatch: pytest.MonkeyPatch):
+    """A failed UCI configure must not leak the freshly spawned engine process."""
+    stockfish.reset_for_tests()
+    proc = _FakeEngine(pid=4242, configure_error=chess.engine.EngineError("bad option"))
+    killed: list[int] = []
+
+    def fake_popen(cls: type, path: str, *, timeout: float | None = None) -> _FakeEngine:
+        return proc
+
+    monkeypatch.setattr(stockfish, "resolve_binary", lambda: "stockfish")
+    monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", classmethod(fake_popen))
+    monkeypatch.setattr(stockfish, "_kill_hard", lambda victim: killed.append(victim.transport.get_pid()))
+
+    session = engine.Session(id="cfg-fail", kind="play", orientation="white", opponent="stockfish")
+    with pytest.raises(chess.engine.EngineError, match="bad option"):
+        stockfish.ensure(session)
+
+    assert killed == [4242]
+    assert proc.closed is True
+    assert session.sf is None
+    assert stockfish.live_count() == 0
 
 
 def test_unknown_strength_422(client: TestClient):
