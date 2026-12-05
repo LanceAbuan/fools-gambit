@@ -18,13 +18,15 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import engine, journal
+from . import config, engine, journal
 from .api.train import metrics_snapshot
 
 router = APIRouter()
@@ -47,6 +49,85 @@ OVERFLOW_CLOSE_CODE = 1013
 # Upper bound on the overflow drop's close handshake: a wedged transport must
 # not leak the `_drop` task forever.
 OVERFLOW_CLOSE_TIMEOUT_SECONDS = 5.0
+
+# WebSocket admission state (SRV-008). Guarded by ``_conn_lock``; the counts
+# include sockets that are accepted but not yet subscribed.
+_connections_total = 0
+_connections_by_ip: dict[str, int] = {}
+# The admission counters are plain synchronous critical sections (no awaits),
+# so a threading.Lock is both sufficient and safe across app/test loops.
+_conn_lock = threading.Lock()
+
+
+class _FrameTooLarge(Exception):
+    """Inbound WebSocket frame exceeded WS_MAX_FRAME_BYTES."""
+
+
+def _origin_allowed(ws: WebSocket) -> bool:
+    """Allow non-browser clients, configured dev origins, and same-origin.
+
+    A browser sends Origin on the WebSocket handshake. A missing Origin is a
+    non-browser client (CLI/tests) and is allowed. A present Origin must be in
+    FSG_ORIGINS or match the request Host (same-origin production).
+    """
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True
+    if origin in config.ALLOWED_ORIGINS:
+        return True
+    host = ws.headers.get("host")
+    if not host:
+        return False
+    try:
+        return urlsplit(origin).netloc == host
+    except ValueError:
+        return False
+
+
+def _admit_connection(ws: WebSocket) -> str | None:
+    """Reserve a connection slot, returning the client IP or None if full."""
+    global _connections_total
+    ip = ws.client.host if ws.client else "unknown"
+    with _conn_lock:
+        if _connections_total >= config.WS_MAX_CONNECTIONS:
+            return None
+        if _connections_by_ip.get(ip, 0) >= config.WS_MAX_CONNECTIONS_PER_IP:
+            return None
+        _connections_total += 1
+        _connections_by_ip[ip] = _connections_by_ip.get(ip, 0) + 1
+        return ip
+
+
+def _release_connection(ip: str) -> None:
+    global _connections_total
+    with _conn_lock:
+        _connections_total = max(0, _connections_total - 1)
+        remaining = _connections_by_ip.get(ip, 0) - 1
+        if remaining > 0:
+            _connections_by_ip[ip] = remaining
+        else:
+            _connections_by_ip.pop(ip, None)
+
+
+async def _receive_json(ws: WebSocket) -> object:
+    """Receive one JSON frame with an explicit size cap.
+
+    Starlette's ``receive_json`` has no frame limit, so a single oversized
+    message could be buffered before validation. Read the raw ASGI message,
+    enforce the cap, then decode.
+    """
+    message = await ws.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000))
+    text = message.get("text")
+    if text is None:
+        data = message.get("bytes") or b""
+        if len(data) > config.WS_MAX_FRAME_BYTES:
+            raise _FrameTooLarge
+        text = data.decode("utf-8")
+    if len(text.encode("utf-8")) > config.WS_MAX_FRAME_BYTES:
+        raise _FrameTooLarge
+    return json.loads(text)
 
 
 def _now() -> str:
@@ -319,15 +400,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     docstring; live frames are never replayed pre-subscribe). Heartbeats are
     protocol-level pings (uvicorn default 20s interval).
     """
-    await ws.accept()
+    if not _origin_allowed(ws):
+        await ws.close(code=1008)
+        return
+    ip = _admit_connection(ws)
+    if ip is None:
+        await ws.close(code=1013)
+        return
     joined: set[str] = set()
     try:
+        await ws.accept()
         while True:
             try:
-                raw = await ws.receive_json()
-            except json.JSONDecodeError:
-                # Starlette surfaces json.loads failures here. Reject the bad
-                # frame without a traceback and keep the socket usable.
+                raw = await _receive_json(ws)
+            except _FrameTooLarge:
+                await _reject(ws, "frame too large")
+                continue
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # Reject malformed input without a traceback and keep the
+                # socket usable.
                 await _reject(ws, "malformed JSON")
                 continue
             if not isinstance(raw, dict):
@@ -359,6 +450,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             topic = str(raw.get("topic", ""))
             if not _TOPIC.match(topic):
                 await _reject(ws, f"invalid topic {topic!r}")
+                continue
+            if (
+                topic not in joined
+                and len(joined) >= config.WS_MAX_TOPICS_PER_SOCKET
+            ):
+                await _reject(ws, "too many subscriptions")
                 continue
             if topic.startswith("game:"):
                 gid = topic.split(":", 1)[1]
@@ -405,3 +502,4 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     finally:
         for topic in joined:
             await hub.unsubscribe(topic, ws)
+        _release_connection(ip)
