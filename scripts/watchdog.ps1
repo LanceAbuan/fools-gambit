@@ -54,10 +54,11 @@ function Read-JsonFile([string]$Path) {
     }
 }
 
-function Save-WatchdogState([string]$RunId, [int]$StaleObservations) {
+function Save-WatchdogState([string]$RunId, [int]$StaleObservations, [int]$Iteration = 0) {
     @{
         run_id = $RunId
         stale_observations = $StaleObservations
+        iteration = $Iteration
         updated_at = (Get-Date).ToString('o')
     } | ConvertTo-Json | Set-Content -Path $WatchdogStatePath -Encoding utf8
 }
@@ -122,42 +123,47 @@ else {
         [int]$state.stale_observations
     }
     else { 0 }
+    $savedIteration = if ($state -and $state.iteration) { [int]$state.iteration } else { 0 }
     $runId = if ($heartbeat -and $heartbeat.run_id) { [string]$heartbeat.run_id } else { '' }
     if ($state -and [string]$state.run_id -ne $runId) {
         $staleObservations = 0
+        $savedIteration = 0
     }
 
     if ($heartbeat -and $heartbeat.ts) {
         $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds([int64]$heartbeat.ts).LocalDateTime
         $heartbeatAge = ((Get-Date) - $heartbeatTime).TotalMinutes
+        $currentIteration = if ($heartbeat.iteration) { [int]$heartbeat.iteration } else { 0 }
         if ($heartbeatAge -le 5) {
-            if ($staleObservations -ne 0) {
-                Save-WatchdogState $runId 0
+            # Only genuine forward progress clears the crash-loop budget. A
+            # process that starts, writes one heartbeat, then dies must still
+            # exhaust its restart budget.
+            if ($currentIteration -gt $savedIteration) {
+                $savedIteration = $currentIteration
+                $alertTrainer = Join-Path $LogDir 'ALERT_TRAINER'
+                if (Test-Path $alertTrainer) {
+                    Remove-Item $alertTrainer -Force -ErrorAction SilentlyContinue
+                    Write-Log 'ALERT_TRAINER cleared: trainer advanced an iteration'
+                }
+                $restartCounter = Join-Path $LogDir 'watchdog.restarts'
+                if (Test-Path $restartCounter) {
+                    Remove-Item $restartCounter -Force -ErrorAction SilentlyContinue
+                }
             }
-            # Recovery clears the operator alert and the crash-loop counter so
-            # the next genuine failure starts from a clean budget.
-            $alertTrainer = Join-Path $LogDir 'ALERT_TRAINER'
-            if (Test-Path $alertTrainer) {
-                Remove-Item $alertTrainer -Force -ErrorAction SilentlyContinue
-                Write-Log 'ALERT_TRAINER cleared: trainer heartbeat is fresh'
-            }
-            $restartCounter = Join-Path $LogDir 'watchdog.restarts'
-            if (Test-Path $restartCounter) {
-                Remove-Item $restartCounter -Force -ErrorAction SilentlyContinue
-            }
+            Save-WatchdogState $runId 0 $savedIteration
             Write-Log ("NOTE trainer heartbeat fresh ({0:N1} min, stage={1}, iter={2}) -> leaving it" -f `
                 $heartbeatAge, $heartbeat.stage, $heartbeat.iteration)
         }
         else {
             $staleObservations += 1
-            Save-WatchdogState $runId $staleObservations
+            Save-WatchdogState $runId $staleObservations $savedIteration
             if ($staleObservations -ge 2) {
                 Write-Log ("ACTION trainer heartbeat stale {0:N0} min (stage={1}, iter={2}) for {3} observations -> restart" -f `
                     $heartbeatAge, $heartbeat.stage, $heartbeat.iteration, $staleObservations)
                 $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
                 Start-Sleep -Seconds 5
                 Start-Hidden $trainerCmd
-                Save-WatchdogState $runId 0
+                Save-WatchdogState $runId 0 $savedIteration
             }
             else {
                 Write-Log ("NOTE trainer heartbeat stale {0:N0} min (observation {1}/2) -> waiting" -f `
