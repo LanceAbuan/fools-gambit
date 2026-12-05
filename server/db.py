@@ -196,7 +196,8 @@ def _sync_moves(
 
     In the common case the stored rows are a prefix of ``moves`` (a move) or
     vice versa (an undo), so one count + one indexed probe decides the work.
-    A full common-prefix scan is the fallback for a diverged history.
+    A full common-prefix scan is the fallback for equal-length snapshots
+    (status-only writes) and diverged histories.
     """
     stored_count = int(
         conn.execute("SELECT COUNT(*) FROM moves WHERE game_id = ?", (gid,)).fetchone()[0]
@@ -216,7 +217,7 @@ def _sync_moves(
     elif stored_count == 0:
         matches = True
 
-    if stored_count <= len(moves) and (stored_count == 0 or matches):
+    if stored_count < len(moves) and (stored_count == 0 or matches):
         prefix = stored_count
     elif stored_count > len(moves) and (not moves or matches):
         # Undo: the stored tail is exactly the set of removed plies.
@@ -266,7 +267,9 @@ def persist_session(session: PersistenceSnapshot | _SnapshotSource) -> bool:
 
     def _op(conn: sqlite3.Connection) -> bool:
         current = _persist_versions.get(snapshot.game_id, 0)
-        if snapshot.version <= current:
+        # The first write for a game is always accepted (version 0 is a valid
+        # caller-built snapshot); later writes must be strictly newer.
+        if snapshot.game_id in _persist_versions and snapshot.version <= current:
             log.info(
                 "persist: stale snapshot for %s skipped (version %d <= %d)",
                 snapshot.game_id,
