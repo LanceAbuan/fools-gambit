@@ -128,10 +128,10 @@ def test_read_game_record_decodes_each_tensor_once(tmp_path, monkeypatch):
         return real_decode(payload, shape, what)
 
     monkeypatch.setattr(rw, "_b64_decode_f32", spy)
-    record = _fake_record(ply_count=3)
+    record = _fake_record(ply_count=2)
     decoded = read_game_record(write_game_record(tmp_path, record))
-    assert len(decoded["examples"]) == 3
-    assert len(calls) == 6, f"expected one decode per tensor, got {calls}"
+    assert len(decoded["examples"]) == 2
+    assert len(calls) == 4, f"expected one decode per tensor, got {calls}"
 
 
 def test_collect_skips_json_stale_record_without_decoding(tmp_path, monkeypatch):
