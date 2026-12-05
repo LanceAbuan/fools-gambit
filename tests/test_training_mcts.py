@@ -282,6 +282,19 @@ class TestSelfPlayDriver:
         assert result.result in ("1-0", "0-1", "1/2-1/2")
         assert "1." in result.pgn
 
+    def test_capped_games_use_per_ply_root_values(self):
+        """Max-ply truncation is censored, not a synthetic draw (Rust soft-Z)."""
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=4, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+        )
+        result = self_play_game(StubEvaluator(value=0.5), config, rng=np.random.default_rng(5))
+        assert result.ply_count == 4
+        assert result.result == "1/2-1/2"
+        assert len(result.examples) == 4
+        assert all(example.value == 0.5 for example in result.examples)
+
     def test_policy_targets_are_distributions_over_4672(self):
         config = SelfPlayConfig(
             search=SearchConfig(num_simulations=8, root_noise=False),
