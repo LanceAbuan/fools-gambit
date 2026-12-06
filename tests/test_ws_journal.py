@@ -148,8 +148,14 @@ def test_second_subscriber_does_not_skip_existing_clients(
         with quiet_client.websocket_connect("/ws") as second:
             second.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
             assert second.receive_json()["type"] == "metrics"
-            replay = second.receive_json()
-            assert replay["type"] == "log"
+            # The backlog also contains the seed line; find the line that was
+            # pending for the existing subscriber rather than assuming it is
+            # first in the replayed window.
+            replay = _recv_until(
+                second,
+                lambda frame: frame.get("type") == "log"
+                and frame.get("payload", {}).get("message") == "for-existing",
+            )
             assert replay["payload"] == {
                 "level": "info",
                 "message": "for-existing",
