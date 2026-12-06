@@ -8,9 +8,62 @@ ISO-8601 (America/Chicago, UTC offset included) and UTC.
 
 | Cycle | Started (CT) | Finished (CT) | Status | PRs | Next action |
 |---|---|---|---|---|---|
+| 4 | 2026-12-05T21:44:55-06:00 | 2026-12-05T22:08:27-06:00 | Merged; `main` CI green | #257 | Rust core fixes |
 | 3 | 2026-12-05T21:29:52-06:00 | 2026-12-05T21:38:05-06:00 | Merged; `main` CI green | #255 | Ops/CI, then Rust |
 | 2 | 2026-12-05T21:07:05-06:00 | 2026-12-05T21:22:01-06:00 | Merged; `main` CI green | #253 | React parity, then ops/Rust |
 | 1 | 2026-12-05T20:47:46-06:00 | 2026-12-05T20:57:00-06:00 | Merged; `main` CI green | #250, #251 | Frontend review fixes, then ops/Rust |
+
+---
+
+## Cycle 4 — 2026-12-05T21:44:55-06:00 / 2026-12-06T03:44:55Z
+
+- **[2026-12-05T21:44:55-06:00 / 2026-12-06T03:44:55Z] START (elapsed 0s).**
+  No open PRs. Synced to `origin/main` (`5908e7f`). Scope: ops/CI review
+  tickets.
+- **[2026-12-05T21:46:00-06:00 / 2026-12-06T03:46:00Z] REVIEW (elapsed
+  ~1m05s).** Confirmed: CI built `gambit_core` without `--features onnx`, so
+  the ORT self-play suite skipped; no Windows job parsed the PowerShell
+  scripts. The watchdog reset its crash budget from log-file mtime (a crashing
+  process writes logs), restarted the web server on dependency-health failures
+  instead of process liveness, pruned a hardcoded run path on the wrong drive,
+  and did not handle abandoned mutexes or release in `finally`. Backups
+  overwrote the previous good file before the new copy was verified.
+- **[2026-12-05T21:55:00-06:00 / 2026-12-06T03:55:00Z] IMPLEMENTATION
+  (elapsed ~10m05s).** Pushed `8901b8d` on `fix/ops-review`: ONNX build +
+  `FSG_REQUIRE_ORT=1` self-play gate, `windows-latest` PowerShell parse and
+  launcher tests, `/api/health/live` watchdog probe, progress-only crash
+  budget, abandoned-mutex handling + `finally`, low-drive-aware spool pruning,
+  and atomic temp-copy/verify/replace for backups and manifests. Static
+  PowerShell parsing and Ruff passed.
+- **[2026-12-05T22:00:37-06:00 / 2026-12-06T04:00:37Z] CI ITERATION
+  (elapsed ~15m42s).** First run `47605934998`: Windows passed; Linux ORT
+  tests failed because `_find_dylib` could not locate the uv-installed
+  `onnxruntime` library. Pushed `8b116fa` to resolve the dylib from
+  `onnxruntime.__file__` and accept versioned `libonnxruntime.so*` names.
+- **[2026-12-05T22:04:00-06:00 / 2026-12-06T04:04:00Z] CI GREEN (elapsed
+  ~19m05s).** PR #257 run `47606197561`: Python (including the required ORT
+  self-play suite), Rust, Web, and Windows all passed.
+- **[2026-12-05T22:05:00-06:00 / 2026-12-06T04:05:00Z] MERGE (elapsed
+  ~20m05s).** Merged #257 as `f84ff8d` into `main`.
+- **[2026-12-05T22:07:30-06:00 / 2026-12-06T04:07:30Z] MAIN CI (elapsed
+  ~22m35s).** Run `47606465378` completed successfully: Python/ORT, Ruff,
+  Rust tests/clippy, Svelte build, and Windows PowerShell/launcher tests all
+  green.
+- **[2026-12-05T22:08:27-06:00 / 2026-12-06T04:08:27Z] TODO + REPORT
+  (elapsed ~23m32s).** Marked ops/CI complete in `docs/TODO.md`; Rust and
+  MEAS-001 remain open.
+- **Files changed:** `.github/workflows/ci.yml`, `scripts/watchdog.ps1`,
+  `scripts/backup_run.ps1`, `tests/test_launchers.py`,
+  `tests/test_gambit_core_selfplay.py`, `docs/TODO.md`,
+  `docs/reviews/automation-progress.md`.
+- **PR:** [#257](https://github.com/LanceAbuan/fools-gambit/pull/257).
+- **Merge commit:** `f84ff8d09a23e9ab48439e126067144eccb38814`.
+- **Main CI:** run `47606465378` — success.
+- **Blockers:** none.
+- **Next action:** Rust core review tickets (`gambit_core/`): batched-wave
+  history collisions, non-ASCII UCI panic, public `SearchConfig` validation,
+  non-finite evaluator outputs, ORT geometry, terminal-ply labelling,
+  soft-resignation recovery, and fullmove-zero normalization.
 
 ---
 
