@@ -66,10 +66,11 @@ archive to `automation-progress-archive.md`).
       evidence, run-scoped `game_end`/finishes, journal dedupe + outer replay
       marker, token-aware state/PGN calls, orphan cleanup, undo/resign in-flight
       guards, nested `<main>` removal, nav/theme/board/journal accessibility.
-- [ ] **React legacy parity** - `web-react/`: token-aware state/PGN calls,
-      run-scoped live-slot keys, content-based journal dedupe, undo/resign
-      in-flight guards, and orphaned-live-game cleanup. The legacy client is
-      not served by `server/main.py`, but should not drift further.
+- [x] **React legacy parity** - PR #255 (`2246871`, merged `c50152b`):
+      token-aware state/PGN calls, run-scoped live-slot keys and `game_end`,
+      disconnect clearing, content-based journal dedupe, undo/resign in-flight
+      guards, and orphaned-live-game cleanup. The legacy client is not served
+      by `server/main.py`, but no longer drifts on these contracts.
 - [ ] **Ops/CI review fixes** - `.github/workflows/ci.yml`,
       `scripts/watchdog.ps1`, `scripts/backup_run.ps1`: ONNX-feature build gate,
       crash-loop reset, health endpoint usage, disk cleanup path/drive, mutex

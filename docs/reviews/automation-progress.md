@@ -8,8 +8,49 @@ ISO-8601 (America/Chicago, UTC offset included) and UTC.
 
 | Cycle | Started (CT) | Finished (CT) | Status | PRs | Next action |
 |---|---|---|---|---|---|
+| 3 | 2026-12-05T21:29:52-06:00 | 2026-12-05T21:38:05-06:00 | Merged; `main` CI green | #255 | Ops/CI, then Rust |
 | 2 | 2026-12-05T21:07:05-06:00 | 2026-12-05T21:22:01-06:00 | Merged; `main` CI green | #253 | React parity, then ops/Rust |
 | 1 | 2026-12-05T20:47:46-06:00 | 2026-12-05T20:57:00-06:00 | Merged; `main` CI green | #250, #251 | Frontend review fixes, then ops/Rust |
+
+---
+
+## Cycle 3 — 2026-12-05T21:29:52-06:00 / 2026-12-06T03:29:52Z
+
+- **[2026-12-05T21:29:52-06:00 / 2026-12-06T03:29:52Z] START (elapsed 0s).**
+  No open PRs. Synced to `origin/main` (`93e84c7`). Scope: React legacy
+  parity with the Svelte auth/state/a11y fixes.
+- **[2026-12-05T21:30:30-06:00 / 2026-12-06T03:30:30Z] REVIEW (elapsed ~38s).**
+  Confirmed the legacy React client had the same token-less `getState`/
+  `gamePgn` calls, no orphaned-game cleanup, no undo/resign in-flight guards,
+  game-number-only live-slot keys, timestamp/prefix-based journal dedupe that
+  fails across reconnects, and stale boards after disconnect.
+- **[2026-12-05T21:34:00-06:00 / 2026-12-06T03:34:00Z] IMPLEMENTATION
+  (elapsed ~4m08s).** Pushed `2246871` on `fix/react-parity`: token-aware
+  state/PGN, durable-replacement cleanup, undo/resign guards, run-scoped
+  `LiveSlot.key` and `game_end`, disconnect clearing, and content-based
+  journal dedupe. Static check: `git diff --check` clean. CI is the runtime
+  gate.
+- **[2026-12-05T21:36:30-06:00 / 2026-12-06T03:36:30Z] CI (elapsed
+  ~6m38s).** PR #255 run `47603853297`: Python, Rust, and Web checks all
+  passed.
+- **[2026-12-05T21:37:00-06:00 / 2026-12-06T03:37:00Z] MERGE (elapsed
+  ~7m08s).** Merged #255 as `c50152b` into `main`.
+- **[2026-12-05T21:37:40-06:00 / 2026-12-06T03:37:40Z] MAIN CI (elapsed
+  ~7m48s).** Run `47604076350` completed successfully: Python tests/Ruff,
+  Rust tests/clippy, and Svelte type-check/build all green.
+- **[2026-12-05T21:38:05-06:00 / 2026-12-06T03:38:05Z] TODO + REPORT
+  (elapsed ~8m13s).** Marked React parity complete in `docs/TODO.md`; ops/CI,
+  Rust, and MEAS-001 remain open.
+- **Files changed:** `web-react/src/lib/api/http.ts`,
+  `web-react/src/lib/hooks/useWatchFeed.ts`,
+  `web-react/src/lib/state/game.ts`, `web-react/src/pages/Watch.tsx`,
+  `docs/TODO.md`, `docs/reviews/automation-progress.md`.
+- **PR:** [#255](https://github.com/LanceAbuan/fools-gambit/pull/255).
+- **Merge commit:** `c50152b14f337d4e7f855e082657d9e4a8ca0875`.
+- **Main CI:** run `47604076350` — success.
+- **Blockers:** none.
+- **Next action:** ops/CI review tickets (`.github/workflows/ci.yml`,
+  `scripts/watchdog.ps1`, `scripts/backup_run.ps1`), then Rust core.
 
 ---
 
