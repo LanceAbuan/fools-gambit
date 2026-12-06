@@ -11,6 +11,7 @@ intentionally independent of the live pipeline, PyTorch, and GPU runtimes.
 | `rng.py` | Deterministic named/indexed random streams derived from a root seed |
 | `events.py` | Versioned append-only event envelopes and validating JSONL reader |
 | `artifacts.py` | Content-addressed artifact manifests, atomic writes, channel publication |
+| `measurement.py` | Immutable gate evidence, Glicko-2/SPRT math, pure promotion decisions |
 
 ## Rules
 
@@ -29,7 +30,7 @@ Run only the CPU-safe contract tests:
 ```sh
 uv run pytest -q tests/test_engine_spec.py tests/test_engine_rng.py \
   tests/test_engine_artifacts.py tests/test_engine_events.py \
-  tests/test_engine_package.py
+  tests/test_engine_measurement.py tests/test_engine_package.py
 ```
 
 The package test also verifies that importing `training.engine` does not import
