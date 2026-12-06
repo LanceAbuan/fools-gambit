@@ -34,3 +34,30 @@ def test_backup_script_verifies_copies_and_fails_closed() -> None:
     assert "DryRun" in text
     assert "catch" in text
     assert "exit 1" in text
+
+
+def test_backup_copies_are_atomic() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "Move-Atomic" in text
+    assert "[System.IO.File]::Replace" in text
+    assert ".tmp" in text
+
+
+def test_watchdog_uses_liveness_and_real_progress() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "/api/health/live" in text
+    assert "AbandonedMutexException" in text
+    assert "finally" in text
+    # A crashing process writes logs too; log mtime must not reset the budget.
+    assert "(Get-Item $logPath).LastWriteTime -gt (Get-Item $counterPath).LastWriteTime" not in text
+    # Prune the low drive's actual run spools, not a hardcoded run path.
+    assert "Get-PSDrive -PSProvider FileSystem" in text
+    assert "runs\\*\\*\\spool" in text
+
+
+def test_ci_exercises_onnx_and_windows_scripts() -> None:
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "--features onnx" in text
+    assert "FSG_REQUIRE_ORT=1" in text
+    assert "windows-latest" in text
+    assert "Parser]::ParseFile" in text

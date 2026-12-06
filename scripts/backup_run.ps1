@@ -36,24 +36,49 @@ function Get-Sha256([string]$Path) {
     (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
 }
 
+function Move-Atomic([string]$Source, [string]$Target) {
+    # Same-volume atomic replacement: readers see either the old complete file
+    # or the new complete file, never a partially written one.
+    if (Test-Path $Target) {
+        [System.IO.File]::Replace($Source, $Target, $null)
+    }
+    else {
+        [System.IO.File]::Move($Source, $Target)
+    }
+}
+
 function Copy-Verified([string]$Source, [string]$Target) {
     if (-not (Test-Path $Source)) { return $null }
     if ($DryRun) {
         Write-Log ("DRYRUN copy {0} -> {1}" -f $Source, $Target)
         return @{ name = Split-Path $Target -Leaf; source = $Source; dry_run = $true }
     }
-    Copy-Item $Source $Target -Force -ErrorAction Stop
-    $src = Get-Item $Source
+    $targetDir = Split-Path -Parent $Target
+    $tempName = ".{0}.{1}.tmp" -f ([IO.Path]::GetFileName($Target)), ([guid]::NewGuid().ToString('N'))
+    $temp = Join-Path $targetDir $tempName
+    try {
+        # Copy + verify the temp sibling first; only a fully verified file may
+        # replace the previous good backup.
+        Copy-Item $Source $temp -Force -ErrorAction Stop
+        $src = Get-Item $Source
+        $tmp = Get-Item $temp
+        if ($src.Length -ne $tmp.Length) {
+            throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $src.Length, $tmp.Length)
+        }
+        $srcHash = Get-Sha256 $Source
+        $tmpHash = Get-Sha256 $temp
+        if ($srcHash -ne $tmpHash) {
+            throw ("hash mismatch after copy: {0}" -f $Source)
+        }
+        Move-Atomic $temp $Target
+    }
+    finally {
+        if (Test-Path $temp) {
+            Remove-Item $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
     $dst = Get-Item $Target
-    if ($src.Length -ne $dst.Length) {
-        throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $src.Length, $dst.Length)
-    }
-    $srcHash = Get-Sha256 $Source
-    $dstHash = Get-Sha256 $Target
-    if ($srcHash -ne $dstHash) {
-        throw ("hash mismatch after copy: {0}" -f $Source)
-    }
-    return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $dstHash }
+    return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $tmpHash }
 }
 
 try {
@@ -126,8 +151,11 @@ try {
     }
 
     if (-not $DryRun) {
+        $manifestPath = Join-Path $Dest 'manifest.json'
+        $manifestTemp = Join-Path $Dest (".manifest.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
         $manifest | ConvertTo-Json -Depth 5 |
-            Set-Content -Path (Join-Path $Dest 'manifest.json') -Encoding utf8
+            Set-Content -Path $manifestTemp -Encoding utf8
+        Move-Atomic $manifestTemp $manifestPath
     }
     $bytes = 0
     foreach ($entry in $manifest.files) {

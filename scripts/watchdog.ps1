@@ -71,13 +71,24 @@ function Save-FleetState([int]$DegradedObservations) {
 }
 
 # Single-instance guard: Task Scheduler can overlap a slow run with the next
-# tick. A second instance must not race the first one's restarts.
+# tick. A second instance must not race the first one's restarts. An abandoned
+# mutex means the previous owner died while holding it; WaitOne throws in that
+# case, and we now own it.
 $mutex = New-Object System.Threading.Mutex($false, 'Local\FoolsGambitWatchdog')
-if (-not $mutex.WaitOne(0)) {
+$mutexAcquired = $false
+try {
+    $mutexAcquired = $mutex.WaitOne(0)
+}
+catch [System.Threading.AbandonedMutexException] {
+    $mutexAcquired = $true
+}
+if (-not $mutexAcquired) {
     Write-Output 'watchdog already running; exiting'
+    $mutex.Dispose()
     exit 0
 }
 
+function Invoke-WatchdogMain {
 $operatorAlert = $false
 $trainerCmd = Join-Path $Root 'scripts\launch_trainer.cmd'
 $fleetCmd   = Join-Path $Root 'scripts\launch_fleet.cmd'
@@ -89,22 +100,26 @@ $trainer = Get-Procs '*train.py*'
 if ($trainer.Count -eq 0) {
     $lastHeartbeat = Read-JsonFile $HeartbeatPath
     if ($lastHeartbeat -and $lastHeartbeat.stage -eq "done") {
+        # A completed run is not a crash: clear any stale restart budget so the
+        # next run starts with a full allowance.
+        $counterPath = Join-Path $Root 'data\watchdog.restarts'
+        if (Test-Path $counterPath) {
+            Remove-Item $counterPath -Force -ErrorAction SilentlyContinue
+        }
         Write-Log ("NOTE trainer run {0} completed (iteration {1}); not restarting" -f `
             $lastHeartbeat.run_id, $lastHeartbeat.iteration)
     }
     else {
         # Crash-loop guard: a trainer that cannot START (bad import, unreadable
         # state) used to be restarted every 5 minutes forever, always exiting 0.
+        # The counter is cleared ONLY by real forward progress (an advanced
+        # heartbeat iteration below), never by log-file mtime: a crashing
+        # process writes logs too, and treating that as progress made the guard
+        # ineffective.
         $counterPath = Join-Path $Root 'data\watchdog.restarts'
-        $logPath = Join-Path $Root 'data\train.err.log'
         $count = 0
         if (Test-Path $counterPath) {
             $count = [int]((Get-Content $counterPath -Raw -ErrorAction SilentlyContinue) -replace '\D', '')
-        }
-        # Progress since the last attempt clears the counter.
-        if ($count -gt 0 -and (Test-Path $logPath) -and
-            (Get-Item $logPath).LastWriteTime -gt (Get-Item $counterPath).LastWriteTime) {
-            $count = 0
         }
         if ($count -ge 3) {
             Write-Log 'ACTION trainer missing 3 times with no progress -> NOT restarting (see data\ALERT_TRAINER)'
@@ -265,9 +280,12 @@ elseif ($degradedObservations -ne 0) {
 }
 
 # --- 4. web server -----------------------------------------------------------
+# Restart decisions use the process-liveness endpoint. /api/health and
+# /api/health/ready also fold in DB/disk/champion state, which a web restart
+# cannot repair; treating those as liveness caused pointless restart loops.
 $healthy = $false
 try {
-    $r = Invoke-WebRequest 'http://127.0.0.1:8000/api/health' -UseBasicParsing -TimeoutSec 8
+    $r = Invoke-WebRequest 'http://127.0.0.1:8000/api/health/live' -UseBasicParsing -TimeoutSec 8
     $body = $r.Content | ConvertFrom-Json
     $healthy = ($r.StatusCode -eq 200 -and $body.ok -eq $true)
 }
@@ -286,13 +304,31 @@ if ((Get-Procs '*replay_latest_game*').Count -eq 0) {
 }
 
 # --- 6. disk headroom --------------------------------------------------------
-foreach ($drive in 'C', 'D') {
-    $free = (Get-PSDrive -Name $drive -ErrorAction SilentlyContinue).Free / 1GB
-    if ($null -ne $free -and $free -lt 15) {
-        Write-Log ("ACTION {0}: has only {1:N1} GB free -> pruning processed archive" -f $drive, $free)
+# Prune only spools that actually live on the low drive. The old loop pruned a
+# hardcoded D: run path even when C: was the low disk (freeing the wrong
+# volume), and missed every other run id.
+$rootDrive = (Get-Item $Root).PSDrive.Name
+foreach ($drive in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+    if ($null -eq $drive.Free) { continue }
+    $free = $drive.Free / 1GB
+    if ($free -ge 15) { continue }
+    if ($drive.Name -ne $rootDrive) {
+        Write-Log ("NOTE {0}: has only {1:N1} GB free, but run spools live on {2}:; not pruning" -f `
+            $drive.Name, $free, $rootDrive)
+        continue
+    }
+    $spools = @(Get-ChildItem -Path (Join-Path $Root 'runs\*\*\spool') -Directory -ErrorAction SilentlyContinue)
+    if ($spools.Count -eq 0) {
+        Write-Log ("NOTE {0}: has only {1:N1} GB free; no run spools found to prune" -f `
+            $drive.Name, $free)
+        continue
+    }
+    foreach ($spool in $spools) {
+        Write-Log ("ACTION {0}: has only {1:N1} GB free -> pruning {2}" -f `
+            $drive.Name, $free, $spool.FullName)
         $env:PYTHONPATH = $Root
         & (Join-Path $Root '.venv\Scripts\python.exe') -c `
-            "from training.rust_workers import prune_processed_games as p; print(p(r'runs\scratch\second-light-v2\spool', keep=2000, keep_hours=6.0))" 2>&1 |
+            "from training.rust_workers import prune_processed_games as p; print(p(r'$($spool.FullName)', keep=2000, keep_hours=6.0))" 2>&1 |
             ForEach-Object { Write-Log ("  prune: {0}" -f $_) }
     }
 }
@@ -302,7 +338,20 @@ if ((Test-Path $Log) -and ((Get-Item $Log).Length -gt 2MB)) {
     Get-Content $Log -Tail 4000 | Set-Content $Log -Encoding utf8
 }
 
-$mutex.ReleaseMutex()
-$mutex.Dispose()
-if ($operatorAlert) { exit 1 }
+return $operatorAlert
+}
+
+$alert = $false
+try {
+    $alert = Invoke-WatchdogMain
+}
+catch {
+    Write-Log ("watchdog ERROR: {0}" -f $_.Exception.Message)
+    $alert = $true
+}
+finally {
+    if ($mutexAcquired) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}
+if ($alert) { exit 1 }
 exit 0

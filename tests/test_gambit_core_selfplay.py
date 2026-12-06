@@ -49,18 +49,29 @@ def _find_dylib():
     env = os.environ.get("ORT_DYLIB_PATH")
     if env and pathlib.Path(env).is_file():
         return pathlib.Path(env)
-    candidates = [
-        ROOT / "target",
-        pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "onnxruntime" / "capi",
-        pathlib.Path(sys.prefix)
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-        / "onnxruntime"
-        / "capi",
-    ]
+    candidates = []
+    # The installed package is authoritative; sys.prefix guesses miss uv/venv
+    # layouts on some platforms (the CI Linux runner included).
+    try:
+        import onnxruntime
+
+        candidates.append(pathlib.Path(onnxruntime.__file__).resolve().parent / "capi")
+    except ImportError:
+        pass
+    candidates.extend(
+        [
+            ROOT / "target",
+            pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "onnxruntime" / "capi",
+            pathlib.Path(sys.prefix)
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+            / "onnxruntime"
+            / "capi",
+        ]
+    )
     for base in candidates:
-        for pattern in ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib"):
+        for pattern in ("onnxruntime.dll", "libonnxruntime.so*", "libonnxruntime.dylib"):
             for hit in sorted(base.glob(f"**/{pattern}")):
                 return hit
     return None

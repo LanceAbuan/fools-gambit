@@ -63,12 +63,14 @@ jobs:
             # Export/benchmark tooling imports onnxruntime directly; fail fast
             # when the declared dependency is missing from the environment.
             uv run python -c "import onnxruntime; print('onnxruntime', onnxruntime.__version__)"
-            # Build the gambit_core Rust extension into the venv first:
-            # without it, import gambit_core resolves to the crate source
-            # directory (namespace package) and every gambit test fails with
-            # AttributeError. Mirrors the documented local build:
+            # Build the gambit_core Rust extension into the venv first, WITH the
+            # ONNX Runtime feature: the default build omits selfplay_game and
+            # the ORT tests silently skip. FSG_REQUIRE_ORT=1 turns any missing
+            # model/dylib/feature into a hard failure instead of a skip.
+            # Mirrors the documented local build:
             #   uv run maturin develop --release -m gambit_core/Cargo.toml
-            uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml
+            uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml --features onnx
+            FSG_REQUIRE_ORT=1 uv run pytest -q tests/test_gambit_core_selfplay.py
             uv run pytest -q
           else
             echo "tests/ not present yet — pytest gate activates with WP-A (backend)"
@@ -93,3 +95,31 @@ jobs:
 
       - name: Lint (clippy)
         run: cargo clippy --manifest-path gambit_core/Cargo.toml --all-targets -- -D warnings
+
+  windows-scripts:
+    name: Windows scripts (PowerShell + launcher tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName, [ref]$tokens, [ref]$errors
+            ) | Out-Null
+            if ($errors) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Error $_.Message }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Launcher/backup static tests
+        run: uv run --no-project --with pytest pytest -q tests/test_launchers.py
