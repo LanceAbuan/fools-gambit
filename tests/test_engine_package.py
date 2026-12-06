@@ -15,8 +15,24 @@ def test_public_exports_resolve_lazily():
         "DeterministicStreams",
         "EventLog",
         "EventRecord",
+        "GateEvidence",
+        "GateGame",
+        "MeasurementError",
+        "PromotionPolicy",
+        "PromotionVerdict",
+        "Rating",
         "RunSpec",
+        "decide",
+        "expected_score",
+        "rate_inactive",
+        "rate_match",
+        "rate_player",
         "read_events",
+        "score_rate",
+        "sprt_bounds",
+        "sprt_state",
+        "trinomial_llr",
+        "wilson_lower_bound",
     }
     assert expected <= set(engine.__all__)
     for name in expected:
@@ -27,6 +43,7 @@ def test_importing_engine_does_not_import_live_training_or_torch():
     code = """
 import sys
 import training.engine
+import training.engine.measurement
 blocked = {
     'torch',
     'training.pipeline',
