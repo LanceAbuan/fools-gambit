@@ -116,6 +116,40 @@ def test_profile_rejects_unknown_backend():
 # --- spool record schema (versioned) -----------------------------------------
 
 
+def test_ack_failure_returns_failed_names_for_retry(tmp_path, monkeypatch):
+    from training import rust_workers as rw
+
+    write_game_record(tmp_path, _fake_record(weight_version=1))
+    games = collect_from_spool(tmp_path, want=1, timeout_s=1.0, poll_s=0.05)
+    names = claim_names(games)
+    assert len(names) == 1
+
+    real_replace = rw.os.replace
+
+    def fail_first(src, dst):
+        if str(src).endswith(names[0]):
+            raise OSError("locked")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(rw.os, "replace", fail_first)
+    moved, failed = rw.ack_spool_claims_status(tmp_path, names)
+    assert moved == 0
+    assert failed == names
+    assert (tmp_path / "inbox" / "claimed" / names[0]).exists()
+
+    monkeypatch.setattr(rw.os, "replace", real_replace)
+    moved, failed = rw.ack_spool_claims_status(tmp_path, names)
+    assert moved == 1
+    assert failed == []
+
+
+def test_weight_version_parses_with_hyphenated_worker_id():
+    from training.rust_workers import _game_weight_version
+
+    assert _game_weight_version(pathlib.Path("game-worker-1-42-deadbeef.jsonl")) == 42
+    assert _game_weight_version(pathlib.Path("game-w0-7-deadbeef.jsonl")) == 7
+
+
 def test_read_game_record_decodes_each_tensor_once(tmp_path, monkeypatch):
     """PERF-004: validation and ingestion share one decoded payload."""
     from training import rust_workers as rw

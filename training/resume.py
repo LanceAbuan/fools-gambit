@@ -16,14 +16,14 @@ Warm-start resolution — `RegimeConfig.warmstart_from` accepts:
 Anything unresolvable logs a warning and returns None: a missing warm start
 must degrade to a fresh run, never crash one.
 
-State-file format (audit F-2): the replay buffer persists as an fp16 npz blob
-(`buffer_npz`) instead of a pickled per-example list -- planes are 0/1 and
-value targets are game outcomes, both exact in fp16; policy targets round at
-~1e-3 relative (see _BUFFER_FP16). TRN-006 adds the per-row `policy_masks`
-vector so PCR value-only rows (mask 0.0) stay masked across a restart; blobs
-written before it default every row to 1.0 with a warning. Legacy state files
-(pickled `buffer_examples`) still restore, and only the newest
-STATE_FILES_TO_KEEP state files are kept on disk.
+State-file format (audit F-2): the replay buffer persists as an npz blob
+(`buffer_npz`) instead of a pickled per-example list. v1 planes are 0/1 and
+stay fp16; v2 planes stay fp32 because repetition planes contain 1/3 and 2/3.
+Policy targets round at ~1e-3 relative in fp16 (see _BUFFER_FP16). TRN-006 adds
+the per-row `policy_masks` vector so PCR value-only rows (mask 0.0) stay masked
+across a restart; blobs written before it default every row to 1.0 with a
+warning. Legacy state files (pickled `buffer_examples`) still restore, and only
+the newest STATE_FILES_TO_KEEP state files are kept on disk.
 """
 from __future__ import annotations
 
@@ -48,17 +48,18 @@ log = logging.getLogger(__name__)
 
 STATE_PREFIX = "state-"
 # Audit F-2: the replay buffer dominates state-file size (~26 KB/example as a
-# pickled list). Tensors persist as an fp16 npz blob instead: planes are 0/1
-# and value targets are game outcomes, both exact in fp16; policy targets take
-# ~1e-3 relative rounding, which is acceptable for resume fidelity. Flip to
-# False for exact-fp32 state files (roughly 2x larger).
+# pickled list). Tensors persist as an npz blob: v1 planes are 0/1 (fp16-exact),
+# v2 planes stay fp32 because repetition planes contain 1/3 and 2/3, and policy
+# targets take ~1e-3 relative rounding in fp16. Flip to False for exact-fp32
+# policies too (roughly 2x larger).
 _BUFFER_FP16 = True
 # Audit F-2: state files previously accumulated unbounded (one full-buffer
 # dump per checkpoint); keep only the newest few.
 STATE_FILES_TO_KEEP = 2
-# Memory bound on the persisted replay buffer: 30k fp16 examples is ~0.5 GB.
-# The in-RAM buffer can be larger; persistence only needs a representative
-# window, and a bounded blob cannot OOM the trainer under a small pagefile.
+# Memory bound on the persisted replay buffer: 30k v1 examples is ~0.5 GB;
+# v2 planes are fp32 and therefore larger. The in-RAM buffer can be larger;
+# persistence only needs a representative window, and a bounded blob cannot
+# OOM the trainer under a small pagefile.
 MAX_PERSISTED_EXAMPLES = 30_000
 
 
@@ -180,15 +181,16 @@ class ReplayBufferLike(Protocol):
 def _buffer_npz_bytes(examples: list[dict[str, Any]]) -> bytes:
     """Encode replay examples as an in-memory npz (planes, policies, values, masks).
 
-    Built row-by-row into a preallocated fp16 array: the old np.stack of 100k
+    Built row-by-row into preallocated arrays: the old np.stack of 100k
     float32 planes materialised a 2.6 GB temporary and, with the fleet running
     under a small Windows pagefile, raised `_ArrayMemoryError: unable to
     allocate 2.48 GiB` - which killed the trainer every few iterations
     (2026-11-27 crash loop). Persisting the newest MAX_PERSISTED_EXAMPLES keeps
-    the blob bounded regardless of the in-RAM buffer size.
+    the blob bounded regardless of the in-RAM buffer size. v1 planes use fp16;
+    v2 planes use fp32 so repetition fractions stay exact.
 
     TRN-006: `policy_masks` rides in the same npz as an fp32 vector (0.0 on PCR
-    value-only rows, 1.0 elsewhere). It is stored separately from the fp16
+    value-only rows, 1.0 elsewhere). It is stored separately from the policy
     tensors so a mask is never lost to quantisation; rows without the key
     (legacy callers) persist as 1.0.
     """
@@ -203,7 +205,11 @@ def _buffer_npz_bytes(examples: list[dict[str, Any]]) -> bytes:
     count = len(examples)
     if count:
         first_planes = np.asarray(examples[0]["board_tensor"])
-        planes = np.empty((count, *first_planes.shape), dtype=dtype)
+        # v2 repetition planes contain 1/3 and 2/3, which are not fp16-exact.
+        # Keep v2 planes in fp32 so resume reproduces the original tensors;
+        # v1 planes are binary and stay fp16 to bound state size.
+        planes_dtype = np.float32 if first_planes.shape[0] == 104 else dtype
+        planes = np.empty((count, *first_planes.shape), dtype=planes_dtype)
         policies = np.empty((count, np.asarray(examples[0]["policy"]).shape[0]), dtype=dtype)
         for index, ex in enumerate(examples):
             planes[index] = ex["board_tensor"]  # per-row cast, no giant temp
@@ -302,9 +308,10 @@ def save_run_state(
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
-    Buffer tensors go in as an fp16 npz blob (see _BUFFER_FP16): the pickled
-    per-example list this replaced cost ~26 KB/example and made night-profile
-    state files multi-GB. The blob also carries the per-row policy mask
+    Buffer tensors go in as an npz blob (v1 planes fp16, v2 planes fp32; see
+    _BUFFER_FP16): the pickled per-example list this replaced cost ~26 KB/example
+    and made night-profile state files multi-GB. The blob also carries the
+    per-row policy mask
     (TRN-006), so PCR value-only rows stay masked after a restart. `ema_state`
     (TRN-006) pairs the EMA shadow with this exact model/optimizer generation;
     it is None when EMA is disabled or the state predates pairing. Older state

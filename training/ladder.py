@@ -94,9 +94,15 @@ class LadderConfig:
             raise ValueError("min_games/min_decisive_games must be >= 0")
 
     def scheduled_minutes(self) -> tuple[float, ...]:
-        """5/10/15/20 then every `repeat_every_minutes` (40, 60, ...)."""
+        """Preview the schedule: markers, then repeats through a long horizon.
+
+        ``due_snapshot_minutes`` computes repeats directly and is not bounded by
+        this preview; the old 1440-minute horizon silently stopped wall-clock
+        checkpoints after one day.
+        """
         tail_start = self.markers_minutes[-1] + self.repeat_every_minutes
-        return (*self.markers_minutes, *np.arange(tail_start, 1441.0, self.repeat_every_minutes))
+        horizon = max(1441.0, tail_start + self.repeat_every_minutes * 1000)
+        return (*self.markers_minutes, *np.arange(tail_start, horizon, self.repeat_every_minutes))
 
 
 def due_snapshot_minutes(
@@ -107,11 +113,26 @@ def due_snapshot_minutes(
     Pure function of (schedule, elapsed, last snapshot) so it is unit-testable
     with a fake clock.
     """
-    return [
-        m
-        for m in config.scheduled_minutes()
-        if last_snapshot_minute < m <= elapsed_minutes
+    due = [
+        m for m in config.markers_minutes if last_snapshot_minute < m <= elapsed_minutes
     ]
+    # Repeats are unbounded: compute the first due repeat directly instead of
+    # iterating a finite schedule (the old 1440-minute horizon stopped all
+    # wall-clock checkpoints after 24 h).
+    tail_start = config.markers_minutes[-1] + config.repeat_every_minutes
+    if elapsed_minutes >= tail_start:
+        if last_snapshot_minute < tail_start:
+            candidate = tail_start
+        else:
+            steps = int(
+                (last_snapshot_minute - tail_start) // config.repeat_every_minutes
+            ) + 1
+            candidate = tail_start + steps * config.repeat_every_minutes
+        while candidate <= elapsed_minutes:
+            if candidate > last_snapshot_minute:
+                due.append(candidate)
+            candidate += config.repeat_every_minutes
+    return due
 
 
 def wilson_lower_bound(score: float, games: int, z: float = 1.96) -> float:
@@ -334,6 +355,10 @@ class Arena:
         self.candidate_evaluator = candidate_evaluator
         self.champion_evaluator = champion_evaluator
         self.config = config
+        # Set by ``match`` while an SPRT early-stopped match is iterating.
+        # Kept as instance state (rather than a new run() kwarg) so subclasses
+        # and test doubles that override run(candidate, champion) keep working.
+        self._force_sequential = False
 
     def _opening_fens(self, games: int) -> tuple[str, ...]:
         """One FEN per planned game, or () when randomization is off."""
@@ -341,18 +366,25 @@ class Arena:
             return ()
         return sample_gate_openings(games, self.config.opening_seed)
 
-    def run(self, candidate_tag: str, champion_tag: str) -> Iterator[tuple[str, str, str]]:
+    def run(
+        self,
+        candidate_tag: str,
+        champion_tag: str,
+        *,
+        sequential: bool = False,
+    ) -> Iterator[tuple[str, str, str]]:
         """Play the match game by game; yields (result, candidate_color, termination).
 
         With `config.parallel > 1` the games run concurrently and are yielded
-        in completion order. SPRT early stopping (disabled by default) stops
-        consuming the iterator, so with parallelism a few already-in-flight
-        games finish unobserved — the played set is a prefix-in-spirit, never
-        a different decision rule.
+        in completion order. ``sequential=True`` (or the internal
+        ``_force_sequential`` flag used by ``match`` for SPRT early stopping)
+        forces one-at-a-time, color-ordered play so an early stop is a balanced
+        prefix rather than an arbitrary completion-order subset.
         """
         games = self.config.games + (self.config.games % 2)  # balance colors
         openings = self._opening_fens(games)
-        parallel = max(1, min(self.config.parallel, games))
+        force_sequential = sequential or self._force_sequential
+        parallel = 1 if force_sequential else max(1, min(self.config.parallel, games))
 
         def play_one(game_index: int) -> tuple[str, str, str]:
             candidate_is_white = game_index % 2 == 0
@@ -392,6 +424,28 @@ class Arena:
                 log.info("[GATE] progress %d/%d games", done, games)
                 yield future.result()
 
+    def _run_for_match(
+        self,
+        candidate_tag: str,
+        champion_tag: str,
+        *,
+        force_sequential: bool,
+    ) -> Iterator[tuple[str, str, str]]:
+        """Iterate ``run`` with SPRT-safe ordering, preserving override signatures.
+
+        ``match`` must not pass a ``sequential=`` keyword through to ``run``:
+        subclasses and test doubles may still implement the original
+        ``run(candidate_tag, champion_tag)`` signature. The flag is scoped to
+        the generator's lifetime and restored even when the consumer stops
+        early.
+        """
+        previous = self._force_sequential
+        self._force_sequential = previous or force_sequential
+        try:
+            yield from self.run(candidate_tag, champion_tag)
+        finally:
+            self._force_sequential = previous
+
     def match(
         self,
         candidate_tag: str,
@@ -416,7 +470,9 @@ class Arena:
         wins = draws = losses = 0
         games = 0
         played_openings: list[str] = []
-        for result, candidate_color, _termination in self.run(candidate_tag, champion_tag):
+        for result, candidate_color, _termination in self._run_for_match(
+            candidate_tag, champion_tag, force_sequential=early_stop
+        ):
             games += 1
             if on_progress is not None:
                 on_progress(games, planned)

@@ -121,6 +121,23 @@ class TestNpzRoundtrip:
             np.testing.assert_array_equal(got["policy"], want["policy"])
             assert float(got["value"]) == want["value"]
 
+    def test_v2_repetition_planes_are_fp32_exact(self, tmp_path):
+        """v2 repetition planes (1/3, 2/3) must survive resume exactly."""
+        paths = create_run(get_regime("scratch"), "npz-v2", base_dir=tmp_path)
+        planes = np.zeros((104, 8, 8), dtype=np.float32)
+        planes[101, 0, 0] = 1.0 / 3.0
+        planes[102, 0, 0] = 2.0 / 3.0
+        buffer = TrainingBuffer(max_size=10)
+        buffer.add([
+            {"board_tensor": planes, "policy": _one_hot_policy(7, 1.0), "value": 0.0}
+        ])
+        _save(paths, 1, buffer)
+        state = load_latest_run_state(paths)
+        assert state is not None
+        restored = TrainingBuffer(max_size=10)
+        _restore_into(state, restored)
+        assert np.array_equal(restored.buffer[0]["board_tensor"], planes)
+
     def test_fp16_policy_rounding_is_bounded(self, tmp_path):
         """The documented fp16 caveat: policy targets round at ~1e-3."""
         paths = create_run(get_regime("scratch"), "npz-round", base_dir=tmp_path)

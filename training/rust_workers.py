@@ -400,9 +400,14 @@ def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPla
 
 
 def _game_weight_version(path: Path) -> int | None:
-    """Weight version parsed from ``game-<worker>-<wv>-<hash>.jsonl``."""
+    """Weight version parsed from ``game-<worker>-<wv>-<hash>.jsonl``.
+
+    Worker ids may contain ``-``; the version is the second-to-last field.
+    """
     parts = path.stem.split("-")
-    if len(parts) >= 3 and parts[2].isdigit():
+    if len(parts) >= 4 and parts[-2].isdigit():
+        return int(parts[-2])
+    if len(parts) == 3 and parts[2].isdigit():
         return int(parts[2])
     return None
 
@@ -557,28 +562,46 @@ def claim_names(records: list[dict[str, Any]]) -> list[str]:
     return [str(r[CLAIM_KEY]) for r in records if isinstance(r.get(CLAIM_KEY), str)]
 
 
-def ack_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+def ack_spool_claims_status(
+    spool_dir: Path | str, names: list[str]
+) -> tuple[int, list[str]]:
     """Move committed claims ``claimed/ -> processed/`` after a durable save.
 
-    Called only after the run state that contains the claimed games is safely
-    on disk. Missing files are ignored (already acknowledged or recovered).
+    Returns ``(moved, failed_names)``. Missing files are treated as already
+    acknowledged (recovered or moved by a prior attempt). A failed move stays
+    in ``failed_names`` so the caller can retry it on the next durable save
+    instead of silently losing track of a game that was already trained on.
     """
     if not names:
-        return 0
+        return 0, []
     claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
     processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
-    processed.mkdir(parents=True, exist_ok=True)
+    try:
+        processed.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.error("[RUST-SPOOL] cannot create processed dir: %s", exc)
+        return 0, list(names)
     moved = 0
+    failed: list[str] = []
     for name in names:
         src = claimed / name
         if not src.is_file():
             continue
-        with contextlib.suppress(OSError):
+        try:
             os.replace(src, processed / name)
-            moved += 1
+        except OSError as exc:
+            log.warning("[RUST-SPOOL] could not acknowledge %s: %s", name, exc)
+            failed.append(name)
+            continue
+        moved += 1
     if moved:
         log.info("[RUST-SPOOL] acknowledged %d claimed game(s)", moved)
-    return moved
+    return moved, failed
+
+
+def ack_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Compatibility wrapper returning only the acknowledged count."""
+    return ack_spool_claims_status(spool_dir, names)[0]
 
 
 def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:

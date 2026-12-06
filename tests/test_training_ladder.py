@@ -70,6 +70,13 @@ class TestLadderSchedule:
         config = LadderConfig(markers_minutes=(2.0, 4.0), repeat_every_minutes=4.0)
         assert due_snapshot_minutes(config, 9.0, 0.0) == [2.0, 4.0, 8.0]
 
+    def test_repeats_continue_past_one_day(self):
+        """Wall-clock checkpoints must not stop at the old 1440-minute horizon."""
+        config = LadderConfig()
+        assert due_snapshot_minutes(config, 1500.0, 1490.0) == [1500.0]
+        assert due_snapshot_minutes(config, 3000.0, 2990.0) == [3000.0]
+        assert max(config.scheduled_minutes()) > 1440.0
+
     def test_invalid_config_rejected(self):
         with pytest.raises(ValueError):
             LadderConfig(markers_minutes=())
@@ -151,6 +158,16 @@ class TestArena:
     def test_odd_games_rounded_to_even(self):
         arena = Arena(self._stub(0.0), self._stub(0.0), ArenaConfig(games=5, num_simulations=2, max_plies=2))
         assert len(list(arena.run("c", "c2"))) == 6
+
+    def test_sequential_flag_forces_color_order(self):
+        """SPRT early stopping must play a balanced, ordered prefix."""
+        arena = Arena(
+            self._stub(0.0),
+            self._stub(0.0),
+            ArenaConfig(games=4, parallel=4, num_simulations=1, max_plies=2),
+        )
+        colors = [color for _result, color, _term in arena.run("c", "c2", sequential=True)]
+        assert colors == ["white", "black", "white", "black"]
 
     def test_reduced_sim_budget_configurable(self):
         """§5.1: arena sims are reduced vs training's 400-800 via config."""
