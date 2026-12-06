@@ -186,13 +186,14 @@ class RunEvent:
     @classmethod
     def from_dict(cls, data: object) -> RunEvent:
         _require(isinstance(data, dict), "run event must be an object")
-        required = {"key", "action", "payload", "artifact_id"}
-        _require(set(data) == required, f"run event fields must be {sorted(required)}")
+        required = {"key"}
+        optional = required | {"action", "payload", "artifact_id"}
+        _require(required <= set(data) <= optional, "invalid run event fields")
         return cls(
             key=TransitionKey.from_dict(data["key"]),
-            action=data["action"],
-            payload=data["payload"],
-            artifact_id=data["artifact_id"],
+            action=data.get("action", "complete"),
+            payload=data.get("payload", {}),
+            artifact_id=data.get("artifact_id"),
         )
 
     def to_event_record(self, seq: int, ts: float) -> EventRecord:

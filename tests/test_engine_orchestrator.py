@@ -224,6 +224,40 @@ def test_replay_accepts_generator_and_ignores_non_run_records():
     assert replay_event_records("run-1", records).phase is RunPhase.OPTIMIZE
 
 
+def test_event_from_dict_defaults_optional_fields():
+    event = RunEvent.from_dict({"key": key("collect").to_dict()})
+    assert event.action == "complete"
+    assert event.payload_dict == {}
+    assert event.artifact_id is None
+
+
+def test_schema_version_survives_transitions():
+    machine = RunStateMachine()
+    state = RunState(run_id="run-1", schema_version=7)
+    state = machine.apply(state, event(RunPhase.COLLECT))
+    assert state.schema_version == 7
+    assert RunState.from_dict(state.to_dict()).schema_version == 7
+
+
+def test_transition_alias_matches_apply():
+    machine = RunStateMachine()
+    state = machine.initial("run-1")
+    request = event(RunPhase.COLLECT)
+    assert machine.transition(state, request) == machine.apply(state, request)
+
+
+def test_non_string_artifact_name_is_rejected():
+    machine = RunStateMachine()
+    state = machine.initial("run-1")
+    for phase in (RunPhase.COLLECT, RunPhase.COMMIT_DATA, RunPhase.OPTIMIZE):
+        state = machine.apply(state, event(phase))
+    with pytest.raises(OrchestratorError):
+        machine.apply(
+            state,
+            event(RunPhase.PUBLISH, payload={"artifact_name": 7}, artifact_id="a" * 64),
+        )
+
+
 def test_invalid_events_and_state_are_rejected():
     with pytest.raises(OrchestratorError):
         RunStateMachine(max_iterations=0)
