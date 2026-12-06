@@ -46,14 +46,13 @@ web-next/
   package.json
   vite.config.ts
   tsconfig.json
-  svelte.config.js
   scripts/
     write-build-manifest.mjs
     check-no-legacy-imports.mjs
   src/
-    main.ts
+    main.tsx
     app/
-      App.svelte
+      App.tsx
       router.ts
       routes.ts
       providers.ts
@@ -87,11 +86,11 @@ web-next/
         watch.ts
         metrics.ts
       state/
-        session.svelte.ts
-        settings.svelte.ts
-        play.svelte.ts
-        watch.svelte.ts
-        metrics.svelte.ts
+        session.ts
+        settings.ts
+        play.ts
+        watch.ts
+        metrics.ts
       chess/
         demo.ts
         notation.ts
@@ -101,11 +100,12 @@ web-next/
         format.ts
         storage.ts
         logger.ts
+        motion.ts
     routes/
-      HomeRoute.svelte
-      PlayRoute.svelte
-      WatchRoute.svelte
-      AboutRoute.svelte
+      HomeRoute.tsx
+      PlayRoute.tsx
+      WatchRoute.tsx
+      AboutRoute.tsx
   tests/
     api/
     state/
@@ -124,9 +124,13 @@ web-next/
 - `app` may import features, components, and lib.
 - Features may import components and lib, but not other features' internals.
 - Components may import design and lib utilities, but not feature stores.
-- `lib/api` and `lib/schemas` are framework-light and testable without Svelte.
-- `lib/state` owns reactive stores and imports API/schemas.
+- `lib/api` and `lib/schemas` are framework-light and testable without React.
+- `lib/state` owns external stores and imports API/schemas.
 - `design` contains no feature-specific selectors.
+- Radix primitives are wrapped by `components/ui`; features do not import Radix
+  directly.
+- Motion variants and transitions are centralized; features do not invent
+  one-off animation curves.
 - `chess` contains no network code.
 - Tests may import public module entry points, not private implementation details.
 
@@ -226,8 +230,12 @@ Connection rules:
 
 - Build directory: `web/dist`.
 - Required: `index.html`, `assets/`, and the build manifest.
-- `index.html` must contain the expected application mount element.
+- `index.html` must contain the expected application mount element (`id="app"`).
+- React mounts into that element; the legacy React app's `id="root"` convention
+  is not reused.
 - The server must continue to reject a stale or non-canonical bundle.
+- Rename Svelte-specific server helper/test language to framework-neutral SPA
+  terminology during cutover.
 - The new build must not depend on files outside `web/dist` at runtime.
 - Hashed assets should be cacheable; `index.html` should remain revalidatable.
 
@@ -276,6 +284,42 @@ Define tokens for:
 - Board exposes a text/grid alternative and keyboard move controls.
 - Route changes announce the new page title.
 
+### 3.5 Visual direction and motion
+
+The selected direction is a sleek, modern chess club: premium typography,
+confident negative space, high-contrast surfaces, one disciplined accent, and a
+board that feels like the centerpiece rather than a widget.
+
+Required design artifacts:
+
+- Two or three high-fidelity desktop and mobile concepts.
+- A type specimen, color/material sheet, and board treatment.
+- A primitive gallery showing every interaction state.
+- A short motion study for route, dialog, toast, and piece movement.
+- Light and dark versions of the same composition.
+
+Motion rules:
+
+- Use Motion with shared variants from `lib/utils/motion.ts`.
+- Animate route transitions, panels, dialogs, toasts, and piece movement.
+- Keep interaction response immediate; animation must be interruptible.
+- Prefer transform and opacity; avoid layout-thrashing properties.
+- Use subtle depth and shadow rather than excessive blur or glass effects.
+- Honor reduced motion without removing state feedback.
+
+Anti-goals:
+
+- No generic admin dashboard, template hero, or component-library demo look.
+- No default Radix styling left visible.
+- No arbitrary gradients, glows, pill overload, or decorative noise.
+- No desktop layout merely scaled down for mobile.
+
+Visual acceptance:
+
+- The owner approves the selected concept before feature implementation.
+- The primitive gallery demonstrates the intended finish.
+- Final screenshots and a motion capture are reviewed at cutover.
+
 ## 4. Routing and shell
 
 Routes:
@@ -289,7 +333,8 @@ Routes:
 
 Router requirements:
 
-- Use History API with a single `popstate` listener.
+- Use React Router with one router instance and route objects in `app/`.
+- Use lazy route modules and route-level error boundaries.
 - Preserve direct-link and hard-refresh behavior through the server fallback.
 - Unknown paths render a not-found route with links to Home and Play.
 - Navigation does not recreate the WebSocket singleton.
@@ -301,12 +346,19 @@ Router requirements:
 
 ### 5.1 Store boundaries
 
+Use small external stores (Zustand) with selector-based React bindings. Stores
+remain plain TypeScript modules so protocol and state tests do not need a
+component tree.
+
 - `session`: server reachability, socket status, and global errors.
 - `settings`: theme, motion, sound if added, and board preferences.
 - `play`: active game identity, capability, snapshot, orientation, selection,
   pending mutation, and demo state.
 - `watch`: lobby, run-scoped live games, finishes, and journal window.
 - `metrics`: latest metrics, checkpoint list, and freshness metadata.
+
+React components subscribe to narrow selectors. The board and live grid must
+not subscribe to the entire store.
 
 ### 5.2 Reducer rules
 
@@ -316,7 +368,10 @@ Router requirements:
 - A failed mutation leaves the last authoritative snapshot intact.
 - UI-only state (selection, dialogs, hover) never enters server payloads.
 - Derived values are computed from explicit state, not hidden mutable objects.
-- Timers and socket callbacks dispatch actions rather than mutating components.
+- Timers and socket callbacks dispatch store actions rather than mutating
+  components.
+- Selectors return stable references where practical to avoid render churn.
+- Server state is not copied into component-local state.
 
 ### 5.3 Persistence rules
 
@@ -345,12 +400,14 @@ Depends on: none
 
 Implementation:
 
-1. Scaffold Svelte 5, Vite, TypeScript, Vitest, and Playwright.
-2. Add `check`, `test`, `build`, and `e2e` scripts.
-3. Add a CI job that installs and builds only `web-next/`.
-4. Add a check that fails on imports or references to `web/` and `web-react/`.
-5. Keep the existing web job unchanged until cutover.
-6. Document the temporary two-workspace arrangement.
+1. Scaffold React, Vite, and TypeScript.
+2. Add Motion, Radix primitives, Zod, and small external stores.
+3. Add Vitest, React Testing Library, and Playwright.
+4. Add `typecheck`, `test`, `build`, and `e2e` scripts.
+5. Add a CI job that installs and builds only `web-next/`.
+6. Add a check that fails on imports or references to `web/` and `web-react/`.
+7. Keep the existing web job unchanged until cutover.
+8. Document the temporary two-workspace arrangement.
 
 Tests to add:
 
@@ -370,16 +427,17 @@ Rollback:
 
 Priority: P0
 Owner: design
-Files: `web-next/src/design/**`, `web-next/src/lib/state/settings.svelte.ts`
+Files: `web-next/src/design/**`, `web-next/src/lib/state/settings.ts`
 Depends on: FND-001
 
 Implementation:
 
 1. Define the token taxonomy and light/dark themes.
 2. Add typography, spacing, motion, and breakpoint scales.
-3. Implement theme initialization before first paint.
-4. Persist only the theme preference under a new key.
-5. Add reduced-motion and contrast rules.
+3. Produce high-fidelity desktop and mobile visual concepts.
+4. Implement theme initialization before first paint.
+5. Persist only the theme preference under a new key.
+6. Add reduced-motion and contrast rules.
 
 Tests to add:
 
@@ -406,11 +464,13 @@ Depends on: FND-002
 
 Implementation:
 
-1. Build button, icon button, field, select, dialog, tabs, toast, tooltip,
+1. Wrap Radix primitives with project-specific styling and APIs.
+2. Build button, icon button, field, select, dialog, tabs, toast, tooltip,
    badge, card, spinner, skeleton, and empty-state primitives.
-2. Give every primitive explicit interaction states.
-3. Add keyboard and focus behavior.
-4. Add a primitive gallery route available only in development/test builds.
+3. Give every primitive explicit interaction states.
+4. Add keyboard and focus behavior.
+5. Add centralized Motion variants for overlays and feedback.
+6. Add a primitive gallery route available only in development/test builds.
 
 Tests to add:
 
@@ -422,6 +482,7 @@ Acceptance:
 
 - Primitives have no feature imports.
 - Keyboard and touch interaction works without feature context.
+- The gallery demonstrates the approved premium visual direction.
 
 Rollback:
 
@@ -432,12 +493,12 @@ Rollback:
 Priority: P0
 Owner: platform
 Files: `web-next/src/app/**`, `web-next/src/routes/**`,
-`web-next/src/main.ts`, `web-next/index.html`
+`web-next/src/main.tsx`, `web-next/index.html`
 Depends on: FND-002, FND-003
 
 Implementation:
 
-1. Implement History API routing and route metadata.
+1. Implement React Router route objects and metadata.
 2. Add responsive navigation, footer, and connection indicator.
 3. Add route-level lazy loading and error boundaries.
 4. Add not-found handling and document-title updates.
@@ -446,7 +507,7 @@ Implementation:
 Tests to add:
 
 - Direct route resolution and unknown-route fallback.
-- `popstate` updates the active route.
+- Back/forward navigation updates the active route.
 - Route changes do not recreate the socket singleton.
 
 Acceptance:
@@ -472,10 +533,11 @@ Implementation:
 
 1. Implement the request wrapper with credentials and token header support.
 2. Define typed errors for HTTP and network failures.
-3. Add runtime schemas for health, game, archive, metrics, and checkpoints.
-4. Normalize archive `id`/`game_id` aliases.
-5. Keep PGN as a text response.
-6. Redact tokens and private payloads from diagnostics.
+3. Add Zod schemas for health, game, archive, metrics, and checkpoints.
+4. Infer TypeScript types from schemas where practical.
+5. Normalize archive `id`/`game_id` aliases.
+6. Keep PGN as a text response.
+7. Redact tokens and private payloads from diagnostics.
 
 Tests to add:
 
@@ -537,7 +599,7 @@ Rollback:
 
 Priority: P0
 Owner: play
-Files: `web-next/src/lib/state/play.svelte.ts`,
+Files: `web-next/src/lib/state/play.ts`,
 `web-next/src/lib/schemas/play.ts`, `web-next/tests/state/play.test.ts`
 Depends on: FND-005, FND-006
 
@@ -612,7 +674,7 @@ Rollback:
 Priority: P1
 Owner: play
 Files: `web-next/src/features/play/**`,
-`web-next/src/routes/PlayRoute.svelte`, `web-next/e2e/play.spec.ts`
+`web-next/src/routes/PlayRoute.tsx`, `web-next/e2e/play.spec.ts`
 Depends on: PLAY-001, PLAY-002
 
 Implementation:
@@ -646,7 +708,7 @@ Rollback:
 Priority: P1
 Owner: play
 Files: `web-next/src/lib/chess/demo.ts`,
-`web-next/src/lib/state/play.svelte.ts`,
+`web-next/src/lib/state/play.ts`,
 `web-next/tests/chess/demo.test.ts`
 Depends on: PLAY-001, PLAY-002
 
@@ -712,7 +774,7 @@ Rollback:
 
 Priority: P0
 Owner: watch
-Files: `web-next/src/lib/state/watch.svelte.ts`,
+Files: `web-next/src/lib/state/watch.ts`,
 `web-next/src/lib/schemas/watch.ts`,
 `web-next/tests/state/watch.test.ts`
 Depends on: FND-006
@@ -782,7 +844,7 @@ Rollback:
 Priority: P1
 Owner: watch
 Files: `web-next/src/features/watch/**`,
-`web-next/src/lib/state/metrics.svelte.ts`,
+`web-next/src/lib/state/metrics.ts`,
 `web-next/src/components/charts/**`,
 `web-next/tests/state/metrics.test.ts`
 Depends on: WATCH-001
@@ -819,7 +881,7 @@ Rollback:
 Priority: P1
 Owner: watch
 Files: `web-next/src/features/watch/**`,
-`web-next/src/lib/state/session.svelte.ts`,
+`web-next/src/lib/state/session.ts`,
 `web-next/e2e/watch.spec.ts`
 Depends on: WATCH-001, FND-006
 
@@ -853,8 +915,8 @@ Priority: P2
 Owner: content
 Files: `web-next/src/features/home/**`,
 `web-next/src/features/about/**`,
-`web-next/src/routes/HomeRoute.svelte`,
-`web-next/src/routes/AboutRoute.svelte`
+`web-next/src/routes/HomeRoute.tsx`,
+`web-next/src/routes/AboutRoute.tsx`
 Depends on: FND-004
 
 Implementation:
@@ -892,11 +954,12 @@ Depends on: FND-005, FND-006
 
 Implementation:
 
-1. Configure Vitest for pure TypeScript and Svelte state tests.
-2. Add fake timers and a controllable WebSocket test double.
-3. Add REST fixtures for success and error payloads.
-4. Run tests in CI with coverage for protocol and state modules.
-5. Keep tests independent of the developer's local services.
+1. Configure Vitest for pure TypeScript, store, and React component tests.
+2. Add React Testing Library for primitive and feature interaction tests.
+3. Add fake timers and a controllable WebSocket test double.
+4. Add REST fixtures for success and error payloads.
+5. Run tests in CI with coverage for protocol and state modules.
+6. Keep tests independent of the developer's local services.
 
 Tests to add:
 
@@ -965,7 +1028,9 @@ Implementation:
 3. Run automated accessibility checks.
 4. Add keyboard-only play and dialog flows.
 5. Test reduced motion and both themes.
-6. Review screenshots manually and record defects.
+6. Capture motion for route, dialog, toast, and board transitions.
+7. Review screenshots and motion manually against the approved concept.
+8. Record visual defects, not just functional failures.
 
 Tests to add:
 
@@ -980,7 +1045,9 @@ Acceptance:
 
 - Zero console errors and failed requests.
 - Zero critical or serious automated accessibility violations.
-- Screenshots are reviewed, not merely generated.
+- Screenshots and motion are reviewed, not merely generated.
+- No default Radix or template styling is visible.
+- The owner approves the visual result.
 
 Rollback:
 
@@ -998,9 +1065,10 @@ Implementation:
 
 1. Set initial and per-route JavaScript/CSS budgets.
 2. Fail CI when budgets are exceeded without an approved update.
-3. Measure route transition and board interaction responsiveness.
-4. Bound journal, finishes, and live-game collections.
-5. Check listener and timer cleanup after repeated navigation.
+3. Measure route transition, Motion, and board interaction responsiveness.
+4. Verify narrow store selectors prevent unrelated React rerenders.
+5. Bound journal, finishes, and live-game collections.
+6. Check listener and timer cleanup after repeated navigation.
 
 Tests to add:
 
@@ -1008,10 +1076,12 @@ Tests to add:
 - Repeated navigation does not increase listener counts.
 - A long journal fixture keeps DOM nodes bounded.
 - A multi-game fixture updates only affected boards.
+- Store updates do not rerender unrelated routes or panels.
+- Motion remains smooth without layout thrash.
 
 Acceptance:
 
-- Initial JavaScript target: at most 200 KB gzip.
+- Initial JavaScript target: at most 250 KB gzip.
 - Initial CSS target: at most 40 KB gzip.
 - No unbounded growth during a long Watch session.
 
@@ -1031,8 +1101,8 @@ Implementation:
 
 1. Review token flow from new-game response through REST and WS.
 2. Verify tokens never enter URLs, storage, logs, or error messages.
-3. Ensure server text renders through escaped Svelte bindings.
-4. Avoid `{@html}` for server-provided content.
+3. Ensure server text renders through escaped React text bindings.
+4. Avoid `dangerouslySetInnerHTML` for server-provided content.
 5. Validate external links and use safe rel attributes.
 6. Confirm cookies use the server's supported attributes.
 
@@ -1098,17 +1168,20 @@ Depends on: CUT-001
 Implementation:
 
 1. Point the web CI job at the promoted `web/`.
-2. Run unit, browser, build, and artifact verification in CI.
+2. Run typecheck, unit, browser, build, and artifact verification in CI.
 3. Keep the server's canonical artifact checks.
-4. Update README and architecture docs to describe the new client.
-5. Mark old frontend plans as historical rather than current.
-6. Update the TODO with cutover status and rollback point.
+4. Rename Svelte-specific server helper/test language to framework-neutral SPA
+   terminology.
+5. Update README and architecture docs to describe the new React client.
+6. Mark old frontend plans as historical rather than current.
+7. Update the TODO with cutover status and rollback point.
 
 Tests to add:
 
 - CI builds the promoted path.
-- Server serves the new artifact.
+- Server serves the new React artifact.
 - A stale/non-canonical artifact is rejected.
+- Server helper/test names no longer imply Svelte.
 - Documentation references resolve.
 
 Acceptance:
@@ -1133,8 +1206,9 @@ Implementation:
 2. Verify direct links, assets, manifest, and cache behavior.
 3. Exercise play, watch, reconnect, and offline flows.
 4. Capture the final screenshot matrix and console/network log.
-5. Record the rollback commit and observation window.
-6. Keep the old artifact available only through git/history, not a parallel
+5. Capture motion for route, dialog, toast, and board transitions.
+6. Record the rollback commit and observation window.
+7. Keep the old artifact available only through git/history, not a parallel
    production path.
 
 Tests to add:
@@ -1143,6 +1217,7 @@ Tests to add:
 - Static mount and SPA fallback tests.
 - Asset MIME/404 checks.
 - Final mobile and desktop screenshot review.
+- Final motion review against the approved concept.
 
 Acceptance:
 
@@ -1278,7 +1353,8 @@ Before opening the cutover PR:
 - [ ] Parity checklist is signed off.
 - [ ] Unit, contract, browser, visual, accessibility, and security gates pass.
 - [ ] Bundle budgets pass.
-- [ ] The owner has approved the visual direction and screenshots.
+- [ ] The owner has approved the visual direction, screenshots, and motion
+      review.
 - [ ] Rollback commit and redeploy steps are written down.
 - [ ] No open P0/P1 frontend defects remain.
 
@@ -1308,16 +1384,19 @@ After merge:
 - The new app satisfies the parity checklist.
 - All quality gates pass in CI.
 - The server serves the new build and rejects stale artifacts.
-- The owner has approved the visual result.
+- The owner has approved the visual result, including motion and both themes.
+- The interface meets the visual excellence bar at mobile and desktop sizes.
 - The rollback point and observation results are documented.
 - Follow-up features are separate tickets.
 - Maintenance automation remains paused until explicitly resumed.
 
 ## 16. Open decisions
 
-1. Visual direction: default is modern chess club, light and dark.
-2. Framework: default is Svelte 5; override before FND-001 if desired.
-3. Analysis surface: deferred unless the owner adds it to parity scope.
-4. Sound: deferred; no audio asset is part of the rebuild baseline.
-5. Runtime verification window: CI artifacts are the default; a local browser
+1. Visual direction: sleek modern chess club, light and dark; the owner selects
+   the final high-fidelity concept.
+2. Framework: React + Vite + TypeScript (decided).
+3. UI stack: custom CSS, Motion, and wrapped Radix primitives (decided).
+4. Analysis surface: deferred unless the owner adds it to parity scope.
+5. Sound: deferred; no audio asset is part of the rebuild baseline.
+6. Runtime verification window: CI artifacts are the default; a local browser
    session requires an explicit owner-approved window.

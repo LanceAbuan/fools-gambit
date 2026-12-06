@@ -2,7 +2,7 @@
 
 Date: 2026-12-06
 Status: proposed
-Scope: complete replacement of the canonical Svelte client and removal of the legacy React client
+Scope: complete replacement of both existing frontend lineages with a new React client
 Companion: [Technical implementation plan](2026-12-06-frontend-rebuild-technical.md)
 Source baseline: `19ba11a` (green `main` after PR #259)
 Owner directive: destroy the existing frontend and rebuild it from scratch
@@ -13,8 +13,9 @@ runtime verification happens in CI or an explicitly scheduled browser window
 
 This plan replaces the Fool's Gambit web client as a product, not as a reskin.
 The current canonical Svelte app and the legacy React app will both leave the
-working tree. The replacement will have a new visual identity, component model,
-state architecture, test suite, and delivery pipeline.
+working tree. The replacement will be a new React application with a new visual
+identity, component model, state architecture, test suite, and delivery pipeline.
+The new React app is a clean-sheet implementation, not a revival of `web-react/`.
 
 The backend is not the subject of this rebuild. Its REST and WebSocket contracts
 are the stable boundary. The new client must preserve the useful behavior that
@@ -44,11 +45,12 @@ it, but reconnect behavior, run-scoped live state, token handling, and game
 transitions are verified indirectly or by manual browser sweeps. A clean rebuild
 can make those behaviors explicit and testable from the beginning.
 
-The replacement will be built in an isolated `web-next/` workspace. It may not
-import from either old client. A sequence of additive PRs will build the new app
-while the current site remains live. The final cutover PR will delete `web/` and
-`web-react/`, rename `web-next/` to `web/`, and switch CI and serving to the new
-artifact. Reverting that one PR restores the previous frontend.
+The replacement will be built in an isolated `web-next/` workspace using React,
+Vite, and TypeScript. It may not import from either old client. A sequence of
+additive PRs will build the new app while the current site remains live. The
+final cutover PR will delete `web/` and `web-react/`, rename `web-next/` to
+`web/`, and switch CI and serving to the new artifact. Reverting that one PR
+restores the previous frontend.
 
 ## 3. Current-state baseline
 
@@ -99,9 +101,12 @@ The rebuild will treat these as contracts, not implementation suggestions:
 
 ### 4.1 Product goals
 
-- Create a visual identity that is clearly new, not a palette swap.
+- Deliver a premium, modern, sleek interface with a distinctive point of view,
+  not a palette swap or a generic admin template.
+- Use precise typography, disciplined spacing, restrained color, crisp board
+  artwork, and fluid, purposeful motion.
 - Make Play and Watch feel like one coherent product.
-- Make the primary actions obvious on phone and desktop.
+- Make primary actions obvious on phone and desktop.
 - Preserve the useful current behavior: live play, demo fallback, spectating,
   training visibility, archives, PGN, and connection recovery.
 - Give every loading, empty, offline, error, and finished state an intentional
@@ -135,7 +140,9 @@ The rebuild will treat these as contracts, not implementation suggestions:
 - No new chess rules implementation; `chess.js` remains a dependency.
 - No new product surface such as analysis, accounts, chat, or tournaments unless
   explicitly added after parity.
-- No migration to a different frontend framework by default.
+- No Next.js or other meta-framework; this is a client-rendered SPA served by
+  FastAPI.
+- No prebuilt theme, template skin, or generic component-library appearance.
 - No attempt to preserve the old visual design or theme names.
 - No copying of old components "temporarily" into the new app.
 - No local training, benchmark, or GPU work as part of this project.
@@ -158,24 +165,28 @@ The rebuild will treat these as contracts, not implementation suggestions:
 
 ## 7. Decisions and defaults
 
-The following decisions keep the project moving. The owner may override the
-first two before implementation starts.
+The framework and visual ambition are locked: React, with a premium, modern,
+sleek interface. The specific high-fidelity concept remains the main owner
+choice before implementation starts.
 
-| Decision | Default | Reason |
+| Decision | Choice | Reason |
 |---|---|---|
-| Framework | Svelte 5 + Vite + TypeScript | Preserves the serving contract and avoids unrelated server work |
-| Visual direction | Modern chess club: high contrast, editorial type, one strong accent, light and dark modes | Clearly departs from the old tarot/sepia identity |
-| Styling | Hand-authored CSS tokens and component styles | Avoids inheriting the old Tailwind/global-CSS structure |
+| Framework | React + Vite + TypeScript | Best ecosystem for polished UI, accessible primitives, animation, and long-term maintenance |
+| Meta-framework | None; client-rendered SPA | FastAPI already owns serving; Next.js would add unnecessary complexity |
+| Visual direction | Sleek modern chess club: precise typography, high contrast, one strong accent, light and dark modes | Premium, distinctive, and clearly departs from the old tarot/sepia identity |
+| Styling | Hand-authored CSS tokens and component styles | Full art direction; no inherited Tailwind/global-CSS structure |
+| UI primitives | Radix primitives wrapped in our own components | Accessible behavior without a generic visual theme |
+| Animation | Motion with centralized variants | Fluid, consistent transitions and microinteractions |
+| State | Small external stores (Zustand) with selectors | Testable state without provider sprawl or duplicated server state |
 | Chess rules | `chess.js` | Battle-tested rules; rebuilding it is not product value |
-| Server validation | Schema-validated REST/WS payloads | Prevents malformed or drifting payloads from corrupting UI state |
-| Unit tests | Vitest | Fast, Vite-native, suitable for pure state/protocol tests |
+| Server validation | Zod schemas for REST/WS payloads | Prevents malformed or drifting payloads from corrupting UI state |
+| Unit tests | Vitest + React Testing Library | Fast state, component, and protocol tests |
 | Browser tests | Playwright in CI | Repeatable route, interaction, and reconnect coverage |
 | New features | Deferred until parity | Prevents the rebuild from becoming an open-ended product redesign |
 | Runtime verification | CI or a scheduled browser window | Respects the owner's current no-local-load constraint |
 
-If the owner wants a different framework, that decision must be made before
-PR 1. It would add a server-mount and CI migration task but would not change the
-product scope.
+The new React app is not a resurrection of `web-react/`. No source, style,
+asset, or configuration is carried over from that legacy client.
 
 ## 8. Scope of destruction
 
@@ -249,6 +260,36 @@ checkpoint, run, replay, or user game data is deleted.
   offline demo modes.
 - Remove obsolete claims about the old stack or deployment model.
 
+### 9.5 Visual excellence bar
+
+"Modern and sleek" is a delivery requirement, not a mood-board adjective. The
+interface must meet these concrete standards:
+
+- **Distinctive art direction:** a recognizable visual identity that does not
+  resemble a default admin dashboard, a component-library demo, or the old
+  tarot/sepia client.
+- **Typography with intent:** a deliberate display/body/mono pairing, fluid type
+  scale, controlled line lengths, and no browser-default text styles.
+- **Disciplined composition:** consistent spacing rhythm, strong alignment,
+  purposeful negative space, and clear hierarchy at every breakpoint.
+- **Restrained color:** one primary accent, semantic colors, and carefully
+  tuned light/dark surfaces; no gratuitous gradients or color noise.
+- **Premium board presentation:** crisp pieces, legible coordinates, elegant
+  legal-move and check indicators, and smooth but subtle piece movement.
+- **Purposeful motion:** Motion-powered route, panel, dialog, toast, and board
+  transitions with shared timing/easing; no animation that delays input.
+- **Polished interaction states:** hover, press, focus, drag, loading, disabled,
+- empty, error, and success states are all designed.
+- **No generic chrome:** default browser controls, unstyled scrollbars, abrupt
+  layout shifts, and placeholder-looking cards are not acceptable.
+- **Responsive composition:** mobile is a deliberate layout, not a compressed
+  desktop screenshot.
+- **Reduced-motion parity:** the interface remains beautiful and complete when
+  nonessential animation is disabled.
+
+Visual approval requires reviewed screenshots and a motion capture for each
+primary flow. "It works" is not sufficient for cutover.
+
 ## 10. Workstreams
 
 ### WS-A: Design system and shell
@@ -262,10 +303,15 @@ Deliverables:
 - Design tokens for color, typography, spacing, radii, elevation, motion, and
   breakpoints.
 - Light and dark themes with persisted preference.
-- Primitive components: button, icon button, field, select, dialog, tabs, toast,
-  tooltip, badge, card, spinner, skeleton, and empty state.
+- Radix-backed primitives wrapped in project-specific components: button, icon
+  button, field, select, dialog, tabs, toast, tooltip, badge, card, spinner,
+  skeleton, and empty state.
+- Centralized Motion variants for route, panel, dialog, toast, and board
+  transitions.
 - Responsive app shell, navigation, footer, and route error boundaries.
 - Visible focus, reduced motion, touch target, and contrast rules.
+- A visual-direction board and a primitive gallery that demonstrate the premium
+  finish before feature work begins.
 
 Exit gate:
 
@@ -382,9 +428,11 @@ working. `web-next/` is additive until the final cutover.
 
 Scope:
 
-- Create `web-next/` with Svelte 5, Vite, TypeScript, Vitest, and Playwright.
+- Create `web-next/` with React, Vite, TypeScript, Motion, Radix, Vitest,
+  React Testing Library, and Playwright.
 - Add the app shell, router, design tokens, theme primitives, and CI job.
-- Produce two or three static visual directions for owner selection.
+- Produce two or three high-fidelity visual directions for owner selection.
+- Include desktop and mobile compositions and a motion sample in each direction.
 - Enforce the no-import boundary with a lint rule or CI check.
 
 Exit criteria:
@@ -470,7 +518,7 @@ Exit criteria:
 
 ### 12.1 Static gates
 
-- TypeScript and Svelte checks pass.
+- TypeScript type checks pass.
 - Unit tests pass.
 - Production build succeeds.
 - Lint/format checks pass for the new workspace.
@@ -505,12 +553,26 @@ Exit criteria:
 - Reduced motion is honored.
 - Contrast meets WCAG AA for text and essential controls.
 
-### 12.5 Performance gates
+### 12.5 Visual excellence gates
+
+- The selected art direction is visibly implemented, not approximated with
+  default component styles.
+- Typography, spacing, color, and board treatment match the approved direction.
+- Motion is smooth, consistent, and interruptible; it never blocks input.
+- Hover, press, focus, drag, loading, empty, error, and success states are all
+  designed.
+- Desktop and mobile screenshots look intentionally composed.
+- Light and dark themes both meet the same visual bar.
+- Reduced-motion mode preserves the design quality.
+- The owner approves the final screenshot and motion review.
+
+### 12.6 Performance gates
 
 - Initial JavaScript and CSS stay within the agreed budgets.
 - Route chunks load on demand.
 - Journal and live-game collections have explicit bounds.
 - Board interaction does not trigger unrelated dashboard rerenders.
+- Animation stays smooth without layout thrash.
 - No unbounded timers, subscriptions, object URLs, or event listeners survive
   route teardown.
 
@@ -518,7 +580,8 @@ Exit criteria:
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Visual direction is subjective | Rework late in the project | Approve static directions before feature implementation |
+| Visual direction is subjective | Rework late in the project | Approve high-fidelity directions and motion samples before feature implementation |
+| UI looks like a generic template | Fails the product goal | Custom art direction, primitive gallery, and owner visual gate |
 | Hidden behavior in the old client is missed | Feature regression | Build a contract inventory and parity checklist before deletion |
 | WebSocket reconnect regressions | Stale or duplicated live state | Model connection state explicitly and test it without a browser |
 | Capability token leakage | Unauthorized game access | Memory-only tokens, schema validation, log redaction, security review |
@@ -565,18 +628,22 @@ The rebuild is complete when all of the following are true:
 - No source file imports or references either legacy client.
 - No old theme names, mock assets, or obsolete frontend docs remain.
 - The server serves the new production build and rejects stale artifacts.
-- All static, contract, browser, accessibility, and performance gates pass.
+- All static, contract, browser, accessibility, visual, and performance gates
+  pass.
 - Play and Watch satisfy the parity checklist.
-- The owner has approved the final visual direction and screenshot matrix.
+- The owner has approved the final visual direction, screenshot matrix, and
+  motion review.
+- The interface meets the visual excellence bar in both themes and at mobile
+  and desktop sizes.
 - The rollback point is documented.
 - The maintenance automation remains paused until the owner chooses to resume
   it.
 
 ## 16. Immediate next actions
 
-1. Approve or override the framework and visual-direction defaults.
-2. Create the `web-next/` scaffold and CI isolation.
-3. Produce the visual directions and select one.
-4. Write the contract inventory and parity checklist before feature code.
-5. Begin the protocol/state foundation only after the design direction is
-   selected.
+1. Approve the sleek visual direction and select one of the high-fidelity
+   concepts.
+2. Create the React `web-next/` scaffold and CI isolation.
+3. Build the primitive gallery and motion sample before feature code.
+4. Write the contract inventory and parity checklist.
+5. Begin the protocol/state foundation after the design direction is selected.
