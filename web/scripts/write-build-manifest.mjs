@@ -9,10 +9,10 @@ try {
   // Source archive without .git: keep GITHUB_SHA or "unknown".
 }
 const manifest = {
-  client: 'svelte',
+  client: 'react',
   version: pkg.version,
   commit,
   built_at: new Date().toISOString(),
 };
 writeFileSync(new URL('../dist/build-manifest.json', import.meta.url), `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`wrote Svelte build manifest for ${commit}`);
+console.log(`wrote React build manifest for ${commit}`);

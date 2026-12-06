@@ -1,0 +1,80 @@
+/* Swiss design tokens. Two first-class themes share one semantic contract. */
+:root {
+  --font-sans: 'Inter', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.75rem;
+  --text-2xl: 2.5rem;
+  --text-3xl: clamp(2.5rem, 6vw, 4.75rem);
+  --leading-tight: 1.05;
+  --leading-body: 1.55;
+  --tracking-label: 0.12em;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4rem;
+  --space-9: 6rem;
+
+  --radius-none: 0;
+  --radius-sm: 2px;
+  --border-hairline: 1px;
+
+  --grid-columns: 12;
+  --grid-gap: var(--space-4);
+  --content-max: 90rem;
+
+  --duration-instant: 80ms;
+  --duration-fast: 140ms;
+  --duration-base: 220ms;
+  --duration-slow: 360ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+
+  --z-header: 20;
+  --z-overlay: 40;
+  --z-toast: 60;
+}
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --color-bg: #f7f7f4;
+  --color-surface: #ffffff;
+  --color-ink: #111111;
+  --color-muted: #5c5c56;
+  --color-accent: #1d4ed8;
+  --color-accent-ink: #ffffff;
+  --color-border: #dcdcd6;
+  --color-live: #1d4ed8;
+  --color-positive: #166534;
+  --color-warning: #92400e;
+  --color-danger: #b91c1c;
+  --color-focus: #1d4ed8;
+  --shadow-overlay: 0 18px 50px rgb(17 17 17 / 0.14);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-bg: #0b0d0f;
+  --color-surface: #12151a;
+  --color-ink: #f3f4f6;
+  --color-muted: #8b939e;
+  --color-accent: #6ea8fe;
+  --color-accent-ink: #0b0d0f;
+  --color-border: #262a31;
+  --color-live: #c7f36b;
+  --color-positive: #c7f36b;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+  --color-focus: #6ea8fe;
+  --shadow-overlay: 0 18px 50px rgb(0 0 0 / 0.45);
+}

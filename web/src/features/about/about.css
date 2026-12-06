@@ -1,0 +1,127 @@
+@import './about-stack.css';
+@import './about-details.css';
+
+.about {
+  gap: var(--space-8);
+}
+
+.about-hero {
+  display: grid;
+  gap: var(--space-5);
+  padding-block: var(--space-4) var(--space-7);
+  border-bottom: var(--border-hairline) solid var(--color-border);
+}
+
+.about-hero__eyebrow,
+.about-section__eyebrow {
+  color: var(--color-accent);
+}
+
+.about-hero__grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--grid-gap);
+  align-items: stretch;
+}
+
+.about-hero__zero {
+  display: grid;
+  grid-column: span 12;
+  align-items: center;
+  min-height: 8rem;
+  color: var(--color-accent);
+  font-size: clamp(8rem, 24vw, 16rem);
+  font-weight: 600;
+  letter-spacing: -0.09em;
+  line-height: 0.75;
+}
+
+.about-hero__heading {
+  display: grid;
+  grid-column: span 12;
+  align-content: end;
+  gap: var(--space-4);
+}
+
+.about-hero__heading h1 {
+  max-width: 11ch;
+  font-size: clamp(2.75rem, 7vw, 5.5rem);
+  letter-spacing: -0.05em;
+}
+
+.about-hero__lede {
+  max-width: 52ch;
+  font-size: var(--text-lg);
+}
+
+.about-story {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--space-5);
+  padding-block: var(--space-6);
+  border-bottom: var(--border-hairline) solid var(--color-border);
+}
+
+.about-story__heading,
+.about-story__body {
+  grid-column: span 12;
+}
+
+.about-story__heading h2 {
+  max-width: 13ch;
+  font-size: clamp(2rem, 4.4vw, 3.5rem);
+}
+
+.about-story__body {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+  max-width: 68ch;
+}
+
+.about-story__lead {
+  font-size: var(--text-lg);
+  line-height: 1.5;
+}
+
+.about-section {
+  display: grid;
+  gap: var(--space-5);
+}
+
+.about-section__header {
+  display: grid;
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
+  border-bottom: var(--border-hairline) solid var(--color-border);
+}
+
+.about-section__header h2 {
+  max-width: 24ch;
+  font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+}
+
+@media (min-width: 768px) {
+  .about-hero {
+    padding-block: var(--space-6) var(--space-8);
+  }
+
+  .about-hero__zero {
+    grid-column: span 4;
+    min-height: 15rem;
+    border-right: var(--border-hairline) solid var(--color-border);
+  }
+
+  .about-hero__heading {
+    grid-column: span 8;
+    padding-left: var(--space-4);
+  }
+
+  .about-story__heading {
+    grid-column: span 5;
+  }
+
+  .about-story__body {
+    grid-column: span 7;
+  }
+}

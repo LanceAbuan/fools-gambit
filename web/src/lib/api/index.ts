@@ -1,0 +1,48 @@
+export { API_BASE, apiUrl, resolveApiBase, wsUrlFromBase } from './config';
+export {
+  ApiError,
+  NetworkError,
+  ResponseValidationError,
+  TimeoutError,
+  type ValidationIssue,
+} from './errors';
+export {
+  archiveEntrySchema,
+  archiveResponseSchema,
+  checkpointsSchema,
+  colorOrRandomSchema,
+  colorSchema,
+  gameStateSchema,
+  healthSchema,
+  metricsSchema,
+  moveRequestSchema,
+  newGameRequestSchema,
+  newGameResponseSchema,
+  opponentSchema,
+  rotateTokenResponseSchema,
+  strengthSchema,
+  type ArchiveEntry,
+  type ArchiveResponse,
+  type CheckpointsResponse,
+  type Color,
+  type ColorOrRandom,
+  type GameState,
+  type Health,
+  type MetricsSnapshot,
+  type MoveRequest,
+  type NewGameRequest,
+  type NewGameResponse,
+  type Opponent,
+  type Strength,
+} from './schemas';
+export { createHttpClient, type HttpClient, type HttpClientOptions, type RequestOptions } from './http';
+export {
+  api,
+  createApiClient,
+  normalizeArchiveEntry,
+  type ApiClient,
+  type GameKind,
+  type GamesQuery,
+  type NormalizedArchiveEntry,
+  type RotateTokenAuth,
+} from './client';
