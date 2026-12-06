@@ -120,7 +120,12 @@ impl Position {
             Some(parse_square(&parts[3])?.to_index() as u8)
         };
         let halfmove_clock: u32 = parts[4].parse().map_err(|_| format!("bad halfmove clock in {fen:?}"))?;
-        let fullmove_number: u32 = parts[5].parse().map_err(|_| format!("bad fullmove number in {fen:?}"))?;
+        // python-chess clamps a zero fullmove number to 1 on FEN parse; mirror
+        // that so accepted FENs do not diverge in counters or re-emission.
+        let fullmove_number: u32 = parts[5]
+            .parse::<u32>()
+            .map_err(|_| format!("bad fullmove number in {fen:?}"))?
+            .max(1);
         Ok(Position {
             board,
             raw_ep,
@@ -215,7 +220,9 @@ impl Position {
     /// Validate a UCI string against the legal move list and apply it.
     pub fn make_move_uci(&self, uci: &str) -> Result<Position, String> {
         let uci = uci.trim().to_ascii_lowercase();
-        if uci.len() != 4 && uci.len() != 5 {
+        // Slice only after proving ASCII: a 4-byte non-ASCII string can pass
+        // the length check and then panic on a non-char-boundary slice.
+        if !uci.is_ascii() || (uci.len() != 4 && uci.len() != 5) {
             return Err(format!("bad UCI move: {uci:?}"));
         }
         let src = parse_square(&uci[0..2])?;
@@ -803,5 +810,21 @@ mod tests {
             assert_eq!(pos.is_terminal(), expected, "halfmove clock {clock}");
             assert_eq!(pos.outcome().is_some(), expected, "halfmove clock {clock}");
         }
+    }
+
+    #[test]
+    fn non_ascii_uci_is_an_error_not_a_panic() {
+        let pos = Position::starting();
+        for uci in ["aé1", "é2e4", "e2e4é"] {
+            assert!(pos.make_move_uci(uci).is_err(), "{uci:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn fullmove_zero_clamps_to_one_like_python_chess() {
+        let pos = Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 0")
+            .expect("fullmove zero is accepted");
+        assert_eq!(pos.fullmove_number(), 1);
+        assert!(pos.to_fen().ends_with(" 0 1"));
     }
 }

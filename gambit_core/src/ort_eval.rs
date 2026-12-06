@@ -223,14 +223,37 @@ impl OrtModel {
             .session
             .run(ort::inputs![INPUT_NAME => input])
             .map_err(|e| ort_err("run", e))?;
-        let (_, policy) = outputs[POLICY_NAME]
+        let (policy_shape, policy) = outputs[POLICY_NAME]
             .try_extract_tensor::<f32>()
             .map_err(|e| ort_err("policy output", e))?;
-        let policy = policy.to_vec();
-        let (_, value) = outputs[VALUE_NAME]
+        let (value_shape, value) = outputs[VALUE_NAME]
             .try_extract_tensor::<f32>()
             .map_err(|e| ort_err("value output", e))?;
+        // Shape is part of the model contract: a correctly sized but
+        // transposed/reshaped output must not flow into the tree.
+        if policy_shape.len() != 2
+            || policy_shape[0] != n as i64
+            || policy_shape[1] != POLICY_MOVES as i64
+        {
+            return Err(ort_err(
+                "policy output shape",
+                format!(
+                    "{:?} (expected [{n}, {POLICY_MOVES}])",
+                    policy_shape.to_vec()
+                ),
+            ));
+        }
+        if value_shape.len() != 2 || value_shape[0] != n as i64 || value_shape[1] != 3 {
+            return Err(ort_err(
+                "value output shape",
+                format!("{:?} (expected [{n}, 3])", value_shape.to_vec()),
+            ));
+        }
+        let policy = policy.to_vec();
         let value = value.to_vec();
+        if policy.iter().chain(value.iter()).any(|v| !v.is_finite()) {
+            return Err(ort_err("outputs", "model returned non-finite values"));
+        }
         Ok((policy, value))
     }
 

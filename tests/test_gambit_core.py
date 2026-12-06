@@ -131,6 +131,21 @@ class TestApiSurface:
         b = b.make_move("g8f6")
         assert b.turn is True and b.halfmove_clock == 1 and b.fullmove_number == 2
 
+    def test_non_ascii_uci_is_rejected_not_a_panic(self):
+        b = gambit_core.Board()
+        for uci in ("aé1", "é2e4", "e2e4é"):
+            with pytest.raises(ValueError):
+                b.make_move(uci)
+            with pytest.raises(ValueError):
+                gambit_core.make_move(chess.STARTING_FEN, uci)
+            with pytest.raises(ValueError):
+                gambit_core.step_batch([chess.STARTING_FEN], [uci])
+
+    def test_fullmove_zero_clamps_to_one(self):
+        b = gambit_core.Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 0")
+        assert b.fullmove_number == 1
+        assert b.fen().endswith(" 0 1")
+
     def test_copy_on_make(self):
         b = gambit_core.Board()
         b2 = b.make_move("e2e4")
@@ -399,6 +414,41 @@ class TestRustSearchBridge:
         assert cfg.num_simulations == 32
 
     @requires_rust_search
+    def test_mutated_config_is_validated_at_search(self):
+        cfg = gambit_core.SearchConfig()
+        cfg.dirichlet_alpha = 0.0
+        with pytest.raises(ValueError, match="dirichlet_alpha"):
+            gambit_core.search(chess.STARTING_FEN, keyed_rust_callback, cfg)
+
+        cfg = gambit_core.SearchConfig()
+        cfg.cpuct = float("nan")
+        with pytest.raises(ValueError, match="cpuct"):
+            gambit_core.search(chess.STARTING_FEN, keyed_rust_callback, cfg)
+
+        cfg = gambit_core.SearchConfig()
+        cfg.num_simulations = 0
+        with pytest.raises(ValueError, match="num_simulations"):
+            gambit_core.search(chess.STARTING_FEN, keyed_rust_callback, cfg)
+
+        cfg = gambit_core.SearchConfig()
+        cfg.batch_size = 0
+        with pytest.raises(ValueError, match="batch_size"):
+            gambit_core.search(chess.STARTING_FEN, keyed_rust_callback, cfg)
+
+    @requires_rust_search
+    def test_non_finite_eval_outputs_are_rejected(self):
+        def bad_callback(fens):
+            n = len(fens)
+            return [float("nan")] * (n * 4672), [0.0] * n
+
+        with pytest.raises(ValueError, match="non-finite"):
+            gambit_core.search(
+                chess.STARTING_FEN,
+                bad_callback,
+                gambit_core.SearchConfig(num_simulations=2),
+            )
+
+    @requires_rust_search
     def test_history_pair_argument_is_validated(self):
         counts, value = gambit_core.search(
             (chess.STARTING_FEN, ["e2e4", "e7e5"]),
@@ -418,6 +468,12 @@ class TestRustSearchBridge:
         with pytest.raises(ValueError):
             gambit_core.search(
                 ("not a fen", []), keyed_rust_callback, gambit_core.SearchConfig()
+            )
+        with pytest.raises(ValueError):
+            gambit_core.search(
+                (chess.STARTING_FEN, ["aé1"]),
+                keyed_rust_callback,
+                gambit_core.SearchConfig(),
             )
 
     @requires_rust_search

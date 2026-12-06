@@ -301,6 +301,23 @@ pub fn san(pos: &Position, m: &chess::ChessMove) -> String {
     san
 }
 
+/// WP3 soft-resignation budget update: after five consecutive effectively
+/// lost plies, shrink the per-ply search budget toward the fast floor. Any
+/// recovered ply resets the streak AND restores the full budget — leaving
+/// `sim_scale` latched low would silently weaken the rest of the game.
+fn soft_resign_scale(win_prob: f64, losing_streak: &mut u32) -> f64 {
+    if win_prob < 0.05 {
+        *losing_streak += 1;
+    } else {
+        *losing_streak = 0;
+    }
+    if *losing_streak >= 5 {
+        (win_prob / 0.05).clamp(0.1, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// python `game_outcome`, white's perspective: mate is decisive (the mated
 /// side is the side to move); stalemate, insufficient material, fifty-move /
 /// threefold CLAIMS and the ply cap all score as draws (python folds the
@@ -382,14 +399,7 @@ pub fn play_game(
         // WP3: update the soft-resignation streak from this ply's estimate.
         if params.soft_resign {
             let win_prob = ((result.root_value + 1.0) / 2.0).clamp(0.0, 1.0);
-            if win_prob < 0.05 {
-                losing_streak += 1;
-            } else {
-                losing_streak = 0;
-            }
-            if losing_streak >= 5 {
-                sim_scale = (win_prob / 0.05).clamp(0.1, 1.0);
-            }
+            sim_scale = soft_resign_scale(win_prob, &mut losing_streak);
         }
 
         // Policy target: normalized visit counts (python
@@ -441,6 +451,13 @@ pub fn play_game(
         fens.push(fen_legal_ep(&cur));
     }
 
+    // A game can end ON the final permitted ply (mate or a claimable draw). The
+    // loop only checks termination at its top, so re-check the final position
+    // before labelling it a cap; otherwise the outcome/value targets disagree
+    // with the terminal board.
+    if termination == "max-plies" && mcts::is_game_over_claim_draw(&cur, &history) {
+        termination = "game-over";
+    }
     let ow = outcome_white(&cur);
     // WP3: ply-capped games must NOT be labelled as draws. Use each ply's own
     // search root value (soft-Z: the MCTS estimate from the mover's
@@ -651,6 +668,53 @@ mod tests {
                 ex.value
             );
         }
+    }
+
+    #[test]
+    fn soft_resignation_recovers_full_search_budget() {
+        let mut streak = 0;
+        let mut scale = 1.0;
+        for _ in 0..5 {
+            scale = soft_resign_scale(0.0, &mut streak);
+        }
+        assert_eq!(streak, 5);
+        assert_eq!(scale, 0.1, "five lost plies hit the fast-search floor");
+
+        scale = soft_resign_scale(0.5, &mut streak);
+        assert_eq!(streak, 0);
+        assert_eq!(scale, 1.0, "a recovered ply must restore full search");
+    }
+
+    #[test]
+    fn terminal_on_final_permitted_ply_is_game_over_not_capped() {
+        // White mates in one; max_plies=1 means the mating move is the last
+        // permitted ply. The loop's top-of-iteration check cannot see it.
+        let root = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")
+            .expect("mate-in-1 FEN parses");
+        let mate = find_legal_uci(&root, "d1d8").expect("Rd8 is legal");
+        let mate_index = policy_index(&root, &mate);
+        let params = SelfPlayParams {
+            seed: 1,
+            // One sim: the biased mate prior is unambiguously largest even
+            // after root noise, so the selected move is deterministic.
+            num_simulations: 1,
+            max_plies: 1,
+            temperature: 0.0,
+            temperature_plies: 0,
+            ..SelfPlayParams::default()
+        };
+        let game = play_game(
+            &mut StubEvaluator {
+                bias: Some(mate_index),
+            },
+            &root,
+            &params,
+        );
+        assert_eq!(game.ucis, vec!["d1d8".to_string()]);
+        assert_eq!(game.termination, "game-over");
+        assert_eq!(game.result, "1-0");
+        assert_eq!(game.examples.len(), 1);
+        assert_eq!(game.examples[0].value, 1.0, "white's mate is +1, not soft-Z");
     }
 
     #[test]

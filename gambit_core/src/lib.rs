@@ -520,20 +520,55 @@ impl PySearchConfig {
     }
 }
 
-impl From<&PySearchConfig> for RustSearchConfig {
-    fn from(cfg: &PySearchConfig) -> Self {
-        RustSearchConfig {
-            cpuct: cfg.cpuct,
-            dirichlet_alpha: cfg.dirichlet_alpha,
-            dirichlet_epsilon: cfg.dirichlet_epsilon,
-            root_noise: cfg.root_noise,
-            num_simulations: cfg.num_simulations,
-            virtual_loss: cfg.virtual_loss,
-            batch_size: cfg.batch_size,
-            seed: cfg.seed,
-            forced_playouts: cfg.forced_playouts,
-            fp_k: cfg.fp_k,
+impl PySearchConfig {
+    /// Validate the CURRENT field values and convert to the search config.
+    ///
+    /// The Python-facing fields are deliberately writable (tests tweak one
+    /// knob), so constructor validation is not enough: a caller can set
+    /// `dirichlet_alpha = 0` or `cpuct = NaN` afterwards. Validate at the
+    /// boundary where the values enter the search.
+    fn to_rust(&self) -> Result<RustSearchConfig, String> {
+        if !self.cpuct.is_finite() || self.cpuct < 0.0 {
+            return Err("cpuct must be finite and >= 0".to_string());
         }
+        if !self.dirichlet_alpha.is_finite() || self.dirichlet_alpha <= 0.0 {
+            return Err("dirichlet_alpha must be finite and > 0".to_string());
+        }
+        if !self.dirichlet_epsilon.is_finite() || !(0.0..=1.0).contains(&self.dirichlet_epsilon) {
+            return Err("dirichlet_epsilon must be finite and in [0, 1]".to_string());
+        }
+        if !self.virtual_loss.is_finite() || self.virtual_loss < 0.0 {
+            return Err("virtual_loss must be finite and >= 0".to_string());
+        }
+        if !self.fp_k.is_finite() || self.fp_k < 0.0 {
+            return Err("fp_k must be finite and >= 0".to_string());
+        }
+        if self.num_simulations < 1 {
+            return Err("num_simulations must be >= 1".to_string());
+        }
+        if self.batch_size < 1 {
+            return Err("batch_size must be >= 1".to_string());
+        }
+        Ok(RustSearchConfig {
+            cpuct: self.cpuct,
+            dirichlet_alpha: self.dirichlet_alpha,
+            dirichlet_epsilon: self.dirichlet_epsilon,
+            root_noise: self.root_noise,
+            num_simulations: self.num_simulations,
+            virtual_loss: self.virtual_loss,
+            batch_size: self.batch_size,
+            seed: self.seed,
+            forced_playouts: self.forced_playouts,
+            fp_k: self.fp_k,
+        })
+    }
+}
+
+impl TryFrom<&PySearchConfig> for RustSearchConfig {
+    type Error = String;
+
+    fn try_from(cfg: &PySearchConfig) -> Result<Self, Self::Error> {
+        cfg.to_rust()
     }
 }
 
@@ -627,6 +662,13 @@ impl Evaluator for PyBatchCallback {
                 if let Err(message) = validate_eval_batch_shape(logits.len(), values.len(), n) {
                     self.error = Some(PyValueError::new_err(message));
                     (vec![0.0; n * POLICY_MOVES], vec![0.0; n])
+                } else if logits.iter().chain(values.iter()).any(|v| !v.is_finite()) {
+                    // NaN/inf logits poison softmax priors; NaN values poison
+                    // backup and root_value. Reject the whole wave.
+                    self.error = Some(PyValueError::new_err(
+                        "eval callback returned non-finite logits or values",
+                    ));
+                    (vec![0.0; n * POLICY_MOVES], vec![0.0; n])
                 } else {
                     self.eval_calls += 1;
                     self.eval_positions += n;
@@ -681,7 +723,7 @@ fn search(
 ) -> PyResult<(Py<PyArray1<f32>>, f64)> {
     let (history, root) = parse_search_root(board)?;
     let rust_cfg = match cfg {
-        Some(c) => RustSearchConfig::from(c),
+        Some(c) => RustSearchConfig::try_from(c).map_err(PyValueError::new_err)?,
         None => RustSearchConfig::default(),
     };
     let mut evaluator = PyBatchCallback {
@@ -860,6 +902,28 @@ mod tests {
         for result in results {
             assert!(result.is_err(), "out-of-range config must be rejected");
         }
+    }
+
+    #[test]
+    fn mutated_search_config_is_revalidated_at_use() {
+        let mut cfg = ConfigArgs::default().build().expect("valid defaults");
+        cfg.dirichlet_alpha = 0.0;
+        assert!(RustSearchConfig::try_from(&cfg).is_err());
+
+        let mut cfg = ConfigArgs::default().build().expect("valid defaults");
+        cfg.cpuct = f64::NAN;
+        assert!(RustSearchConfig::try_from(&cfg).is_err());
+
+        let mut cfg = ConfigArgs::default().build().expect("valid defaults");
+        cfg.num_simulations = 0;
+        assert!(RustSearchConfig::try_from(&cfg).is_err());
+
+        let mut cfg = ConfigArgs::default().build().expect("valid defaults");
+        cfg.batch_size = 0;
+        assert!(RustSearchConfig::try_from(&cfg).is_err());
+
+        let cfg = ConfigArgs::default().build().expect("valid defaults");
+        assert!(RustSearchConfig::try_from(&cfg).is_ok());
     }
 
     #[test]
