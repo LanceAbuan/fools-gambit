@@ -8,7 +8,27 @@ ISO-8601 (America/Chicago, UTC offset included) and UTC.
 
 | Cycle | Started (CT) | Finished (CT) | Status | PRs | Next action |
 |---|---|---|---|---|---|
+| 2 | 2026-12-05T21:07:05-06:00 | in progress | Frontend fixes in progress | pending | Svelte PR, then React/ops/Rust |
 | 1 | 2026-12-05T20:47:46-06:00 | 2026-12-05T20:57:00-06:00 | Merged; `main` CI green | #250, #251 | Frontend review fixes, then ops/Rust |
+
+---
+
+## Cycle 2 — 2026-12-05T21:07:05-06:00 / 2026-12-06T03:07:05Z
+
+- **[2026-12-05T21:07:05-06:00 / 2026-12-06T03:07:05Z] START (elapsed 0s).**
+  No open PRs. Synced `automation/review-loop` to `origin/main` (`f02660c`).
+  Scope: frontend review tickets from the 2026-12-05 post-merge review.
+- **[2026-12-05T21:08:00-06:00 / 2026-12-06T03:08:00Z] REVIEW (elapsed ~55s).**
+  Confirmed Svelte findings: live slots survive disconnect and render as live;
+  reconnect resets some evidence but leaves `sawRunFrame`/gate clocks, allowing
+  false gate inference; `game_end` without a run id can pollute the current
+  run's ticker; journal backlog replays duplicate lines; `noteLogFrame` checks
+  `replayed` on the parsed inner JSON instead of the outer payload; undo and
+  resign do not hold an in-flight guard; `getState`/`gamePgn` omit the
+  capability token; starting a new live game orphans the previous one; all four
+  views nest `<main>` inside `App.svelte`'s `<main>`. React has the same
+  token/undo issues plus game-number-only live slot keys and timestamp-based
+  journal dedupe.
 
 ---
 
