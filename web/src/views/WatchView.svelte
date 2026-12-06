@@ -126,6 +126,10 @@
   function pushJournal(msg: ServerMessage): void {
     const parsed = logLineFrom(msg);
     if (!parsed) return;
+    // Reconnects replay the last ~50 aggregate lines with fresh envelope
+    // seq/ts values, so seq-based ids cannot dedupe them. The journal payload
+    // itself is the stable identity; suppress lines already on screen.
+    if (journal.some((j) => j.level === parsed.level && j.text === parsed.text)) return;
     journalSeq += 1;
     const entry: JournalLine = {
       id: `${typeof msg.seq === 'number' ? msg.seq : 'x'}-${journalSeq}`,
@@ -185,18 +189,13 @@
     return `${runId ?? ''}:${game}`;
   }
 
-  /** Adopt a run id, clearing any slots from a previous run first. */
+  /** Adopt a run id, clearing every trace of the previous run first. */
   function adoptRun(runId: string | null): void {
-    if (!runId) return;
-    if (activeRunId === runId) return;
-    const hadSlots = Object.keys(liveSlots).length > 0;
+    if (!runId || activeRunId === runId) return;
+    // A trainer restart reuses game ids; never merge the new run into the old
+    // run's board state or gate evidence.
+    resetLiveSlots();
     activeRunId = runId;
-    if (hadSlots) {
-      // A trainer restart reuses game ids; never merge the new run into the
-      // old run's board state.
-      resetLiveSlots();
-      activeRunId = runId;
-    }
   }
 
   // Plain record (not a Map): Svelte 5 deep-proxy tracks property writes
@@ -261,14 +260,17 @@
    */
   const STALE_RUN_S = 300;
   function noteLogFrame(p: Record<string, unknown>): void {
+    // The replay marker lives on the OUTER payload ({level, message,
+    // replayed}); `message` is the raw journal JSON string, so checking the
+    // parsed inner object never saw it.
+    if (p.replayed === true) return;
     const text = typeof p.message === 'string' ? p.message : '';
     if (!text.startsWith('{')) return;
     try {
       const o = JSON.parse(text) as Record<string, unknown>;
       if (o.kind !== 'iteration') return;
-      // Post-deploy servers mark backlog replay authoritatively; the ts check
-      // below remains only for pre-deploy servers that do not send the flag.
-      if (o.replayed === true) return;
+      // Pre-deploy servers have no replay marker; the ts check remains as the
+      // fallback for those.
       if (typeof o.ts === 'number' && Date.now() / 1000 - o.ts > STALE_RUN_S) return;
       const n =
         typeof o.iteration === 'number' && Number.isFinite(o.iteration) ? Math.round(o.iteration) : null;
@@ -336,6 +338,9 @@
     const fen = p.fen;
     if (typeof game !== 'number' || !Number.isInteger(game) || typeof fen !== 'string' || fen.length === 0) return;
     const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
+    // Once a run is known, an unscoped frame cannot be attributed safely; it
+    // may be a leftover from the previous trainer process.
+    if (runId === null && activeRunId !== null) return;
     adoptRun(runId);
     const effectiveRun = runId ?? activeRunId;
     const key = slotKey(effectiveRun, game);
@@ -378,19 +383,20 @@
 
   function onGameEnd(p: Record<string, unknown>): void {
     const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
-    // A terminal frame from a previous trainer run must not finish a game in
-    // the current run's board wall.
-    if (runId && activeRunId && runId !== activeRunId) return;
+    // Run scoping happens BEFORE any ticker/gate side effects: a terminal frame
+    // from another run (or one that cannot be attributed) must not pollute this
+    // run's evidence or finishes.
+    if (activeRunId !== null) {
+      if (runId === null || runId !== activeRunId) return;
+    } else if (runId !== null) {
+      adoptRun(runId);
+    }
     // FS-6d: every terminal frame feeds the finishes ticker — even for a game
     // whose live frames we never saw (the end event itself is authoritative).
     pushFinish(p);
     markRunFrame('game_end'); // a game_end proves the run exists even when the slot is unknown
     const game = p.game;
     if (typeof game !== 'number' || !Number.isInteger(game)) return;
-    adoptRun(runId);
-    // Slot lookup is run-scoped: once a run is known, a terminal frame with no
-    // run_id cannot be attributed safely (the server must send it on game_end).
-    if (runId === null && activeRunId !== null) return;
     const key = slotKey(runId ?? activeRunId, game);
     const slot = liveSlots[key];
     if (!slot) return; // never saw this game — nothing to mark
@@ -421,11 +427,15 @@
     liveArrivals = []; // fresh join: the pulse re-anchors (no replay exists)
     for (const t of endTimers.values()) clearTimeout(t);
     endTimers.clear();
-    // A fresh join re-anchors the quiet clocks: the stream has GATE_QUIET_MS to
-    // prove itself again before the title-match state may speak (frames are
-    // never replayed, so pre-disconnect arrivals must not count for this join).
-    lastLiveAt = Date.now();
-    lastRunAt = Date.now();
+    // A fresh join has NO evidence yet. Do not fabricate a recent frame time:
+    // the old code set these to Date.now(), which could turn a silent reconnect
+    // into a false "title match" after the quiet window. The server's
+    // gate_in_progress metric remains the primary mid-gate signal.
+    lastLiveAt = 0;
+    lastRunAt = 0;
+    sawRunFrame = false;
+    lastRunKind = null;
+    lastIter = null;
     // NOTE: the finishes ticker is deliberately NOT reset here. Its entries are
     // real received game_end frames with their own arrival time; they age out
     // on their own TTL, and a reconnect does not make them unhappened.
@@ -442,6 +452,7 @@
   const FINISHES_FADE_MS = 40_000; // fade begins for the final 40s
 
   interface FinishEntry {
+    runId: string | null;
     game: number;
     result: string;
     plies: number;
@@ -454,14 +465,22 @@
   function pushFinish(p: Record<string, unknown>): void {
     const game = p.game;
     if (typeof game !== 'number' || !Number.isInteger(game)) return;
+    const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
     const entry: FinishEntry = {
+      runId,
       game,
       result: typeof p.result === 'string' && p.result.length > 0 ? p.result : '—',
       plies: typeof p.plies === 'number' && Number.isFinite(p.plies) ? Math.max(0, Math.round(p.plies)) : 0,
       at: Date.now(),
     };
-    // Duplicate-frame guard: the same game ending twice within seconds renders once.
-    if (recentEnds.some((e) => e.game === game && entry.at - e.at < 5000)) return;
+    // Duplicate-frame guard is run-scoped: a new trainer run may reuse the same
+    // game number, and that is a different game.
+    if (
+      recentEnds.some(
+        (e) => e.runId === runId && e.game === game && entry.at - e.at < 5000,
+      )
+    )
+      return;
     recentEnds = [entry, ...recentEnds].slice(0, FINISHES_CAP);
   }
 
@@ -861,7 +880,10 @@
     const offMessage = socket.onMessage(onMessage);
     const offStatus = socket.onStatus((s) => {
       conn = s;
-      if (s === 'open') resetLiveSlots(); // (re)connect = fresh join: no replay exists
+      // Any transition is a fresh join boundary. Clearing on disconnect (not
+      // just on open) stops stale boards from rendering as live while the
+      // socket is down; clearing on open starts the new join with no evidence.
+      resetLiveSlots();
     });
     socket.start();
     socket.subscribe('train');
@@ -970,7 +992,7 @@
 
 <svelte:window onkeydown={onGlobalKeydown} />
 
-<main class="page-wrap">
+<div class="page-wrap">
   <div class="page-heading">
     <div>
       <div class="eyebrow">AN OBSERVATION OF GROWTH</div>
@@ -1246,7 +1268,15 @@
         <span>Training journal <Tip text={TIP_JOURNAL} label="What is the training journal?" /></span>
         <span class="tiny-label">{journalLabel}</span>
       </div>
-      <div class="journal" bind:this={feedEl} onscroll={onFeedScroll}>
+      <div
+        class="journal"
+        bind:this={feedEl}
+        onscroll={onFeedScroll}
+        tabindex="0"
+        role="log"
+        aria-label="Training journal"
+        aria-live="off"
+      >
         {#if journal.length === 0}
           {#if journalState === 'streaming'}
             <!-- Production reality: during self-play the diary is quiet for
@@ -1376,7 +1406,7 @@
       <small>THE FOOL'S JOURNAL · ENTRY 001</small>
     </section>
   </div>
-</main>
+</div>
 
 <style>
   /* ---- FS-8b: newcomer primer (spans the full grid width) ---- */

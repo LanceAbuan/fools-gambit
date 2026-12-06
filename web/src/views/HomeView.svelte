@@ -5,7 +5,7 @@
   let { onnav }: Props = $props();
 </script>
 
-<main class="home-layout">
+<div class="home-layout">
   <section class="hero-art" aria-label="The Fool on a cliff beneath a brass sun">
     <div class="sun"></div>
     <div class="mountain mountain-a"></div>
@@ -43,4 +43,4 @@
     </div>
     <div class="bottom-motif">☾ &nbsp; ☽ &nbsp; ✳ &nbsp; ☾ &nbsp; ☽</div>
   </section>
-</main>
+</div>
