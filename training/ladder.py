@@ -355,6 +355,10 @@ class Arena:
         self.candidate_evaluator = candidate_evaluator
         self.champion_evaluator = champion_evaluator
         self.config = config
+        # Set by ``match`` while an SPRT early-stopped match is iterating.
+        # Kept as instance state (rather than a new run() kwarg) so subclasses
+        # and test doubles that override run(candidate, champion) keep working.
+        self._force_sequential = False
 
     def _opening_fens(self, games: int) -> tuple[str, ...]:
         """One FEN per planned game, or () when randomization is off."""
@@ -372,13 +376,15 @@ class Arena:
         """Play the match game by game; yields (result, candidate_color, termination).
 
         With `config.parallel > 1` the games run concurrently and are yielded
-        in completion order. ``sequential=True`` (used for SPRT early stopping)
+        in completion order. ``sequential=True`` (or the internal
+        ``_force_sequential`` flag used by ``match`` for SPRT early stopping)
         forces one-at-a-time, color-ordered play so an early stop is a balanced
         prefix rather than an arbitrary completion-order subset.
         """
         games = self.config.games + (self.config.games % 2)  # balance colors
         openings = self._opening_fens(games)
-        parallel = 1 if sequential else max(1, min(self.config.parallel, games))
+        force_sequential = sequential or self._force_sequential
+        parallel = 1 if force_sequential else max(1, min(self.config.parallel, games))
 
         def play_one(game_index: int) -> tuple[str, str, str]:
             candidate_is_white = game_index % 2 == 0
@@ -418,6 +424,28 @@ class Arena:
                 log.info("[GATE] progress %d/%d games", done, games)
                 yield future.result()
 
+    def _run_for_match(
+        self,
+        candidate_tag: str,
+        champion_tag: str,
+        *,
+        force_sequential: bool,
+    ) -> Iterator[tuple[str, str, str]]:
+        """Iterate ``run`` with SPRT-safe ordering, preserving override signatures.
+
+        ``match`` must not pass a ``sequential=`` keyword through to ``run``:
+        subclasses and test doubles may still implement the original
+        ``run(candidate_tag, champion_tag)`` signature. The flag is scoped to
+        the generator's lifetime and restored even when the consumer stops
+        early.
+        """
+        previous = self._force_sequential
+        self._force_sequential = previous or force_sequential
+        try:
+            yield from self.run(candidate_tag, champion_tag)
+        finally:
+            self._force_sequential = previous
+
     def match(
         self,
         candidate_tag: str,
@@ -442,8 +470,8 @@ class Arena:
         wins = draws = losses = 0
         games = 0
         played_openings: list[str] = []
-        for result, candidate_color, _termination in self.run(
-            candidate_tag, champion_tag, sequential=early_stop
+        for result, candidate_color, _termination in self._run_for_match(
+            candidate_tag, champion_tag, force_sequential=early_stop
         ):
             games += 1
             if on_progress is not None:
