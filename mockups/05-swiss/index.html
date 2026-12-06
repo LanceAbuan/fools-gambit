@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="description" content="The Fool's Gambit — a local-first chess AI. Play, observe live games, and inspect training." />
+    <title>The Fool's Gambit — Swiss</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="board.css" />
+    <script src="script.js" defer></script>
+    <script src="../assets/switcher.js" defer></script>
+  </head>
+  <body data-design="5" data-title="Swiss">
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="topbar">
+      <a class="brand" href="#overview" aria-label="The Fool's Gambit, overview"><span class="brand-mark" aria-hidden="true">♞</span><span>The Fool's Gambit</span></a>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-menu"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg><span>Menu</span></button>
+      <div class="nav-wrap" id="site-menu">
+        <nav class="nav" aria-label="Primary"><a class="is-active" href="#overview" aria-current="location">Overview</a><a href="#play">Play</a><a href="#watch">Watch</a><a href="#training">Training</a><a href="#archive">Archive</a><a href="#about">About</a></nav>
+        <div class="nav-side"><span class="connection"><span class="status-dot" aria-hidden="true"></span>Engine online</span><a class="btn btn-dark btn-small" href="#play">Play now</a></div>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero" id="overview" aria-labelledby="hero-title">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <p class="eyebrow"><span>01</span> Local-first chess intelligence</p>
+            <h1 id="hero-title">Chess,<br />computed.</h1>
+            <p class="lede">A chess engine that lives on your machine. Play a neural network, watch it learn, and inspect every game — without sending a move to the cloud.</p>
+            <div class="hero-actions"><a class="btn btn-primary" href="#play">Play the machine<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg></a><a class="btn btn-ghost" href="#watch">Watch live</a></div>
+          </div>
+          <figure class="hero-board">
+            <div class="board" data-board="hero" data-last="e7e5" role="group" aria-label="Interactive chess position, Fool's Gambit"></div>
+            <figcaption><span>Position 07 · White to move</span><span class="mono">52.14 N</span></figcaption>
+          </figure>
+        </div>
+        <dl class="stats" aria-label="Engine statistics">
+          <div><dt>Current Elo</dt><dd>1,842</dd><span class="delta">+38 this run</span></div>
+          <div><dt>Games played</dt><dd>128,440</dd><span>All stored locally</span></div>
+          <div><dt>Win rate</dt><dd>61.8%</dd><span class="delta">+2.4% / 960</span></div>
+        </dl>
+      </section>
+      <section class="section" id="play" aria-labelledby="play-title">
+        <div class="section-head"><p class="eyebrow"><span>02</span> Play</p><h2 id="play-title">Your move.</h2><p>Choose an opponent, set the strength, and sit down. Every game stays on this device.</p></div>
+        <div class="play-grid">
+          <aside class="panel setup" aria-labelledby="setup-title">
+            <div class="panel-head"><h3 id="setup-title">Game setup</h3><span class="mono">LOCAL / 01</span></div>
+            <form id="setup-form">
+              <fieldset><legend>Your color</legend><div class="choice-row" role="group" aria-label="Your color"><button type="button" data-choice aria-pressed="true">White</button><button type="button" data-choice aria-pressed="false">Black</button><button type="button" data-choice aria-pressed="false">Random</button></div></fieldset>
+              <fieldset><legend>Opponent</legend><div class="choice-stack" role="group" aria-label="Opponent"><button type="button" data-choice aria-pressed="true"><span>Fool NN</span><small>second-light-v2</small></button><button type="button" data-choice aria-pressed="false"><span>Stockfish</span><small>Reference engine</small></button><button type="button" data-choice aria-pressed="false"><span>Demo</span><small>Guided game</small></button></div></fieldset>
+              <div class="range-field"><div><label for="strength">Strength</label><output id="strength-value" for="strength">12 / 20</output></div><input id="strength" name="strength" type="range" min="1" max="20" value="12" /><div class="range-labels" aria-hidden="true"><span>Calm</span><span>Full</span></div></div>
+              <button class="btn btn-primary btn-full" type="submit">Start new game</button>
+            </form>
+            <p class="fine-print">No account. No network. 32 local threads ready.</p>
+          </aside>
+          <div class="play-board">
+            <div class="board-meta"><div><span class="label">Board 01 · Ruy Lopez</span><strong>You <span>vs</span> Fool NN</strong></div><span class="turn">White to move</span></div>
+            <div class="board" data-board="play" data-last="a7a6" role="group" aria-label="Interactive game board, you versus Fool NN"></div>
+            <div class="board-footer"><span>Morphy Defense · 03…a6</span><span class="mono">15:00 + 10</span></div>
+          </div>
+          <aside class="panel moves" aria-labelledby="moves-title">
+            <div class="panel-head"><div><span class="label">Current game</span><h3 id="moves-title">Game 042</h3></div><span class="mono">Round 24</span></div>
+            <ol class="move-list" id="move-list" aria-label="Moves"><li><span>01</span><span>e4</span><span>e5</span></li><li><span>02</span><span>Nf3</span><span>Nc6</span></li><li><span>03</span><span>Bb5</span><span>a6</span></li><li><span>04</span><span>Ba4</span><span>Nf6</span></li><li><span>05</span><span>O-O</span><span>Be7</span></li><li><span>06</span><span>Re1</span><span>b5</span></li><li><span>07</span><span>Bb3</span><span>d6</span></li><li class="current"><span>08</span><span>c3</span><span>O-O</span></li></ol>
+            <div class="move-actions">
+              <button type="button" id="undo" data-demo="Last move undone"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m9 7-5 5 5 5M5 12h8a6 6 0 0 1 6 6" /></svg>Undo</button>
+              <button type="button" data-demo="Game resigned · demo only"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 21V4m0 0h11l-2 4 2 4H6" /></svg>Resign</button>
+              <button type="button" id="flip" data-demo="Board flipped"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h13l-3-3m3 3-3 3M20 17H7l3 3m-3-3 3-3" /></svg>Flip</button>
+              <button type="button" data-demo="PGN copied to clipboard"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg>PGN</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+      <section class="section" id="watch" aria-labelledby="watch-title">
+        <div class="section-head"><p class="eyebrow"><span>03</span> Watch</p><h2 id="watch-title">The machine,<br />in public.</h2><p>Three tables. One local engine. Follow live evaluation, clock, and opening as each game unfolds.<span class="connection"><span class="status-dot" aria-hidden="true"></span>Connected · 24 ms</span></p></div>
+        <div class="watch-tabs" role="tablist" aria-label="Live games">
+          <button class="game-card" id="watch-tab-0" type="button" role="tab" aria-selected="true" aria-controls="watch-panel-0" data-watch="0"><span class="game-card-top"><span class="live-tag"><i></i>Live</span><span class="mono">TABLE 01</span></span><strong>Fool NN <b>1842</b></strong><span class="opponent">vs. Stockfish 16 <b>1810</b></span><span class="opening">Ruy Lopez · Move 34</span><span class="mini-eval" aria-hidden="true"><i style="width:64%"></i></span><span class="game-card-foot"><span>+1.8</span><span>00:42:18</span></span></button>
+          <button class="game-card" id="watch-tab-1" type="button" role="tab" aria-selected="false" aria-controls="watch-panel-1" data-watch="1" tabindex="-1"><span class="game-card-top"><span class="live-tag"><i></i>Live</span><span class="mono">TABLE 02</span></span><strong>Fool NN <b>1842</b></strong><span class="opponent">vs. Fool NN <b>1795</b></span><span class="opening">Sicilian · Move 21</span><span class="mini-eval" aria-hidden="true"><i style="width:48%"></i></span><span class="game-card-foot"><span>−0.2</span><span>00:18:06</span></span></button>
+          <button class="game-card" id="watch-tab-2" type="button" role="tab" aria-selected="false" aria-controls="watch-panel-2" data-watch="2" tabindex="-1"><span class="game-card-top"><span class="live-tag"><i></i>Live</span><span class="mono">TABLE 03</span></span><strong>Fool NN <b>1842</b></strong><span class="opponent">vs. Demo <b>1500</b></span><span class="opening">Queen's Gambit · Move 12</span><span class="mini-eval" aria-hidden="true"><i style="width:72%"></i></span><span class="game-card-foot"><span>+2.4</span><span>00:09:51</span></span></button>
+        </div>
+        <div class="watch-stage">
+          <article class="watch-panel" id="watch-panel-0" role="tabpanel" aria-labelledby="watch-tab-0"><div class="board" data-board="watch0" data-last="f3g5" role="group" aria-label="Featured live board, Fool NN versus Stockfish"></div><div class="watch-info"><p class="eyebrow">Featured table · 01</p><h3>Fool NN <span>vs</span> Stockfish 16</h3><dl class="game-stats"><div><dt>Evaluation</dt><dd>+1.8</dd></div><div><dt>Depth</dt><dd>24</dd></div><div><dt>Nodes</dt><dd>1.2M</dd></div><div><dt>Move</dt><dd>34…Nf6</dd></div></dl><p>Fool NN has taken a small space advantage on the kingside. Stockfish is defending precisely.</p></div></article>
+          <article class="watch-panel" id="watch-panel-1" role="tabpanel" aria-labelledby="watch-tab-1" hidden><div class="board" data-board="watch1" data-last="c7c5" role="group" aria-label="Featured live board, Fool NN self play"></div><div class="watch-info"><p class="eyebrow">Featured table · 02</p><h3>Fool NN <span>vs</span> Fool NN</h3><dl class="game-stats"><div><dt>Evaluation</dt><dd>−0.2</dd></div><div><dt>Depth</dt><dd>22</dd></div><div><dt>Nodes</dt><dd>864K</dd></div><div><dt>Move</dt><dd>21…Qc7</dd></div></dl><p>A self-play training game. The position is balanced, with opposite-side castling ahead.</p></div></article>
+          <article class="watch-panel" id="watch-panel-2" role="tabpanel" aria-labelledby="watch-tab-2" hidden><div class="board" data-board="watch2" data-last="d2d4" role="group" aria-label="Featured live board, Fool NN versus Demo"></div><div class="watch-info"><p class="eyebrow">Featured table · 03</p><h3>Fool NN <span>vs</span> Demo</h3><dl class="game-stats"><div><dt>Evaluation</dt><dd>+2.4</dd></div><div><dt>Depth</dt><dd>18</dd></div><div><dt>Nodes</dt><dd>420K</dd></div><div><dt>Move</dt><dd>12…d5</dd></div></dl><p>A guided game for new visitors. Fool NN demonstrates a classical central break.</p></div></article>
+        </div>
+      </section>
+      <section class="section" id="training" aria-labelledby="training-title">
+        <div class="section-head"><p class="eyebrow"><span>04</span> Training</p><h2 id="training-title">Learning,<br />made visible.</h2><p>Live telemetry from the current reinforcement run. No dashboard required — just the signal.</p></div>
+        <div class="training-grid">
+          <div class="run-bar"><div><span class="label">Active run</span><h3>second-light-v2</h3></div><div class="run-meta"><span>Iteration <strong>0960</strong></span><span>Self-play · Generation 12</span><span class="run-state"><i></i>Training</span></div></div>
+          <article class="panel chart-panel"><div class="panel-head"><div><span class="label">Rating</span><h3>Elo progression</h3></div><strong class="metric-delta">+124 <small>this run</small></strong></div>
+            <svg class="elo-chart" viewBox="0 0 640 260" role="img" aria-labelledby="chart-title chart-desc"><title id="chart-title">Elo progression during second-light-v2</title><desc id="chart-desc">Elo rises from 1718 at iteration zero to 1842 at iteration 960.</desc><g class="chart-grid"><path d="M48 24H620M48 84H620M48 144H620M48 204H620" /><path d="M48 24V224M236 24V224M424 24V224M612 24V224" /></g><g class="chart-labels"><text x="4" y="28">1900</text><text x="4" y="88">1820</text><text x="4" y="148">1740</text><text x="4" y="214">1660</text><text x="42" y="248">0000</text><text x="224" y="248">0320</text><text x="412" y="248">0640</text><text x="596" y="248">0960</text></g><path class="chart-area" d="M48 200L104 190L160 194L216 168L272 158L328 136L384 121L440 104L496 78L552 62L612 42L612 224L48 224Z" /><polyline class="chart-line" points="48,200 104,190 160,194 216,168 272,158 328,136 384,121 440,104 496,78 552,62 612,42" /><g class="chart-points"><circle cx="48" cy="200" r="3" /><circle cx="216" cy="168" r="3" /><circle cx="440" cy="104" r="3" /><circle cx="612" cy="42" r="5" /></g></svg>
+          </article>
+          <div class="metric-stack"><div class="gpu-card"><div><span class="label">GPU utilization</span><strong>87<small>%</small></strong></div><span class="mono">RTX 4090 · 21.4 GB</span><div class="meter" aria-label="GPU utilization 87 percent"><i style="width:87%"></i></div></div><article class="metric"><span>Policy loss</span><strong>0.0842</strong><small class="delta">↓ 0.0061</small></article><article class="metric"><span>Win rate</span><strong>61.8<small>%</small></strong><small class="delta">↑ 2.4%</small></article></div>
+          <article class="panel checkpoints"><div class="panel-head"><div><span class="label">Snapshots</span><h3>Checkpoints</h3></div><span class="mono">4 saved</span></div><ul><li><span class="mono">0960</span><div><strong>second-light-0960</strong><small>Current best · 1,842 Elo</small></div><button type="button" data-demo="Checkpoint 0960 loaded">Load</button></li><li><span class="mono">0880</span><div><strong>second-light-0880</strong><small>1,821 Elo · 42 MB</small></div><button type="button" data-demo="Checkpoint 0880 loaded">Load</button></li><li><span class="mono">0720</span><div><strong>second-light-0720</strong><small>1,788 Elo · 42 MB</small></div><button type="button" data-demo="Checkpoint 0720 loaded">Load</button></li></ul></article>
+          <article class="panel journal"><div class="panel-head"><div><span class="label">stdout</span><h3>Training journal</h3></div><span class="run-state"><i></i>Live</span></div><ol><li><time>14:32:08</time><span>Self-play batch 0960 complete · 2,048 games</span></li><li><time>14:31:44</time><span>Evaluation: +38 Elo vs. parent checkpoint</span></li><li><time>14:30:12</time><span>Policy loss 0.0842 · value loss 0.1128</span></li><li><time>14:28:57</time><span>Learning rate warmed to 0.00024</span></li><li><time>14:27:31</time><span>Checkpoint 0960 written to ./models</span></li></ol></article>
+        </div>
+      </section>
+      <section class="section" id="archive" aria-labelledby="archive-title">
+        <div class="section-head"><p class="eyebrow"><span>05</span> Archive</p><h2 id="archive-title">Every game,<br />accounted for.</h2><p>A local, searchable record of human and machine play. Export any game as standard PGN.</p></div>
+        <div class="table-wrap"><table><caption class="sr-only">Recent games from the local archive</caption><thead><tr><th scope="col">Players</th><th scope="col">Result</th><th scope="col">Termination</th><th scope="col">Date</th><th scope="col"><span class="sr-only">Export</span></th></tr></thead><tbody>
+          <tr><td><strong>Fool NN <small>1842</small></strong><span>vs. Stockfish 16 <small>1810</small></span></td><td class="result">1–0</td><td>Checkmate</td><td><time datetime="2026-12-06">06 Dec 2026</time></td><td><button type="button" data-demo="PGN exported · Fool NN vs Stockfish">PGN <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></button></td></tr>
+          <tr><td><strong>You <small>1640</small></strong><span>vs. Fool NN <small>1842</small></span></td><td class="result">0–1</td><td>Resignation</td><td><time datetime="2026-12-06">06 Dec 2026</time></td><td><button type="button" data-demo="PGN exported · You vs Fool NN">PGN <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></button></td></tr>
+          <tr><td><strong>Fool NN <small>1842</small></strong><span>vs. Fool NN <small>1795</small></span></td><td class="result">½–½</td><td>Repetition</td><td><time datetime="2026-12-05">05 Dec 2026</time></td><td><button type="button" data-demo="PGN exported · self-play game">PGN <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></button></td></tr>
+          <tr><td><strong>Fool NN <small>1842</small></strong><span>vs. Demo <small>1500</small></span></td><td class="result">1–0</td><td>Time forfeit</td><td><time datetime="2026-12-05">05 Dec 2026</time></td><td><button type="button" data-demo="PGN exported · Fool NN vs Demo">PGN <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></button></td></tr>
+          <tr><td><strong>You <small>1640</small></strong><span>vs. Stockfish 16 <small>1810</small></span></td><td class="result">½–½</td><td>Stalemate</td><td><time datetime="2026-12-04">04 Dec 2026</time></td><td><button type="button" data-demo="PGN exported · You vs Stockfish">PGN <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 4v10m0 0 4-4m-4 4-4-4M5 19h14" /></svg></button></td></tr>
+        </tbody></table></div>
+      </section>
+      <section class="section" id="about" aria-labelledby="about-title">
+        <div class="about-grid"><div class="about-heading"><p class="eyebrow"><span>06</span> About</p><h2 id="about-title">Small system.<br />Serious chess.</h2></div><div class="about-copy"><p class="lede">The Fool's Gambit is a complete chess lab in a single local process. Your games, model weights, and training history never leave your hardware.</p><p>A Python API coordinates play and training. A Rust move generator keeps the core fast. PyTorch learns from self-play, while a React interface makes the system legible. This page is a static study of that interface — no server required.</p><a class="text-link" href="../index.html">Back to all design studies<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg></a></div>
+          <ul class="stack-list"><li><span class="stack-number">01</span><svg class="stack-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" /></svg><h3>Python / FastAPI</h3><p>Local inference, game state, and a typed API on localhost.</p></li><li><span class="stack-number">02</span><svg class="stack-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" /><path d="M12 8v8M8 10v4M16 10v4" /></svg><h3>Rust core</h3><p>Legal move generation and bitboard search, compiled for speed.</p></li><li><span class="stack-number">03</span><svg class="stack-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 3c1 4-3 5-3 9a3 3 0 0 0 6 0c0-1-.5-2-1-3 3 1 5 4 5 6a7 7 0 0 1-14 0c0-5 4-7 7-12Z" /></svg><h3>PyTorch</h3><p>Policy and value networks trained on local self-play.</p></li><li><span class="stack-number">04</span><svg class="stack-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="1.5" /><ellipse cx="12" cy="12" rx="10" ry="4" /><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)" /><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)" /></svg><h3>React</h3><p>A responsive local interface for play, telemetry, and replay.</p></li></ul>
+        </div>
+      </section>
+    </main>
+    <footer class="footer"><a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">♞</span><span>The Fool's Gambit</span></a><p>Local-first chess AI · <span id="year">2026</span></p><a class="text-link" href="../index.html">All mockups<span aria-hidden="true">↗</span></a></footer>
+    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>
