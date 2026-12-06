@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>The Fool's Gambit — Obsidian</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="extra.css" />
+  <script src="script.js" defer></script>
+  <script src="../assets/switcher.js" defer></script>
+</head>
+<body data-design="1" data-title="Obsidian">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">♞</span><span>The Fool’s Gambit</span></a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Toggle navigation">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+    </button>
+    <nav class="site-nav" id="site-nav" aria-label="Primary">
+      <a class="active" href="#overview">Overview</a><a href="#play">Play</a><a href="#watch">Watch</a>
+      <a href="#training">Training</a><a href="#archive">Archive</a><a href="#about">About</a>
+    </nav>
+    <div class="nav-meta"><span class="live-pill"><i></i>Live · training</span><a class="btn btn-small btn-lime" href="#play">Play now</a></div>
+  </header>
+  <main id="main">
+    <section class="hero" id="overview">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span>Local-first chess intelligence</p>
+        <h1>A chess mind,<br /><em>learning in public.</em></h1>
+        <p class="lede">A chess engine that trains on your own machine, plays on your own terms, and shows its work. No cloud. No black box. Just a Fool getting sharper every game.</p>
+        <div class="hero-actions">
+          <a class="btn btn-lime" href="#play">Play the Fool <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg></a>
+          <a class="btn btn-ghost" href="#watch"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7Z" /></svg>Watch it think</a>
+        </div>
+        <dl class="hero-stats">
+          <div><dt>Fool Elo</dt><dd>1,842</dd></div><div><dt>Games played</dt><dd>128,440</dd></div><div><dt>Win rate</dt><dd>61.8%</dd></div>
+        </dl>
+      </div>
+      <div class="hero-visual">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="board-shell">
+          <div class="board-bar"><span><i></i>Fool NN · self-play</span><span class="mono">game_0960</span></div>
+          <div class="board board-hero" data-board="hero" role="group" aria-label="Featured chess position, Fool versus Fool"></div>
+          <div class="board-caption"><span>White · Fool NN</span><span class="mono">½ – ½</span><span>Black · Fool NN</span></div>
+        </div>
+        <div class="eval-chip"><span>Eval</span><b>+1.4</b><svg viewBox="0 0 80 24" aria-hidden="true"><path d="M1 19 14 14l10 3 13-12 11 6 12-7 19-3" /></svg></div>
+      </div>
+    </section>
+    <section class="section" id="play">
+      <div class="section-head"><p class="eyebrow">01 · Play</p><h2>Sit across from the machine.</h2><p>Pick a sparring partner, set the strength, and play in your browser. Every move stays on this device.</p></div>
+      <div class="play-grid">
+        <aside class="card setup-card">
+          <div class="card-title"><h3>Game setup</h3><span class="mono">LOCAL</span></div>
+          <label class="field">Your color<select id="play-color"><option>White</option><option>Black</option><option>Random</option></select></label>
+          <label class="field">Opponent<select id="play-opponent"><option>Fool NN</option><option>Stockfish</option><option>Demo</option></select></label>
+          <label class="field">Strength <output id="strength-out" for="strength">1,842</output><input id="strength" type="range" min="800" max="2400" step="10" value="1842" /></label>
+          <div class="field"><span>Time control</span><div class="time-row"><b>15 + 10</b><small>Rapid · 25 min</small></div></div>
+          <button class="btn btn-lime btn-block js-demo" type="button" data-toast="New game started · Fool NN (1,842)">Start new game</button>
+          <p class="fine-print">Runs locally via WebSocket. No account, no telemetry.</p>
+        </aside>
+        <div class="card play-board-card">
+          <div class="player-row"><div class="player"><span class="avatar avatar-dark" aria-hidden="true">♞</span><div><b>Fool NN</b><small>1,842 · local engine</small></div></div><span class="clock">14:32</span></div>
+          <div class="board board-play" id="play-board" data-board="play" role="group" aria-label="Interactive chess board"></div>
+          <div class="player-row"><div class="player"><span class="avatar avatar-light" aria-hidden="true">You</span><div><b>You</b><small>White · 15 + 10</small></div></div><span class="clock clock-active">15:00</span></div>
+        </div>
+        <aside class="card moves-card">
+          <div class="card-title"><h3>Moves</h3><span class="mono">ROUND 0961</span></div>
+          <ol class="move-list" id="move-list">
+            <li><span>1.</span><b>e4</b><b>e5</b></li><li><span>2.</span><b>Nf3</b><b>Nc6</b></li>
+            <li><span>3.</span><b>Bc4</b><b>Nf6</b></li><li><span>4.</span><b>Nc3</b><b>Bc5</b></li>
+            <li><span>5.</span><b>d3</b><b>d6</b></li><li><span>6.</span><b>O-O</b><b>O-O</b></li>
+          </ol>
+          <div class="move-actions">
+            <button type="button" data-action="undo">↶ Undo</button><button type="button" data-action="flip">⇅ Flip</button>
+            <button type="button" data-action="resign">⚑ Resign</button><button type="button" data-action="pgn">⧉ PGN</button>
+          </div>
+          <p class="moves-note"><i></i>Your turn · move 7</p>
+        </aside>
+      </div>
+    </section>
+    <section class="section" id="watch">
+      <div class="section-head section-head-row">
+        <div><p class="eyebrow">02 · Watch</p><h2>The lab never sleeps.</h2></div>
+        <p class="conn-status"><i></i>Connected · 24 ms</p>
+      </div>
+      <div class="watch-grid">
+        <div class="live-list" aria-label="Live games">
+          <button class="live-card is-active" type="button" data-tab-target="g1"><span class="live-top"><i></i>Live <b>Board 01</b></span><strong>Fool NN <em>vs</em> Fool NN</strong><span class="live-meta"><span>Sicilian · move 42</span><b>+1.4</b></span></button>
+          <button class="live-card" type="button" data-tab-target="g2"><span class="live-top"><i></i>Live <b>Board 02</b></span><strong>Fool NN <em>vs</em> Stockfish</strong><span class="live-meta"><span>Queen’s Gambit · move 28</span><b>−0.6</b></span></button>
+          <button class="live-card" type="button" data-tab-target="g3"><span class="live-top"><i></i>Live <b>Board 03</b></span><strong>Fool NN <em>vs</em> Fool NN</strong><span class="live-meta"><span>Endgame study · move 61</span><b>+3.1</b></span></button>
+        </div>
+        <div class="card watch-stage">
+          <div class="tabs" role="tablist" aria-label="Live game boards">
+            <button role="tab" id="tab-g1" aria-controls="panel-g1" aria-selected="true" data-tab="g1">Featured</button>
+            <button role="tab" id="tab-g2" aria-controls="panel-g2" aria-selected="false" data-tab="g2">Board 02</button>
+            <button role="tab" id="tab-g3" aria-controls="panel-g3" aria-selected="false" data-tab="g3">Board 03</button>
+          </div>
+          <div class="tab-panel" id="panel-g1" role="tabpanel" aria-labelledby="tab-g1">
+            <div class="board board-watch" data-board="watch1" role="group" aria-label="Featured live game board"></div>
+            <div class="watch-info"><div><span class="mono">GAME 0960 · SELF-PLAY</span><h3>Fool NN <i>vs</i> Fool NN</h3></div><b class="eval">+1.4</b><p>Sicilian Najdorf · both sides castle short. The Fool is probing the kingside.</p><dl><div><dt>Depth</dt><dd>24</dd></div><div><dt>Nodes</dt><dd>1.8M</dd></div><div><dt>Move</dt><dd>42…Be6</dd></div></dl></div>
+          </div>
+          <div class="tab-panel" id="panel-g2" role="tabpanel" aria-labelledby="tab-g2" hidden>
+            <div class="board board-watch" data-board="watch2" role="group" aria-label="Board two live game"></div>
+            <div class="watch-info"><div><span class="mono">GAME 0958 · SPARRING</span><h3>Fool NN <i>vs</i> Stockfish</h3><b class="eval">−0.6</b><p>Queen’s Gambit Declined · Stockfish holds a small edge out of the opening.</p><dl><div><dt>Depth</dt><dd>31</dd></div><div><dt>Nodes</dt><dd>4.2M</dd></div><div><dt>Move</dt><dd>28.Rac1</dd></div></dl></div>
+          </div>
+          <div class="tab-panel" id="panel-g3" role="tabpanel" aria-labelledby="tab-g3" hidden>
+            <div class="board board-watch" data-board="watch3" role="group" aria-label="Board three live game"></div>
+            <div class="watch-info"><div><span class="mono">GAME 0955 · SELF-PLAY</span><h3>Fool NN <i>vs</i> Fool NN</h3><b class="eval">+3.1</b><p>Queen and knight versus rook · a technical endgame converting cleanly.</p><dl><div><dt>Depth</dt><dd>38</dd></div><div><dt>Nodes</dt><dd>760K</dd></div><div><dt>Move</dt><dd>61.Qd7</dd></div></dl></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="section" id="training">
+      <div class="section-head section-head-row">
+        <div><p class="eyebrow">03 · Training</p><h2>Watch it get sharper.</h2></div>
+        <div class="run-tag"><span class="mono">RUN</span><b>second-light-v2</b><i></i><span class="mono">ITER 0960</span></div>
+      </div>
+      <div class="bento">
+        <article class="card elo-card">
+          <div class="card-title"><div><span class="kicker">Elo progression</span><h3>1,842 <small>+128 this run</small></h3></div><span class="mono">LAST 48H</span></div>
+          <svg class="elo-chart" viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="Elo rising from 1,714 to 1,842 over 48 hours">
+            <defs><linearGradient id="elo-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#c7f36b" stop-opacity=".28" /><stop offset="1" stop-color="#c7f36b" stop-opacity="0" /></linearGradient></defs>
+            <path class="grid-line" d="M0 30H600M0 80H600M0 130H600M0 180H600" />
+            <path class="area" d="M0 188C40 182 70 160 110 164S175 140 215 132 280 138 320 116 390 104 430 78 500 66 540 40 578 22 592 18V220H0Z" />
+            <path class="line" d="M0 188C40 182 70 160 110 164S175 140 215 132 280 138 320 116 390 104 430 78 500 66 540 40 578 22 592 18" />
+            <circle class="end-dot" cx="592" cy="18" r="5" />
+          </svg>
+          <div class="chart-axis"><span>0900</span><span>0920</span><span>0940</span><span>0960</span></div>
+        </article>
+        <article class="card metric"><span class="kicker">GPU load</span><b>87%</b><div class="meter"><i></i></div><small>RTX 4090 · 61°C</small></article>
+        <article class="card metric"><span class="kicker">Loss</span><b>0.0842</b><small class="down">▼ 0.012 · stable</small></article>
+        <article class="card metric"><span class="kicker">Win rate</span><b>61.8%</b><small class="up">▲ 2.4% · 1k games</small></article>
+        <article class="card metric"><span class="kicker">Self-play</span><b>2,418</b><small>games / hour</small></article>
+        <article class="card checkpoint-card">
+          <div class="card-title"><h3>Checkpoints</h3><span class="mono">3 SAVED</span></div>
+          <ul class="checkpoints">
+            <li><div><b>ckpt_0960</b><small>1,842 Elo · 12 min ago</small></div><button class="js-demo" type="button" data-toast="Loaded ckpt_0960">Load</button></li>
+            <li><div><b>ckpt_0920</b><small>1,798 Elo · 3 h ago</small></div><button class="js-demo" type="button" data-toast="Loaded ckpt_0920">Load</button></li>
+            <li><div><b>ckpt_0880</b><small>1,751 Elo · 9 h ago</small></div><button class="js-demo" type="button" data-toast="Loaded ckpt_0880">Load</button></li>
+          </ul>
+        </article>
+        <article class="card journal-card">
+          <div class="card-title"><h3>Journal</h3><span class="mono">LIVE LOG</span></div>
+          <div class="journal">
+            <p><time>14:02:11</time><span>self-play batch <b>0960</b> committed</span></p>
+            <p><time>14:02:09</time><span>eval vs ckpt_0920 · <b>+44 Elo</b></span></p>
+            <p><time>14:01:58</time><span>loss 0.0842 · lr 2e-4 · <b>stable</b></span></p>
+            <p><time>14:01:40</time><span>checkpoint <b>ckpt_0960</b> written to disk</span></p>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="section" id="archive">
+      <div class="section-head section-head-row">
+        <div><p class="eyebrow">04 · Archive</p><h2>Every game leaves a trace.</h2></div>
+        <button class="btn btn-ghost js-demo" type="button" data-toast="Archive exported · 128,440 games">Export all PGN</button>
+      </div>
+      <div class="card table-card"><div class="table-scroll"><table>
+        <thead><tr><th>White</th><th>Black</th><th>Result</th><th>Termination</th><th>Date</th><th><span class="sr-only">PGN</span></th></tr></thead>
+        <tbody>
+          <tr><td><b>Fool NN</b><small>1,842</small></td><td><b>Fool NN</b><small>1,842</small></td><td class="result">½ – ½</td><td>50-move rule</td><td><time datetime="2026-12-06">Dec 06 · 14:02</time></td><td><button class="pgn-btn js-demo" type="button" data-toast="PGN copied · game_0960">PGN</button></td></tr>
+          <tr><td><b>Fool NN</b><small>1,839</small></td><td><b>Stockfish</b><small>2,400</small></td><td class="result">0 – 1</td><td>Resignation</td><td><time datetime="2026-12-06">Dec 06 · 13:48</time></td><td><button class="pgn-btn js-demo" type="button" data-toast="PGN copied · game_0959">PGN</button></td></tr>
+          <tr><td><b>Stockfish</b><small>2,400</small></td><td><b>Fool NN</b><small>1,836</small></td><td class="result">½ – ½</td><td>Threefold</td><td><time datetime="2026-12-06">Dec 06 · 13:21</time></td><td><button class="pgn-btn js-demo" type="button" data-toast="PGN copied · game_0958">PGN</button></td></tr>
+          <tr><td><b>Fool NN</b><small>1,836</small></td><td><b>Fool NN</b><small>1,831</small></td><td class="result win">1 – 0</td><td>Checkmate</td><td><time datetime="2026-12-06">Dec 06 · 12:57</time></td><td><button class="pgn-btn js-demo" type="button" data-toast="PGN copied · game_0957">PGN</button></td></tr>
+          <tr><td><b>Demo</b><small>1,200</small></td><td><b>Fool NN</b><small>1,831</small></td><td class="result win">0 – 1</td><td>Time forfeit</td><td><time datetime="2026-12-05">Dec 05 · 22:14</time></td><td><button class="pgn-btn js-demo" type="button" data-toast="PGN copied · game_0956">PGN</button></td></tr>
+        </tbody>
+      </table></div></div>
+    </section>
+    <section class="section about" id="about">
+      <div class="about-copy"><p class="eyebrow">05 · About</p><h2>Your hardware.<br />Your games. Your mind.</h2><p>The Fool’s Gambit is a local-first chess lab. Training runs, game archives, and inference live on your machine — the browser is just a window into it.</p><p class="about-note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.6 3 8 7 10 4-2 7-5.4 7-10V6Z" /><path d="m9 12 2 2 4-4" /></svg>No accounts. No tracking. Your games never leave localhost.</p></div>
+      <div class="stack-grid">
+        <article class="stack-card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c-4 0-4 2-4 3v2h8V6c0-2-1-3-4-3Z" /><path d="M12 21c4 0 4-2 4-3v-2H8v2c0 2 1 3 4 3Z" /><path d="M8 8H5c-2 0-3 1-3 4s1 4 3 4h3m8-8h3c2 0 3 1 3 4s-1 4-3 4h-3" /></svg><h3>Python <i>/</i> FastAPI</h3><p>Orchestration, training pipelines, and a typed local API.</p></article>
+        <article class="stack-card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 8.5 5v10L12 22l-8.5-5V7Z" /><path d="m12 2 0 20M3.5 7l17 10M20.5 7l-17 10" /></svg><h3>Rust core</h3><p>Bitboard move generation and search, compiled for your CPU.</p></article>
+        <article class="stack-card"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c1 4-3 5-3 9a3 3 0 0 0 6 0c0-2-1-3-1-3s3 1 3 5a5 5 0 0 1-10 0c0-5 4-7 5-11Z" /></svg><h3>PyTorch</h3><p>Self-play reinforcement learning with checkpointed runs.</p></article>
+        <article class="stack-card"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2" /><ellipse cx="12" cy="12" rx="10" ry="4" /><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)" /><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)" /></svg><h3>React</h3><p>A responsive local dashboard for play, spectating, and metrics.</p></article>
+      </div>
+    </section>
+  </main>
+  <footer class="footer">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">♞</span><span>The Fool’s Gambit</span></a>
+    <p>Local-first chess intelligence · Built in the open.</p>
+    <div class="footer-links"><a href="../index.html">← All mockups</a><span class="mono">© 2026 · v0.9.6</span></div>
+  </footer>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
