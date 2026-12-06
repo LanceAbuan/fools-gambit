@@ -65,7 +65,7 @@ from .resume import (
 )
 from .rust_workers import (
     ModelPointerError,
-    ack_spool_claims,
+    ack_spool_claims_status,
     claim_names,
     collect_from_spool,
     export_model_to_onnx,
@@ -525,13 +525,21 @@ def _load_champion(
     """
     try:
         data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    except Exception:  # noqa: BLE001 - unreadable champion checkpoints gate as "no champion"
-        log.warning("[CHAMPION] could not load %s; treating as no champion", checkpoint_path)
+        config = ModelConfig.from_dict(data["config"])
+        # Constructing the model consumes RNG. Resume restores the torch stream
+        # before champion loading, so isolate this construction or the restored
+        # RNG state is immediately perturbed.
+        with torch.random.fork_rng(devices=[]):
+            model = GambitNet(config).to(device)
+            model.load_state_dict(data["model_state"])
+        model.eval()
+    except Exception:
+        log.warning(
+            "[CHAMPION] could not load %s; treating as no champion",
+            checkpoint_path,
+            exc_info=True,
+        )
         return None
-    config = ModelConfig.from_dict(data["config"])
-    model = GambitNet(config).to(device)
-    model.load_state_dict(data["model_state"])
-    model.eval()
     log.info("[CHAMPION] loaded %s (value_head=%s)", checkpoint_path.name, config.value_head)
     return model, str(data.get("tag", "unknown")), float(data.get("elo", 800.0))
 
@@ -1408,8 +1416,17 @@ def run_training(
                         ema_state=ema.state_dict() if ema is not None else None,
                         spool_claims=pending_claims,
                     )
-                    ack_spool_claims(spool_dir, pending_claims)
-                    pending_claims.clear()
+                    _moved, failed_claims = ack_spool_claims_status(
+                        spool_dir, pending_claims
+                    )
+                    if failed_claims:
+                        log.error(
+                            "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                            len(failed_claims),
+                        )
+                        pending_claims = failed_claims
+                    else:
+                        pending_claims.clear()
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
                         tag,
@@ -1746,8 +1763,17 @@ def run_training(
                 ema_state=ema.state_dict() if ema is not None else None,
                 spool_claims=pending_claims,
             )
-            ack_spool_claims(spool_dir, pending_claims)
-            pending_claims.clear()
+            _moved, failed_claims = ack_spool_claims_status(
+                spool_dir, pending_claims
+            )
+            if failed_claims:
+                log.error(
+                    "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                    len(failed_claims),
+                )
+                pending_claims = failed_claims
+            else:
+                pending_claims.clear()
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
             if regime.hf_repo:

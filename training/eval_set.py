@@ -269,6 +269,12 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--checkpoint", default=None)
+    parser.add_argument(
+        "--value-head",
+        choices=["scalar", "wdl"],
+        default=None,
+        help="override the checkpoint's value-head layout (default: infer from model)",
+    )
     args = parser.parse_args()
 
     root = pathlib.Path(args.run_root)
@@ -301,7 +307,8 @@ def main() -> int:
         raise SystemExit(f"could not load {ckpt}")
     model, tag, _elo = loaded
     data = load_eval_set(out)
-    scores = score(model, data, device, value_head="wdl")
+    value_head = args.value_head or getattr(model.config, "value_head", "wdl")
+    scores = score(model, data, device, value_head=value_head)
     print(f"[eval-set] {tag}: " + " ".join(f"{k}={v:.4f}" for k, v in scores.items()))
     return 0
 

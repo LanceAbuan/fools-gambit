@@ -460,6 +460,31 @@ class TestWPCValueHead:
         assert all(e["value_loss"] is not None for e in iteration_events)
 
 
+class TestChampionLoading:
+    def test_load_champion_preserves_rng_and_rejects_bad_config(self, tmp_path):
+        from training.pipeline import _load_champion
+
+        model = GambitNet(MODEL_TINY)
+        good = tmp_path / "good.pt"
+        torch.save(
+            {
+                "config": model.config.to_dict(),
+                "model_state": model.state_dict(),
+                "tag": "good",
+                "elo": 800.0,
+            },
+            good,
+        )
+        torch.manual_seed(123)
+        before = torch.random.get_rng_state()
+        assert _load_champion(good, torch.device("cpu")) is not None
+        assert torch.equal(before, torch.random.get_rng_state())
+
+        bad = tmp_path / "bad.pt"
+        torch.save({"config": {"not_a_model": True}, "model_state": {}}, bad)
+        assert _load_champion(bad, torch.device("cpu")) is None
+
+
 class TestTRN007AtomicCheckpoint:
     """TRN-007: checkpoint writes are atomic (temp sibling) and reload-verified."""
 
