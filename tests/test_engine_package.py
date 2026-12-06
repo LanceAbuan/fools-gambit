@@ -21,8 +21,16 @@ def test_public_exports_resolve_lazily():
         "LearnerError",
         "LearnerExample",
         "MeasurementError",
+        "OrchestratorError",
+        "IdempotencyError",
         "ReplayBatch",
         "ReplayBuffer",
+        "RunEvent",
+        "RunPhase",
+        "RunState",
+        "RunStateMachine",
+        "TransitionError",
+        "TransitionKey",
         "PromotionPolicy",
         "PromotionVerdict",
         "Rating",
@@ -33,6 +41,7 @@ def test_public_exports_resolve_lazily():
         "rate_match",
         "rate_player",
         "read_events",
+        "replay_event_records",
         "score_rate",
         "sprt_bounds",
         "sprt_state",
@@ -53,6 +62,7 @@ def test_importing_engine_does_not_import_live_training_or_torch():
 import sys
 import training.engine
 import training.engine.measurement
+import training.engine.orchestrator
 blocked = {
     'torch',
     'training.pipeline',
