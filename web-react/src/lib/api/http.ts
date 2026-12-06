@@ -139,13 +139,17 @@ export class NetworkError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, token?: string | null): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_BASE}/api${path}`, {
       ...init,
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json', ...init?.headers },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-Play-Token': token } : {}),
+        ...init?.headers,
+      },
     });
   } catch (e) {
     // A caller-requested abort is not a network failure — re-raise it so
@@ -193,8 +197,8 @@ export async function newGame(
   return post<NewGameResponse>('/play/new', { color, opponent, strength });
 }
 
-export async function getState(gameId: string): Promise<GameState> {
-  return request<GameState>(`/play/${encodeURIComponent(gameId)}`);
+export async function getState(gameId: string, token?: string | null): Promise<GameState> {
+  return request<GameState>(`/play/${encodeURIComponent(gameId)}`, undefined, token);
 }
 
 export async function move(
@@ -259,9 +263,27 @@ export async function checkpoints(): Promise<{ checkpoints: string[] }> {
   return request<{ checkpoints: string[] }>('/checkpoints');
 }
 
-export async function gamePgn(gameId: string): Promise<string> {
-  const res = await fetch(`${API_BASE}/api/games/${encodeURIComponent(gameId)}/pgn`);
-  if (!res.ok) throw new ApiError(res.status, res.statusText);
+export async function gamePgn(gameId: string, token?: string | null): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/api/games/${encodeURIComponent(gameId)}/pgn`, {
+      credentials: 'include',
+      headers: token ? { 'X-Play-Token': token } : undefined,
+    });
+  } catch (e) {
+    if ((e as Error)?.name === 'AbortError') throw e;
+    throw new NetworkError(`${API_BASE || 'backend'} unreachable`);
+  }
+  if (!res.ok) {
+    let detail = res.statusText || `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body?.detail === 'string') detail = body.detail;
+    } catch {
+      /* non-JSON error body — keep statusText */
+    }
+    throw new ApiError(res.status, detail);
+  }
   return res.text();
 }
 

@@ -19,6 +19,8 @@ export interface LiveMove {
 }
 
 export interface LiveSlot {
+  /** Run-scoped identity: `${run_id}:${game}`. */
+  key: string;
   game: number;
   fen: string;
   ply: number;
@@ -80,14 +82,26 @@ export function useWatchFeed(): {
   const [wsMetrics, setWsMetrics] = useState<MetricsSnapshot | null>(null);
   const [wsMetricsAt, setWsMetricsAt] = useState(0);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
-  const [slotMap, setSlotMap] = useState<Record<number, LiveSlot>>({});
+  const [slotMap, setSlotMap] = useState<Record<string, LiveSlot>>({});
   const [lastLiveAt, setLastLiveAt] = useState<number | null>(null);
   const [movesPerSec, setMovesPerSec] = useState(0);
 
   const arrivals = useRef<number[]>([]);
   const seen = useRef(new Set<string>());
-  const endTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const activeRunId = useRef<string | null>(null);
+  const endTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const journalSeq = useRef(0);
+
+  const slotKey = (runId: string | null, game: number): string => `${runId ?? ''}:${game}`;
+
+  const clearRun = (nextRun: string | null): void => {
+    activeRunId.current = nextRun;
+    for (const timer of endTimers.current.values()) clearTimeout(timer);
+    endTimers.current.clear();
+    setSlotMap({});
+    arrivals.current = [];
+    setMovesPerSec(0);
+  };
 
   const { status } = useSocket(['train'], (msg) => {
     if (msg.topic !== 'train') return;
@@ -103,28 +117,35 @@ export function useWatchFeed(): {
       const game = Number(p.game);
       const fen = typeof p.fen === 'string' ? p.fen : '';
       if (!Number.isInteger(game) || !fen) return;
+      const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
+      // Once a run is known, an unscoped frame cannot be attributed safely.
+      if (runId === null && activeRunId.current !== null) return;
+      if (runId !== null && activeRunId.current !== runId) clearRun(runId);
+      const effectiveRun = runId ?? activeRunId.current;
+      const key = slotKey(effectiveRun, game);
       const ply = typeof p.ply === 'number' ? p.ply : 0;
       const uci = typeof p.move === 'string' ? p.move : '';
       setSlotMap((prev) => {
-        const before = prev[game];
+        const before = prev[key];
         if (before && before.fen === fen && before.ply === ply) return prev;
         const san = sanFor(before?.fen ?? null, ply, uci);
         const next: LiveSlot = {
+          key,
           game,
           fen,
           ply,
           lastUci: uci || null,
           lastSan: san,
-          runId: typeof p.run_id === 'string' && p.run_id ? p.run_id : (before?.runId ?? null),
+          runId: effectiveRun,
           updated: Date.now(),
           ended: null,
           moves: [...(before?.moves ?? []), { ply, uci, san }].slice(-160),
         };
-        const out = { ...prev, [game]: next };
-        const ids = Object.keys(out).map(Number);
-        if (ids.length > STORE_CAP) {
-          let stalest = ids[0];
-          for (const id of ids) if (out[id].updated < out[stalest].updated) stalest = id;
+        const out = { ...prev, [key]: next };
+        const keys = Object.keys(out);
+        if (keys.length > STORE_CAP) {
+          let stalest = keys[0];
+          for (const k of keys) if (out[k].updated < out[stalest].updated) stalest = k;
           delete out[stalest];
         }
         return out;
@@ -141,18 +162,27 @@ export function useWatchFeed(): {
       const p = msg.payload;
       const game = Number(p.game);
       if (!Number.isInteger(game)) return;
+      const runId = typeof p.run_id === 'string' && p.run_id ? p.run_id : null;
+      if (activeRunId.current !== null) {
+        if (runId === null || runId !== activeRunId.current) return;
+      } else if (runId !== null) {
+        clearRun(runId);
+      }
       const result = typeof p.result === 'string' ? p.result : 'finished';
-      setSlotMap((prev) => (prev[game] ? { ...prev, [game]: { ...prev[game], ended: result } } : prev));
-      const existing = endTimers.current.get(game);
+      const key = slotKey(runId ?? activeRunId.current, game);
+      setSlotMap((prev) =>
+        prev[key] ? { ...prev, [key]: { ...prev[key], ended: result } } : prev,
+      );
+      const existing = endTimers.current.get(key);
       if (existing) clearTimeout(existing);
       endTimers.current.set(
-        game,
+        key,
         setTimeout(() => {
-          endTimers.current.delete(game);
+          endTimers.current.delete(key);
           setSlotMap((prev) => {
-            if (!prev[game]) return prev;
+            if (!prev[key]) return prev;
             const next = { ...prev };
-            delete next[game];
+            delete next[key];
             return next;
           });
         }, END_TTL_MS),
@@ -163,7 +193,9 @@ export function useWatchFeed(): {
     if (msg.type === 'log') {
       const parsed = logText(msg.payload);
       if (!parsed) return;
-      const key = `${msg.ts}|${parsed.raw.slice(0, 48)}`;
+      // Envelope ts/seq change when the backlog is replayed on reconnect; the
+      // journal payload itself is the stable identity.
+      const key = `${parsed.level}|${parsed.raw}`;
       if (seen.current.has(key)) return;
       seen.current.add(key);
       if (seen.current.size > 500) {
@@ -183,17 +215,25 @@ export function useWatchFeed(): {
     }
   });
 
+  // A dropped socket invalidates the board wall immediately; do not leave
+  // stale positions rendering as live while reconnecting.
+  useEffect(() => {
+    if (status === 'open') return;
+    clearRun(null);
+    setLastLiveAt(null);
+  }, [status]);
+
   // Age out boards that stopped streaming (finished, gate started, or a
   // dropped connection) so stale positions never pose as live.
   useEffect(() => {
     const timer = setInterval(() => {
       const cutoff = Date.now() - SLOT_TTL_MS;
       setSlotMap((prev) => {
-        const next: Record<number, LiveSlot> = {};
+        const next: Record<string, LiveSlot> = {};
         let changed = false;
         for (const [key, slot] of Object.entries(prev)) {
           if (slot.updated < cutoff) changed = true;
-          else next[Number(key)] = slot;
+          else next[key] = slot;
         }
         return changed ? next : prev;
       });
