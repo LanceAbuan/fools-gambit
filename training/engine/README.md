@@ -13,6 +13,7 @@ intentionally independent of the live pipeline, PyTorch, and GPU runtimes.
 | `artifacts.py` | Content-addressed artifact manifests, atomic writes, channel publication |
 | `measurement.py` | Immutable gate evidence, Glicko-2/SPRT math, pure promotion decisions |
 | `learner.py` | Replay/batch contracts, deterministic sampling, W/D/L targets, learner protocol |
+| `orchestrator.py` | Pure event-sourced run state machine, idempotent transitions, artifact bindings |
 
 ## Rules
 
@@ -32,7 +33,7 @@ Run only the CPU-safe contract tests:
 uv run pytest -q tests/test_engine_spec.py tests/test_engine_rng.py \
   tests/test_engine_artifacts.py tests/test_engine_events.py \
   tests/test_engine_measurement.py tests/test_engine_learner.py \
-  tests/test_engine_package.py
+  tests/test_engine_orchestrator.py tests/test_engine_package.py
 ```
 
 The package test also verifies that importing `training.engine` does not import
