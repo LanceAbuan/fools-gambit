@@ -8,7 +8,55 @@ ISO-8601 (America/Chicago, UTC offset included) and UTC.
 
 | Cycle | Started (CT) | Finished (CT) | Status | PRs | Next action |
 |---|---|---|---|---|---|
+| 2 | 2026-12-05T21:07:05-06:00 | 2026-12-05T21:22:01-06:00 | Merged; `main` CI green | #253 | React parity, then ops/Rust |
 | 1 | 2026-12-05T20:47:46-06:00 | 2026-12-05T20:57:00-06:00 | Merged; `main` CI green | #250, #251 | Frontend review fixes, then ops/Rust |
+
+---
+
+## Cycle 2 — 2026-12-05T21:07:05-06:00 / 2026-12-06T03:07:05Z
+
+- **[2026-12-05T21:07:05-06:00 / 2026-12-06T03:07:05Z] START (elapsed 0s).**
+  No open PRs. Synced the automation worktree to `origin/main` (`f02660c`).
+  Scope: Svelte frontend review tickets.
+- **[2026-12-05T21:08:00-06:00 / 2026-12-06T03:08:00Z] REVIEW (elapsed ~55s).**
+  Confirmed: live slots survived disconnect and rendered as live; reconnect
+  reset some evidence but left `sawRunFrame`/gate clocks, allowing false gate
+  inference; unscoped `game_end` frames could pollute the current run's
+  ticker; journal backlog replays duplicated lines; `noteLogFrame` checked
+  `replayed` on the parsed inner JSON instead of the outer payload; undo and
+  resign had no in-flight guard; `getState`/`gamePgn` omitted the capability
+  token; replacing a live game orphaned the old one; all four views nested
+  `<main>` inside `App.svelte`'s `<main>`.
+- **[2026-12-05T21:16:00-06:00 / 2026-12-06T03:16:00Z] IMPLEMENTATION
+  (elapsed ~8m55s).** Pushed `0a44b67` on `fix/frontend-review`: run-scoped
+  live state and finishes, honest reconnect evidence, content-based journal
+  dedupe, outer replay-marker handling, token-aware state/PGN, orphan cleanup,
+  undo/resign guards, nested-main removal, and nav/theme/board/journal a11y.
+  Static checks: `git diff --check` clean. CI is the runtime gate.
+- **[2026-12-05T21:19:30-06:00 / 2026-12-06T03:19:30Z] CI (elapsed
+  ~12m25s).** PR #253 run `47602379471`: Python, Rust, and Web checks all
+  passed (Svelte type-check/build included).
+- **[2026-12-05T21:20:30-06:00 / 2026-12-06T03:20:30Z] MERGE (elapsed
+  ~13m25s).** Merged #253 as `aa54262` into `main`.
+- **[2026-12-05T21:21:30-06:00 / 2026-12-06T03:21:30Z] MAIN CI (elapsed
+  ~14m25s).** Run `47602604940` completed successfully: Python tests/Ruff,
+  Rust tests/clippy, and Svelte type-check/build all green.
+- **[2026-12-05T21:22:01-06:00 / 2026-12-06T03:22:01Z] TODO + REPORT
+  (elapsed ~14m56s).** Marked the Svelte ticket complete in `docs/TODO.md`;
+  split React parity into its own ticket; ops/Rust and MEAS-001 remain open.
+- **Files changed:** `web/src/App.svelte`, `web/src/lib/api/http.ts`,
+  `web/src/lib/components/Board.svelte`,
+  `web/src/lib/components/ThemeSwitcher.svelte`,
+  `web/src/lib/game.svelte.ts`, `web/src/views/AboutView.svelte`,
+  `web/src/views/HomeView.svelte`, `web/src/views/PlayView.svelte`,
+  `web/src/views/WatchView.svelte`, `docs/TODO.md`,
+  `docs/reviews/automation-progress.md`.
+- **PR:** [#253](https://github.com/LanceAbuan/fools-gambit/pull/253).
+- **Merge commit:** `aa54262baa01ed27e52a60261865710312af3a76`.
+- **Main CI:** run `47602604940` — success.
+- **Blockers:** none.
+- **Next action:** React legacy parity (`web-react/`), then ops/CI and Rust
+  review tickets.
 
 ---
 
