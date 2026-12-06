@@ -182,7 +182,8 @@ impl GameHistory {
 /// legality).
 pub fn find_legal_uci(pos: &Position, uci: &str) -> Result<chess::ChessMove, String> {
     let uci = uci.trim().to_ascii_lowercase();
-    if uci.len() != 4 && uci.len() != 5 {
+    // See Position::make_move_uci: validate ASCII before byte-slicing.
+    if !uci.is_ascii() || (uci.len() != 4 && uci.len() != 5) {
         return Err(format!("bad UCI move: {uci:?}"));
     }
     let src = crate::position::parse_square(&uci[0..2])?;
@@ -519,12 +520,28 @@ fn search_impl(
             {
                 // Selected twice within one wave (virtual loss did not fully
                 // deter it). Remove the queued entry so the batch phase cannot
-                // evaluate/expand it again, evaluate this leaf once now, and
-                // settle BOTH in-flight paths — each selection applied its own
-                // virtual loss and must be balanced by a backup.
-                let (queued_path, _, queued_node, _) = wave_leaves.remove(queued_idx);
+                // evaluate/expand it again, then evaluate the leaf ONCE through
+                // the history-aware path — the old code called the
+                // history-free evaluator here, feeding v2 models the wrong
+                // planes. Both selections took the same tree path, so both
+                // in-flight backups settle with that one value.
+                let (queued_path, _, queued_node, queued_history) =
+                    wave_leaves.remove(queued_idx);
                 debug_assert_eq!(queued_node, node);
-                let value = expand_leaf(&mut tree, node, &pos, cfg, evaluator);
+                let (logits, values) = evaluator.evaluate_history(
+                    std::slice::from_ref(&pos),
+                    std::slice::from_ref(&queued_history),
+                );
+                debug_assert_eq!(values.len(), 1);
+                debug_assert!(logits.len() >= POLICY_MOVES);
+                let value = expand_leaf_with_logits(
+                    &mut tree,
+                    node,
+                    &pos,
+                    &logits[..POLICY_MOVES],
+                    values[0] as f64,
+                    cfg,
+                );
                 tree.backup(&queued_path, value);
                 tree.backup(&path, value);
             } else if is_game_over_claim(&seq, &pos, &pos.legal_moves()) {
@@ -672,23 +689,6 @@ fn select_child_forced(tree: &Tree, node: u32, cfg: &SearchConfig) -> u32 {
     best.unwrap_or_else(|| n.children[0])
 }
 
-/// Expand an unexpanded leaf with a fresh evaluation (no noise below the
-/// root) and return the eval value — the python `_evaluate_and_expand` leaf
-/// path.
-fn expand_leaf(
-    tree: &mut Tree,
-    node: u32,
-    pos: &Position,
-    cfg: &SearchConfig,
-    evaluator: &mut dyn Evaluator,
-) -> f64 {
-    let (logits, values) = evaluator.evaluate(std::slice::from_ref(pos));
-    let legal_pairs = pos.legal_moves_python_order();
-    expand(tree, node, &legal_pairs, &logits[..POLICY_MOVES], None, cfg);
-    debug_assert_eq!(values.len(), 1);
-    values[0] as f64
-}
-
 /// Wave-leaf expansion from a batch row (no noise below the root). The value
 /// is taken from the evaluator VALUES row when provided shape-wise; the
 /// logits row drives the priors.
@@ -822,11 +822,13 @@ mod tests {
     }
 
     /// Records the exact evaluator-call shape and positions, so a wave test can
-    /// prove a collided leaf is neither re-evaluated nor expanded twice.
+    /// prove a collided leaf is evaluated once and that the collision path
+    /// still uses history-aware evaluation.
     #[derive(Default)]
     struct RecordingEvaluator {
         calls: usize,
         batch_sizes: Vec<usize>,
+        history_batches: Vec<usize>,
         positions: Vec<String>,
     }
 
@@ -839,6 +841,15 @@ mod tests {
                 vec![0.0f32; batch.len() * POLICY_MOVES],
                 vec![0.0f32; batch.len()],
             )
+        }
+
+        fn evaluate_history(
+            &mut self,
+            batch: &[Position],
+            paths: &[Vec<Position>],
+        ) -> (Vec<f32>, Vec<f32>) {
+            self.history_batches.push(paths.len());
+            self.evaluate(batch)
         }
     }
 
@@ -1000,11 +1011,13 @@ mod tests {
         assert!(result.visited_root);
         assert_eq!(result.visit_counts.iter().sum::<f32>(), 3.0);
 
-        // Root eval, one inline eval for the collided leaf, then one residual
-        // wave batch. The old code queued the collided leaf as well, so its
-        // final batch had two rows and evaluated that leaf a second time.
+        // Root eval, one inline history-aware eval for the collided leaf, then
+        // one residual wave batch. The collision must not re-evaluate or
+        // re-expand the leaf; history_batches proves the inline eval did not
+        // fall back to the history-free evaluator.
         assert_eq!(ev.calls, 3);
         assert_eq!(ev.batch_sizes, vec![1, 1, 1]);
+        assert_eq!(ev.history_batches, vec![1, 1, 1]);
         assert_eq!(ev.positions.len(), 3, "each selected leaf is evaluated once");
         let mut unique = ev.positions.clone();
         unique.sort();
