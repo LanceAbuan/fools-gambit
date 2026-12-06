@@ -61,10 +61,15 @@ archive to `automation-progress-archive.md`).
 - [x] **Backend review CI compatibility** - PR #251 (`a378a06`, merged
       `5e4ee11`): journal handoff regression test now tolerates the seed line
       in the replayed backlog. One CI failure fixed.
-- [ ] **Frontend review fixes** - `web/` + `web-react/`: run-scoped live-game
-      state across disconnects, reconnect evidence reset, orphaned live games,
-      undo/resign in-flight guards, nested `<main>`, journal dedupe, token-aware
-      state/PGN calls, accessibility, and React parity.
+- [x] **Svelte frontend review fixes** - PR #253 (`0a44b67`, merged
+      `aa54262`): run-scoped live state across disconnects, honest reconnect
+      evidence, run-scoped `game_end`/finishes, journal dedupe + outer replay
+      marker, token-aware state/PGN calls, orphan cleanup, undo/resign in-flight
+      guards, nested `<main>` removal, nav/theme/board/journal accessibility.
+- [ ] **React legacy parity** - `web-react/`: token-aware state/PGN calls,
+      run-scoped live-slot keys, content-based journal dedupe, undo/resign
+      in-flight guards, and orphaned-live-game cleanup. The legacy client is
+      not served by `server/main.py`, but should not drift further.
 - [ ] **Ops/CI review fixes** - `.github/workflows/ci.yml`,
       `scripts/watchdog.ps1`, `scripts/backup_run.ps1`: ONNX-feature build gate,
       crash-loop reset, health endpoint usage, disk cleanup path/drive, mutex
