@@ -71,10 +71,12 @@ archive to `automation-progress-archive.md`).
       disconnect clearing, content-based journal dedupe, undo/resign in-flight
       guards, and orphaned-live-game cleanup. The legacy client is not served
       by `server/main.py`, but no longer drifts on these contracts.
-- [ ] **Ops/CI review fixes** - `.github/workflows/ci.yml`,
-      `scripts/watchdog.ps1`, `scripts/backup_run.ps1`: ONNX-feature build gate,
-      crash-loop reset, health endpoint usage, disk cleanup path/drive, mutex
-      scope, atomic backup copies, Windows coverage.
+- [x] **Ops/CI review fixes** - PR #257 (`8901b8d` + `8b116fa`, merged
+      `f84ff8d`): ONNX-feature build + `FSG_REQUIRE_ORT` self-play gate,
+      Windows PowerShell parse/launcher job, watchdog liveness endpoint,
+      progress-only crash budget, abandoned-mutex handling + `finally`
+      release, low-drive-aware spool pruning, and atomic backup/manifest
+      replacement. ORT dylib discovery now uses the installed package path.
 - [ ] **Rust core review fixes** - `gambit_core/`: history-aware batched-wave
       collisions, non-ASCII UCI panic, public `SearchConfig` validation bypass,
       non-finite evaluator outputs, ORT output geometry checks, terminal-ply
