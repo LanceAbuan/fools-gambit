@@ -1,0 +1,59 @@
+# Fool's Gambit web client
+
+React + Vite + TypeScript replacement for the original Svelte and legacy React
+clients. Swiss-first design with two first-class themes:
+
+- **Light:** paper white, ink, cobalt, strict grid.
+- **Dark:** Obsidian surfaces with the same Swiss layout and cobalt; lime is
+  reserved for live/positive status.
+
+## Commands
+
+```sh
+npm ci
+npm run dev        # Vite on 127.0.0.1:5173, proxying /api and /ws
+npm run typecheck  # tsc --noEmit
+npm test           # Vitest
+npm run build      # typecheck + production build + React manifest
+```
+
+Node 22.12+ is required. The repository has an `.nvmrc`; CI uses Node 22.
+
+## Backend
+
+The client uses the FastAPI REST API and `/ws` WebSocket endpoint. In dev, Vite
+proxies both to `127.0.0.1:8000`.
+
+For a real-data local run, point the backend at the canonical checkout's data
+without copying it:
+
+```powershell
+$env:FSG_DB = 'D:\github repos\TheFoolsGambitPython\data\gambit.db'
+$env:FSG_METRICS = 'D:\github repos\TheFoolsGambitPython\data\metrics.json'
+$env:FSG_TRAIN_LOG = 'D:\github repos\TheFoolsGambitPython\data\train_log.jsonl'
+$env:FSG_ARENA_LEDGER = 'D:\github repos\TheFoolsGambitPython\data\arena.jsonl'
+$env:FSG_RUNS = 'D:\github repos\TheFoolsGambitPython\runs'
+$env:FSG_WEB_DIST = "$PWD\dist"
+```
+
+Then run the FastAPI server from the repository root and open its origin. The
+client never fabricates metrics: when the backend or a data source is
+unavailable, it renders an explicit offline/empty state.
+
+## Structure
+
+- `src/app/` — shell, router, providers, lazy routes.
+- `src/components/ui/` — custom Radix-backed primitives.
+- `src/features/` — Play, Watch, Training, Archive, Home, About.
+- `src/lib/api/` — typed REST client, Zod schemas, safe errors.
+- `src/lib/ws/` — connection state machine, subscriptions, heartbeat.
+- `src/lib/stores/` — Zustand stores and socket bindings.
+- `src/styles/` — Swiss tokens, themes, grid, motion, global styles.
+
+## Security and data rules
+
+- Play tokens stay in memory; never persist or log them.
+- The server is authoritative for live game state.
+- Live/game-end events are scoped by `run_id`.
+- Journal and live collections are bounded.
+- No imports from the deleted legacy Svelte/React clients.

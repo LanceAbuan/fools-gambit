@@ -7,7 +7,7 @@ on:
 
 jobs:
   web:
-    name: Web client (Svelte 5 + Vite)
+    name: Web client (React + Vite)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,14 +24,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Type check (svelte-check)
-        run: npm run check
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
 
       - name: Build
         run: npm run build
 
-      - name: Verify Svelte artifact
-        run: node -e "const m=require('./dist/build-manifest.json'); if(m.client!=='svelte') process.exit(1)"
+      - name: Verify React artifact
+        run: node -e "const m=require('./dist/build-manifest.json'); if(m.client!=='react') process.exit(1)"
 
       - name: Upload web artifact
         uses: actions/upload-artifact@v4

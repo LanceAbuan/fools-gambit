@@ -1,0 +1,100 @@
+.home-status {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+  height: 100%;
+  padding: var(--space-4);
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+}
+
+.home-status__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: var(--border-hairline) solid var(--color-border);
+}
+
+.home-status__header h2 {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: var(--tracking-label);
+}
+
+.home-status__list {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.home-status__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.home-status__term {
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.home-status__value {
+  margin: 0;
+}
+
+.home-status__checks {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-3) 0 0;
+  border-top: var(--border-hairline) solid var(--color-border);
+  list-style: none;
+}
+
+.home-status__checks li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.home-status__ok {
+  color: var(--color-positive);
+}
+
+.home-status__bad {
+  color: var(--color-danger);
+}
+
+.home-status__run {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: var(--border-hairline) solid var(--color-border);
+}
+
+.home-status__run-id {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.home-status__message,
+.home-status__journal {
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.home-status__journal {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--color-border);
+}

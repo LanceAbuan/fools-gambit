@@ -5,7 +5,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.13-3fb950?logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi)](https://fastapi.tiangolo.com)
-[![Svelte](https://img.shields.io/badge/Svelte-5-ff3e00?logo=svelte)](https://svelte.dev)
+[![React](https://img.shields.io/badge/React-19-149eca?logo=react)](https://react.dev)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.15-ee4c2c?logo=pytorch)](https://pytorch.org)
 [![License](https://img.shields.io/badge/license-MIT-8b949e)](#license)
 
@@ -14,7 +14,7 @@
 Fool's Gambit trains a chess network from self-play games. A Rust/PyO3 core
 provides fast move generation, encoding, MCTS, and ONNX Runtime inference.
 A FastAPI backend serves the game API, archive, analysis, metrics, and
-WebSocket streams. The canonical Svelte client lets you play against the
+WebSocket streams. The canonical React client lets you play against the
 current champion or watch training activity.
 
 The project is local-first: the same machine can run the trainer, worker
@@ -24,7 +24,7 @@ the security and admission-control work is complete.
 ## Architecture
 
 ```text
-Browser (Svelte 5)
+Browser (React 19)
     |
     | HTTP + WebSocket
     v
@@ -53,7 +53,7 @@ FastAPI (server/)
 | `server/` | FastAPI app, WebSocket hub, SQLite, game sessions, analysis |
 | `training/` | Encoder, model, MCTS, self-play, trainer, ladder, resume |
 | `gambit_core/` | Rust/PyO3 movegen, encoder, MCTS, self-play, ORT bindings |
-| `web/` | Canonical Svelte 5 + TypeScript client |
+| `web/` | Canonical React + TypeScript client |
 | `scripts/` | Train, serve, benchmark, export, launcher, and ops entry points |
 | `tests/` | Python and cross-language regression tests |
 | `docs/` | Architecture, research, audits, and execution plans |
@@ -64,7 +64,7 @@ FastAPI (server/)
 
 - Python 3.13 (the project pins `>=3.13,<3.14`)
 - [uv](https://docs.astral.sh/uv/) for Python dependency management
-- Node.js 22.12+ for the Svelte client
+- Node.js 22.12+ for the React client
 - Rust stable toolchain for `gambit_core`
 - Stockfish, optional, for engine opponents and analysis
 - NVIDIA GPU + CUDA, optional but recommended for training/inference
@@ -97,7 +97,7 @@ supported `uv` path.
 # API with reload on http://127.0.0.1:8000
 uv run python scripts/serve.py --reload
 
-# In a second terminal: Svelte/Vite dev server on http://127.0.0.1:5173
+# In a second terminal: React/Vite dev server on http://127.0.0.1:5173
 cd web
 npm run dev
 ```
@@ -106,7 +106,7 @@ For a single-origin production-style run, build the client first
 (`npm --prefix web run build`), then:
 
 ```bash
-# API + built Svelte client on http://127.0.0.1:8000
+# API + built React client on http://127.0.0.1:8000
 uv run python scripts/serve.py
 ```
 
@@ -137,7 +137,7 @@ See `.env.example` for the full reference.
 | `FSG_RUNS` | `runs` | Run-lineage root used by the model server |
 | `FSG_TRAIN_LOG` | `data/train_log.jsonl` | Training journal |
 | `FSG_ARENA_LEDGER` | `data/arena.jsonl` | Arena result ledger |
-| `FSG_WEB_DIST` | `web/dist` | Built Svelte client directory |
+| `FSG_WEB_DIST` | `web/dist` | Built React client directory |
 | `FSG_GAME_TTL_MIN` | `30` | Idle-game timeout in minutes |
 | `FSG_RATE_CAPACITY` | `20` | Per-IP POST burst capacity |
 | `FSG_RATE_REFILL` | `2.0` | Per-IP POST refill per second |
@@ -162,7 +162,7 @@ See `.env.example` for the full reference.
 | `GAMBIT_ORT_INTRA_THREADS` | `1` | ONNX Runtime compute threads per worker session |
 | `ORT_DYLIB_PATH` | auto-detect | ONNX Runtime DLL; `launch_fleet.cmd` defaults to the uv venv copy |
 
-#### Svelte / Vite
+#### React / Vite
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -182,9 +182,10 @@ uv run pytest -q
 cargo test --manifest-path gambit_core/Cargo.toml
 cargo clippy --manifest-path gambit_core/Cargo.toml --all-targets -- -D warnings
 
-# Svelte
+# React
 cd web
-npm run check
+npm run typecheck
+npm test
 npm run build
 ```
 

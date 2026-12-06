@@ -1,19 +1,33 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='46' fill='%230b0714' stroke='%23d4af6a' stroke-width='4'/%3E%3Ctext x='50' y='66' font-size='52' text-anchor='middle' fill='%23d4af6a'%3E%E2%99%9E%3C/text%3E%3C/svg%3E" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>The Fool — A Chess Experiment</title>
-    <style>
-      html,
-      body {
-        background: #17141b;
-      }
-    </style>
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      name="description"
+      content="The Fool's Gambit — play, watch, and train with a learning chess engine."
+    />
+    <title>The Fool's Gambit</title>
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('fsg.theme');
+          var preference = stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system';
+          var dark =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = preference === 'system' ? (dark ? 'dark' : 'light') : preference;
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.style.colorScheme = resolved;
+        } catch (error) {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

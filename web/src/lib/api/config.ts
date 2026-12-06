@@ -1,26 +1,25 @@
-/** Shared client config — §14.0 pinned contract.
- *
- * API base resolution:
- * - `VITE_API_URL` always wins (dev/tunnel override).
- * - Under the Vite dev server (port 5173) the dev backend at 127.0.0.1:8000 is used.
- * - Otherwise (built site served by the backend itself, single-origin) the base is
- *   RELATIVE: fetch('/api/…') and ws://location.host/ws hit the serving origin.
- */
-function resolveApiBase(): string {
-  const fromEnv = import.meta.env.VITE_API_URL;
-  if (fromEnv) return fromEnv;
-  if (typeof location !== 'undefined' && location.port === '5173') return 'http://127.0.0.1:8000';
+export function resolveApiBase(): string {
+  const fromEnv = (import.meta.env.VITE_API_URL as string | undefined)?.trim();
+  if (fromEnv) return fromEnv.replace(/\/+$/, '');
+  if (typeof window !== 'undefined' && window.location.port === '5173') {
+    return 'http://127.0.0.1:8000';
+  }
   return '';
 }
 
-export const API_BASE: string = resolveApiBase();
+/** Resolved once at module load. Empty string means same-origin. */
+export const API_BASE = resolveApiBase();
 
-/** http(s) base → ws(s) WebSocket endpoint URL. Handles the empty (same-origin) base. */
-export function wsUrlFromBase(base: string): string {
+export function apiUrl(path: string, base: string = API_BASE): string {
+  const suffix = path.startsWith('/') ? path : `/${path}`;
+  return `${base}/api${suffix}`;
+}
+
+export function wsUrlFromBase(base: string = API_BASE): string {
   if (base === '') {
-    if (typeof location === 'undefined') return '/ws';
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    return `${proto}://${location.host}/ws`;
+    if (typeof window === 'undefined') return '/ws';
+    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    return `${protocol}://${window.location.host}/ws`;
   }
   return `${base.replace(/^http/, 'ws').replace(/\/+$/, '')}/ws`;
 }

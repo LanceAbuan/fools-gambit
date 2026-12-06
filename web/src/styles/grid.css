@@ -1,0 +1,74 @@
+/* Strict 12-column Swiss grid. Breakpoints: 480 / 768 / 1024 / 1280. */
+.container {
+  width: min(calc(100% - 2 * var(--space-4)), var(--content-max));
+  margin-inline: auto;
+}
+
+.grid-12 {
+  display: grid;
+  grid-template-columns: repeat(var(--grid-columns), minmax(0, 1fr));
+  gap: var(--grid-gap);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--stack-gap, var(--space-4));
+}
+
+.cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cluster-gap, var(--space-3));
+}
+
+.span-1 { grid-column: span 1; }
+.span-2 { grid-column: span 2; }
+.span-3 { grid-column: span 3; }
+.span-4 { grid-column: span 4; }
+.span-5 { grid-column: span 5; }
+.span-6 { grid-column: span 6; }
+.span-7 { grid-column: span 7; }
+.span-8 { grid-column: span 8; }
+.span-9 { grid-column: span 9; }
+.span-10 { grid-column: span 10; }
+.span-11 { grid-column: span 11; }
+.span-12 { grid-column: span 12; }
+
+@media (min-width: 480px) {
+  .span-sm-4 { grid-column: span 4; }
+  .span-sm-6 { grid-column: span 6; }
+  .span-sm-8 { grid-column: span 8; }
+  .span-sm-12 { grid-column: span 12; }
+}
+
+@media (min-width: 768px) {
+  .span-md-3 { grid-column: span 3; }
+  .span-md-4 { grid-column: span 4; }
+  .span-md-5 { grid-column: span 5; }
+  .span-md-6 { grid-column: span 6; }
+  .span-md-7 { grid-column: span 7; }
+  .span-md-8 { grid-column: span 8; }
+  .span-md-9 { grid-column: span 9; }
+  .span-md-12 { grid-column: span 12; }
+}
+
+@media (min-width: 1024px) {
+  .span-lg-2 { grid-column: span 2; }
+  .span-lg-3 { grid-column: span 3; }
+  .span-lg-4 { grid-column: span 4; }
+  .span-lg-5 { grid-column: span 5; }
+  .span-lg-6 { grid-column: span 6; }
+  .span-lg-7 { grid-column: span 7; }
+  .span-lg-8 { grid-column: span 8; }
+  .span-lg-9 { grid-column: span 9; }
+  .span-lg-10 { grid-column: span 10; }
+}
+
+@media (min-width: 1280px) {
+  .span-xl-3 { grid-column: span 3; }
+  .span-xl-4 { grid-column: span 4; }
+  .span-xl-6 { grid-column: span 6; }
+  .span-xl-8 { grid-column: span 8; }
+}

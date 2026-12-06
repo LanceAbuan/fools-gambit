@@ -61,12 +61,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         model_server.shutdown()
 
 
-def _svelte_bundle_ready() -> bool:
-    """True only when web/dist is the canonical Svelte build.
+def _spa_bundle_ready() -> bool:
+    """True only when web/dist is the canonical React build.
 
-    The old React bundle also has an index.html; serving it would silently
-    ship a different application than the one CI builds. Require the Svelte
-    mount element and (when present) a matching build manifest.
+    A stale bundle from another client also has an index.html; serving it would
+    silently ship a different application than the one CI builds. Require the
+    React mount element and (when present) a matching build manifest.
     """
     index = config.WEB_DIST / "index.html"
     try:
@@ -83,7 +83,7 @@ def _svelte_bundle_ready() -> bool:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        if data.get("client") != "svelte":
+        if data.get("client") != "react":
             return False
     return True
 
@@ -128,12 +128,12 @@ def create_app() -> FastAPI:
 
     # FS-9: single-origin serving of the built web client when it exists (CORS
     # above stays for the Vite dev server). Mounted last so /api + /ws win.
-    # Only the canonical Svelte artifact is served; a stale React/other bundle
+    # Only the canonical React artifact is served; a stale Svelte/other bundle
     # must not silently become the production UI.
     if (
         config.WEB_DIST.is_dir()
         and (config.WEB_DIST / "assets").is_dir()
-        and _svelte_bundle_ready()
+        and _spa_bundle_ready()
     ):
         app.mount("/assets", StaticFiles(directory=str(config.WEB_DIST / "assets")), name="assets")
 
@@ -149,10 +149,10 @@ def create_app() -> FastAPI:
                 return FileResponse(candidate)
             return FileResponse(config.WEB_DIST / "index.html")
 
-        log.info("serving Svelte web client from %s", config.WEB_DIST)
+        log.info("serving React web client from %s", config.WEB_DIST)
     else:
         log.warning(
-            "web client not mounted: expected a Svelte build with id=\"app\" in %s",
+            "web client not mounted: expected a React build with id=\"app\" in %s",
             config.WEB_DIST,
         )
 
