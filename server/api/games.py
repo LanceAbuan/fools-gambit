@@ -1,10 +1,11 @@
 """Games archive: listing + PGN export — §14.0 pinned contract."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from .. import db, engine
+from .auth import require_play_token
 
 router = APIRouter()
 
@@ -19,18 +20,18 @@ def list_games(kind: str | None = None, limit: int = 50) -> dict:
 
 
 @router.get("/games/{gid}/pgn")
-def game_pgn(gid: str) -> PlainTextResponse:
+async def game_pgn(gid: str, request: Request) -> PlainTextResponse:
+    """Private PGN export: the game capability is required.
+
+    The archive listing is intentionally public metadata; the full game record
+    is not. Unknown/corrupt games 404 rather than exposing a replay without an
+    authenticated session.
+    """
     try:
-        pgn = engine.get_session(gid).pgn
+        session = engine.get_session(gid)
     except engine.NotFound:
-        replay = db.moves_for(gid)
-        if replay is None:
-            raise HTTPException(status_code=404, detail=f"game {gid} not found")
-        sans, orientation = replay
-        try:
-            pgn = engine.build_pgn(sans, orientation)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=f"corrupt game {gid}") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=f"corrupt game {gid}") from exc
+        raise HTTPException(status_code=404, detail=f"game {gid} not found") from None
+    require_play_token(session, request)
+    async with session.mutation_lock:
+        pgn = session.pgn
     return PlainTextResponse(pgn, media_type="text/pgn")

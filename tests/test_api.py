@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import chess
 import pytest
 from fastapi.testclient import TestClient
 
 from server import config, db, engine
+from server.api.auth import cookie_secure
 from server.main import create_app
 
 
@@ -39,6 +42,22 @@ def test_new_game_shape(client):
     body = r.json()
     assert body["orientation"] == "white"
     assert body["fen"].startswith("rnbqkbnr/pppppppp")
+    cookie = r.headers.get("set-cookie", "")
+    assert "HttpOnly" in cookie
+    assert "SameSite=lax" in cookie
+    assert "Secure" not in cookie  # plain-HTTP test transport
+
+
+def test_cookie_secure_policy(monkeypatch):
+    https = SimpleNamespace(url=SimpleNamespace(scheme="https"))
+    http = SimpleNamespace(url=SimpleNamespace(scheme="http"))
+    monkeypatch.setattr(config, "COOKIE_SECURE", "auto")
+    assert cookie_secure(https) is True
+    assert cookie_secure(http) is False
+    monkeypatch.setattr(config, "COOKIE_SECURE", "always")
+    assert cookie_secure(http) is True
+    monkeypatch.setattr(config, "COOKIE_SECURE", "never")
+    assert cookie_secure(https) is False
 
 
 def test_failed_opening_reply_discards_session(client, monkeypatch):
@@ -69,6 +88,14 @@ def test_active_game_cap_rejects_new_sessions(client, monkeypatch):
     assert "capacity" in r.json()["detail"]
 
 
+def test_active_game_cap_is_per_client(client, monkeypatch):
+    monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS_PER_IP", 1)
+    assert _new_game(client).status_code == 200
+    r = _new_game(client)
+    assert r.status_code == 503
+    assert "this client" in r.json()["detail"]
+
+
 def test_move_then_fool_reply(client):
     gid = _new_game(client).json()["game_id"]
     r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
@@ -88,6 +115,9 @@ def test_play_token_required_for_mutations(client):
     client.cookies.clear()
     r = client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"})
     assert r.status_code == 403
+    # Private state and PGN are capabilities too, not public game-id lookups.
+    assert client.get(f"/api/play/{gid}").status_code == 403
+    assert client.get(f"/api/games/{gid}/pgn").status_code == 403
 
     r = client.post(
         f"/api/play/{gid}/move",
@@ -104,6 +134,62 @@ def test_play_token_required_for_mutations(client):
     )
     assert row["play_token_hash"] == engine.hash_play_token(token)
     assert token not in row["play_token_hash"]
+
+
+def test_failed_move_persist_evicts_uncommitted_session(client, monkeypatch):
+    """A DB failure must not leave memory ahead of the durable game."""
+    created = _new_game(client).json()
+    gid = created["game_id"]
+    token = created["play_token"]
+    original = engine.get_session(gid)
+    assert original.sans == []
+    original_fen = original.board.fen()
+
+    def boom(_snapshot):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(db, "persist_session", boom)
+    with pytest.raises(RuntimeError, match="db down"):
+        client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "e2", "to": "e4"},
+            headers={"X-Play-Token": token},
+        )
+    # The failed session was evicted; the next access rehydrates the last
+    # committed (empty) state rather than the unpersisted move.
+    restored = engine.get_session(gid)
+    assert restored is not original
+    assert restored.sans == []
+    assert restored.board.fen() == original_fen
+
+
+def test_token_rotation_requires_owner_or_admin(client, monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_TOKEN", "admin-secret")
+    created = _new_game(client).json()
+    gid = created["game_id"]
+    old_token = created["play_token"]
+    client.cookies.clear()
+
+    assert client.post(f"/api/play/{gid}/token/rotate").status_code == 403
+    rotated = client.post(
+        f"/api/play/{gid}/token/rotate",
+        headers={"X-Admin-Token": "admin-secret"},
+    )
+    assert rotated.status_code == 200
+    new_token = rotated.json()["play_token"]
+    assert new_token != old_token
+
+    client.cookies.clear()
+    assert client.post(
+        f"/api/play/{gid}/move",
+        json={"from": "e2", "to": "e4"},
+        headers={"X-Play-Token": old_token},
+    ).status_code == 403
+    assert client.post(
+        f"/api/play/{gid}/move",
+        json={"from": "e2", "to": "e4"},
+        headers={"X-Play-Token": new_token},
+    ).status_code == 200
 
 
 def test_illegal_move_422(client):
