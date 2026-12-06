@@ -17,7 +17,12 @@ def test_public_exports_resolve_lazily():
         "EventRecord",
         "GateEvidence",
         "GateGame",
+        "Learner",
+        "LearnerError",
+        "LearnerExample",
         "MeasurementError",
+        "ReplayBatch",
+        "ReplayBuffer",
         "PromotionPolicy",
         "PromotionVerdict",
         "Rating",
@@ -32,6 +37,10 @@ def test_public_exports_resolve_lazily():
         "sprt_bounds",
         "sprt_state",
         "trinomial_llr",
+        "wdl_class_target",
+        "wdl_class_targets",
+        "wdl_distribution",
+        "wdl_distributions",
         "wilson_lower_bound",
     }
     assert expected <= set(engine.__all__)
