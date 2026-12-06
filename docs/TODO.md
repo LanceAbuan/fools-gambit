@@ -48,6 +48,34 @@ tests, builds, servers, or training on the development PC. Changes must be
 statically reviewed and committed in small slices; runtime verification remains
 a later, explicitly scheduled gate.
 
+## Automation review loop (2026-12-05)
+
+Continuous 3-minute review/TODO/merge automation. Each cycle is logged in
+`docs/reviews/automation-progress.md` (rolling last 5 reports; older entries
+archive to `automation-progress-archive.md`).
+
+- [x] **Training review CI compatibility** - PR #250 (`f1f4a1e`, merged
+      `c6486df`): SPRT early stopping no longer passes a new `sequential=`
+      keyword through overridable `Arena.run` implementations; the sequential
+      flag is scoped to the match iterator instead. Six CI failures fixed.
+- [x] **Backend review CI compatibility** - PR #251 (`a378a06`, merged
+      `5e4ee11`): journal handoff regression test now tolerates the seed line
+      in the replayed backlog. One CI failure fixed.
+- [ ] **Frontend review fixes** - `web/` + `web-react/`: run-scoped live-game
+      state across disconnects, reconnect evidence reset, orphaned live games,
+      undo/resign in-flight guards, nested `<main>`, journal dedupe, token-aware
+      state/PGN calls, accessibility, and React parity.
+- [ ] **Ops/CI review fixes** - `.github/workflows/ci.yml`,
+      `scripts/watchdog.ps1`, `scripts/backup_run.ps1`: ONNX-feature build gate,
+      crash-loop reset, health endpoint usage, disk cleanup path/drive, mutex
+      scope, atomic backup copies, Windows coverage.
+- [ ] **Rust core review fixes** - `gambit_core/`: history-aware batched-wave
+      collisions, non-ASCII UCI panic, public `SearchConfig` validation bypass,
+      non-finite evaluator outputs, ORT output geometry checks, terminal-ply
+      labelling, soft-resignation recovery, fullmove-zero normalization.
+- [ ] **Residual measurement risk** - MEAS-001 fixed-N frozen-anchor evaluation
+      remains open; call it out in every review report until closed.
+
 ## Standing review loop (user mandate)
 
 After every milestone — and on any "review" request — run the full loop (encoded in
