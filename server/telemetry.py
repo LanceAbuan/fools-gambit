@@ -44,7 +44,7 @@ from typing import Any
 
 from . import journal
 from .api.train import metrics_snapshot
-from .ws import hub
+from .ws import hub, train_feed_lock
 
 log = logging.getLogger(__name__)
 
@@ -105,26 +105,36 @@ async def _loop(interval: float) -> None:
         await hub.send("train", "metrics", payload)
 
 
-async def _journal_loop() -> None:
-    """Push classified journal events every ``JOURNAL_INTERVAL_SECONDS`` while watched.
+async def flush_journal(interval: float | None = None) -> None:
+    """Advance the shared cursor once and fan out any resulting frames.
 
-    The interval is re-read each tick (tests tighten it mid-flight). The
-    cursor starts at EOF (history is the subscribe-time backlog's job)
-    and advances only on actual flushes — idle periods accumulate lines that
-    :func:`server.journal.seek_to_now` then skips at the next subscribe, so
-    no client ever receives pre-subscribe position frames.
+    Called by the tail loop and, under ``train_feed_lock()``, by the train
+    subscribe path. The cursor advances even with no subscribers: idle lines
+    are deliberately discarded (the subscribe-time backlog is the history
+    surface), so a later subscriber never needs to seek the shared cursor out
+    from under existing clients.
+    """
+    events = journal.delta_from_cursor()
+    if not events or hub.subscriber_count("train") == 0:
+        return
+    window = JOURNAL_INTERVAL_SECONDS if interval is None else interval
+    for frame_type, payload in throttle_frames(events, window):
+        await hub.send("train", frame_type, payload)
+
+
+async def _journal_loop() -> None:
+    """Push classified journal events every ``JOURNAL_INTERVAL_SECONDS``.
+
+    The interval is re-read each tick (tests tighten it mid-flight). The cursor
+    advances every tick, including idle ones; the lock makes that advance
+    atomic with train subscribe's flush/backlog/registration handoff.
     """
     journal.reset_cursor()
     while True:
         interval = JOURNAL_INTERVAL_SECONDS  # re-read each tick (tests tighten it mid-flight)
         await asyncio.sleep(interval)
-        if hub.subscriber_count("train") == 0:
-            continue  # idle: no broadcast (cursor handled at subscribe time)
-        events = journal.delta_from_cursor()
-        if not events:
-            continue
-        for frame_type, payload in throttle_frames(events, interval):
-            await hub.send("train", frame_type, payload)
+        async with train_feed_lock():
+            await flush_journal(interval)
 
 
 def start() -> None:

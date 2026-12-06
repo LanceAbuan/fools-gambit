@@ -40,6 +40,20 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         yield c
 
 
+@pytest.fixture()
+def quiet_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """App whose journal tail sleeps for an hour: subscribe handoff is manual."""
+    journal_path = tmp_path / "train_log.jsonl"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    journal_path.write_text(SEED_LINE + "\n", encoding="utf-8")
+    monkeypatch.setattr(config, "TRAIN_LOG_PATH", journal_path)
+    monkeypatch.setattr(telemetry, "JOURNAL_INTERVAL_SECONDS", 3600.0)
+    db.reset_for_tests()
+    engine.reset_for_tests()
+    with TestClient(create_app()) as c:
+        yield c
+
+
 def _recv_until(ws: Any, predicate: Any, timeout: float = 3.0) -> dict[str, Any]:
     """Read frames (reader thread) until one satisfies `predicate`; raises on timeout."""
     received: dict[str, Any] = {}
@@ -110,6 +124,50 @@ def test_subscribe_sends_backlog_after_metrics(client: TestClient, tmp_path: Pat
         }
         seqs = [first["seq"], *(f["seq"] for f in frames)]
         assert seqs == sorted(seqs)  # one monotonic stream: snapshot + backlog share it
+
+
+def test_second_subscriber_does_not_skip_existing_clients(
+    quiet_client: TestClient, tmp_path: Path
+):
+    """A new subscriber must not seek the shared cursor past pending lines.
+
+    The old subscribe path called ``seek_to_now`` before registering, which
+    discarded lines already appended for the existing subscriber. The new
+    handoff flushes them to existing clients first, then gives the newcomer
+    the same aggregate lines as replayed backlog.
+    """
+    path = tmp_path / "train_log.jsonl"
+    with quiet_client.websocket_connect("/ws") as first:
+        first.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
+        assert first.receive_json()["type"] == "metrics"
+        assert first.receive_json()["payload"]["message"] == "history"
+
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write('{"level": "info", "message": "for-existing"}\n')
+
+        with quiet_client.websocket_connect("/ws") as second:
+            second.send_json({"seq": 1, "type": "subscribe", "topic": "train"})
+            assert second.receive_json()["type"] == "metrics"
+            # The backlog also contains the seed line; find the line that was
+            # pending for the existing subscriber rather than assuming it is
+            # first in the replayed window.
+            replay = _recv_until(
+                second,
+                lambda frame: frame.get("type") == "log"
+                and frame.get("payload", {}).get("message") == "for-existing",
+            )
+            assert replay["payload"] == {
+                "level": "info",
+                "message": "for-existing",
+                "replayed": True,
+            }
+
+        pushed = _recv_until(
+            first,
+            lambda frame: frame.get("payload", {}).get("message") == "for-existing",
+        )
+        assert pushed["type"] == "log"
+        assert pushed["payload"] == {"level": "info", "message": "for-existing"}
 
 
 def test_journal_pushes_new_lines_while_subscribed(client: TestClient, tmp_path: Path):

@@ -25,6 +25,14 @@ WEB_DIST: Path = Path(os.environ.get("FSG_WEB_DIST", str(ROOT / "web" / "dist"))
 GAME_TTL_MIN: float = float(os.environ.get("FSG_GAME_TTL_MIN", "30"))
 RATE_LIMIT_CAPACITY: int = int(os.environ.get("FSG_RATE_CAPACITY", "20"))
 RATE_LIMIT_REFILL: float = float(os.environ.get("FSG_RATE_REFILL", "2.0"))
+# Secure-cookie policy for per-game capability cookies:
+#   auto   -> Secure on HTTPS requests (default; local HTTP keeps working)
+#   always -> Secure unconditionally (production behind a TLS terminator)
+#   never  -> never Secure (isolated local development only)
+COOKIE_SECURE: str = os.environ.get("FSG_COOKIE_SECURE", "auto").strip().lower()
+# Per-client live-game admission. The global cap protects the box; this one
+# stops a single client from consuming every slot.
+MAX_ACTIVE_GAMES_PER_IP: int = int(os.environ.get("FSG_MAX_ACTIVE_GAMES_PER_IP", "8"))
 # WebSocket admission bounds (SRV-008). Loopback/dev defaults are generous;
 # public deployments should tune them to the box's capacity.
 WS_MAX_CONNECTIONS: int = int(os.environ.get("FSG_WS_MAX_CONNECTIONS", "200"))

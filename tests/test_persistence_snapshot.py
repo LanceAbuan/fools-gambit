@@ -7,7 +7,7 @@ rehydration after the new write path.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +180,32 @@ def test_stale_snapshot_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert tuple(row) == ("finished", "white", "resign")
 
 
+def test_divergent_histories_rewrite_the_whole_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared last overlapping row must not hide an earlier divergence."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "divergent.db")
+    db.reset_for_tests()
+    session = engine.Session(id="divergent", kind="play", orientation="white", opponent="fool")
+    base = session.persistence_snapshot()
+    a = ("a", "a1", "fa")
+    b = ("b", "b1", "fb")
+    c = ("c", "c1", "fc")
+    x = ("x", "x1", "fx")
+    y = ("y", "y1", "fy")
+
+    assert db.persist_session(replace(base, moves=(a, b), version=2)) is True
+    # Same final overlapping row as stored (b), different first row: the old
+    # probe treated this as a pure append and kept `a` at ply 0.
+    assert db.persist_session(replace(base, moves=(x, b, c), version=3)) is True
+    assert [row[1:] for row in _move_rows(session.id)] == [x, b, c]
+
+    # Truncation has the mirror-image hazard: a matching last incoming row must
+    # not preserve an earlier divergent stored row.
+    assert db.persist_session(replace(base, moves=(y, b), version=4)) is True
+    assert [row[1:] for row in _move_rows(session.id)] == [y, b]
+
+
 def test_rehydration_matches_memory_and_continues_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -208,8 +234,9 @@ def test_rehydration_matches_memory_and_continues_version(
     # The browser's capability cookie survives the restart; the fresh
     # TestClient presents the same token explicitly.
     engine.reset_for_tests()
+    auth = {"X-Play-Token": token}
     with TestClient(create_app()) as second:
-        after = second.get(f"/api/play/{gid}").json()
+        after = second.get(f"/api/play/{gid}", headers=auth).json()
         assert after == before
         # The Fool's reply is random; pick a legal continuation rather than
         # assuming the restored side is not in check.
@@ -222,7 +249,7 @@ def test_rehydration_matches_memory_and_continues_version(
                 "to": chess.square_name(move.to_square),
                 "promotion": chess.piece_symbol(move.promotion) if move.promotion else None,
             },
-            headers={"X-Play-Token": token},
+            headers=auth,
         ).status_code == 200
         assert db.persisted_version(gid) > version
         conn = sqlite3.connect(dbfile)
@@ -232,4 +259,4 @@ def test_rehydration_matches_memory_and_continues_version(
             ).fetchone()[0]
         finally:
             conn.close()
-        assert plies == len(second.get(f"/api/play/{gid}").json()["moves"])
+        assert plies == len(second.get(f"/api/play/{gid}", headers=auth).json()["moves"])

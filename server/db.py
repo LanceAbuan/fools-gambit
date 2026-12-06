@@ -5,8 +5,10 @@ lock; async endpoints call in via `asyncio.to_thread`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import secrets
 import sqlite3
 import threading
 import time
@@ -194,55 +196,27 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
 def _sync_moves(
     conn: sqlite3.Connection, gid: str, moves: tuple[tuple[str, str, str], ...]
 ) -> None:
-    """Append new move rows and truncate only rows removed by undo.
+    """Reconcile stored rows with ``moves`` by their full common prefix.
 
-    In the common case the stored rows are a prefix of ``moves`` (a move) or
-    vice versa (an undo), so one count + one indexed probe decides the work.
-    A full common-prefix scan is the fallback for equal-length snapshots
-    (status-only writes) and diverged histories.
+    The previous fast path probed only the last overlapping row. A divergent
+    history that happened to share that row (undo followed by a different
+    line) was treated as an append/truncate, leaving an impossible move list
+    in SQLite. The row count is tiny compared with the correctness cost, so
+    compare the whole prefix and rewrite only the differing suffix.
     """
-    stored_count = int(
-        conn.execute("SELECT COUNT(*) FROM moves WHERE game_id = ?", (gid,)).fetchone()[0]
-    )
-    probe = min(stored_count, len(moves)) - 1
-    matches = False
-    if probe >= 0:
-        row = conn.execute(
-            "SELECT san, uci, fen_after FROM moves WHERE game_id = ? AND ply = ?",
-            (gid, probe),
-        ).fetchone()
-        matches = row is not None and (
-            str(row["san"]),
-            str(row["uci"]),
-            str(row["fen_after"]),
-        ) == tuple(moves[probe])
-    elif stored_count == 0:
-        matches = True
-
-    if stored_count < len(moves) and (stored_count == 0 or matches):
-        prefix = stored_count
-    elif stored_count > len(moves) and (not moves or matches):
-        # Undo: the stored tail is exactly the set of removed plies.
-        conn.execute("DELETE FROM moves WHERE game_id = ? AND ply >= ?", (gid, len(moves)))
-        return
-    else:
-        # Divergent history (undo followed by a different line before the
-        # next persist, or a legacy row): find the shared prefix and rewrite
-        # only the suffix.
-        stored = [
-            (str(row["san"]), str(row["uci"]), str(row["fen_after"]))
-            for row in conn.execute(
-                "SELECT san, uci, fen_after FROM moves WHERE game_id = ? ORDER BY ply", (gid,)
-            )
-        ]
-        prefix = 0
-        for existing, incoming in zip(stored, moves):
-            if existing != tuple(incoming):
-                break
-            prefix += 1
-        if prefix < stored_count:
-            conn.execute("DELETE FROM moves WHERE game_id = ? AND ply >= ?", (gid, prefix))
-
+    stored = [
+        (str(row["san"]), str(row["uci"]), str(row["fen_after"]))
+        for row in conn.execute(
+            "SELECT san, uci, fen_after FROM moves WHERE game_id = ? ORDER BY ply", (gid,)
+        )
+    ]
+    prefix = 0
+    for existing, incoming in zip(stored, moves):
+        if existing != tuple(incoming):
+            break
+        prefix += 1
+    if prefix < len(stored):
+        conn.execute("DELETE FROM moves WHERE game_id = ? AND ply >= ?", (gid, prefix))
     if prefix < len(moves):
         conn.executemany(
             "INSERT INTO moves (game_id, ply, san, uci, fen_after) VALUES (?,?,?,?,?)",
@@ -386,10 +360,33 @@ def migrate() -> None:
             conn.execute("ALTER TABLE games ADD COLUMN strength TEXT NOT NULL DEFAULT 'curious'")
             log.info("db migration: games.strength column added (existing rows -> 'curious')")
         if "play_token_hash" not in columns:
-            # Legacy rows keep NULL and remain mutable for backward
-            # compatibility; every newly created game writes a hash.
             conn.execute("ALTER TABLE games ADD COLUMN play_token_hash TEXT")
-            log.info("db migration: games.play_token_hash column added (legacy rows -> NULL)")
+            log.info("db migration: games.play_token_hash column added")
+        # SRV-001: legacy active games predate capability tokens. Give each a
+        # random, unrecoverable hash so the old NULL-means-open bypass is
+        # closed. The owner recovers access via the admin-authenticated
+        # token-rotation endpoint; no raw token is written here.
+        legacy_ids = [
+            str(row["id"])
+            for row in conn.execute(
+                "SELECT id FROM games"
+                " WHERE play_token_hash IS NULL AND status = 'active'"
+            )
+        ]
+        for legacy_id in legacy_ids:
+            conn.execute(
+                "UPDATE games SET play_token_hash = ? WHERE id = ?",
+                (
+                    hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
+                    legacy_id,
+                ),
+            )
+        if legacy_ids:
+            log.info(
+                "db migration: backfilled %d legacy active game token(s);"
+                " admin token rotation is now required",
+                len(legacy_ids),
+            )
         _migrate_arena_nullability(conn)
 
     tx(_op)

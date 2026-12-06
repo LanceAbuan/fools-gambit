@@ -42,23 +42,40 @@ async def reap_once() -> int:
     """Auto-resign every expired session; returns the number reaped."""
     reaped = 0
     for session in expired_sessions():
-        async with session.lock:
-            if session.status != "active":
-                continue  # finished while we waited for the lock
-            if time.time() - session.last_activity < config.GAME_TTL_MIN * 60.0:
-                continue  # a move landed while we waited — let it live
-            session.status = "finished"
-            session.winner = "black" if session.human_color is chess.WHITE else "white"
-            session.reason = "abandoned"
-            # Capture under the same lock as the mutation: the worker thread
-            # gets an immutable snapshot, never a live session mid-mutation.
-            persisted = session.persistence_snapshot()
-        reaped += 1
-        log.info("reaped idle game %s (auto-resign)", session.id)
-        await asyncio.to_thread(db.persist_session, persisted)
-        await hub.send(f"game:{session.id}", "state", persisted.state())
-        await hub.send("lobby", "lobby", {"active_games": lobby_state()})
-        await stockfish.stop(session)
+        # Same ordering as the play API: mutation_lock covers the durable write
+        # and broadcast, so a reaper result cannot be overwritten by (or
+        # overwrite) a concurrent move's snapshot.
+        async with session.mutation_lock:
+            if not engine.is_current_session(session):
+                continue  # a failed writer evicted it; a fresh one will be reaped
+            async with session.lock:
+                if session.status != "active":
+                    continue  # finished while we waited for the lock
+                if time.time() - session.last_activity < config.GAME_TTL_MIN * 60.0:
+                    continue  # a move landed while we waited — let it live
+                session.status = "finished"
+                session.winner = "black" if session.human_color is chess.WHITE else "white"
+                session.reason = "abandoned"
+                # Capture under the same lock as the mutation: the worker thread
+                # gets an immutable snapshot, never a live session mid-mutation.
+                persisted = session.persistence_snapshot()
+            try:
+                applied = await asyncio.to_thread(db.persist_session, persisted)
+            except Exception:
+                # Evict rather than guess whether the transaction committed;
+                # the next access rehydrates the durable truth.
+                await engine.discard_session(session)
+                log.exception("reaper: persist failed for %s; session evicted", session.id)
+                continue
+            if not applied:
+                await engine.discard_session(session)
+                log.error("reaper: stale snapshot for %s; session evicted", session.id)
+                continue
+            reaped += 1
+            log.info("reaped idle game %s (auto-resign)", session.id)
+            await hub.send(f"game:{session.id}", "state", persisted.state())
+            await hub.send("lobby", "lobby", {"active_games": lobby_state()})
+            await stockfish.stop(session)
     return reaped
 
 

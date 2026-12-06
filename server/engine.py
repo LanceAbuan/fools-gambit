@@ -26,7 +26,7 @@ from typing import Any
 import chess
 import chess.engine
 
-from . import db, model_server, stockfish
+from . import config, db, model_server, stockfish
 from .persistence import PersistenceSnapshot
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ DEFAULT_STRENGTH = "curious"  # fallback for legacy rows predating games.strengt
 # exhausting RAM/CPU/GPU. Tune via config when deployment sizing is known.
 MAX_ACTIVE_SESSIONS = 64
 MAX_STOCKFISH_SESSIONS = 8
+MAX_ACTIVE_SESSIONS_PER_IP = config.MAX_ACTIVE_GAMES_PER_IP
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
@@ -56,13 +57,12 @@ def hash_play_token(token: str) -> str:
 def verify_play_token(session: Session, token: str | None) -> bool:
     """Constant-time capability check.
 
-    Rows written before capability tokens have ``play_token_hash IS NULL``.
-    They remain mutable for backward compatibility; every newly created game
-    has a hash and requires the token.
+    A missing hash is NOT an open capability: legacy rows are backfilled with
+    an unguessable hash at migration and must be recovered through the
+    admin-authenticated token-rotation endpoint. This closes the old
+    ``play_token_hash IS NULL`` mutation bypass.
     """
-    if session.play_token_hash is None:
-        return True
-    if not token:
+    if not session.play_token_hash or not token:
         return False
     return secrets.compare_digest(hash_play_token(token), session.play_token_hash)
 
@@ -111,6 +111,16 @@ class Session:
     last_activity: float = field(default_factory=time.time)  # TTL-reaper clock (FS-9)
     sf: chess.engine.SimpleEngine | None = field(default=None, repr=False, compare=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    # Serializes the whole API mutation: engine change -> durable write ->
+    # broadcast. Without this, a failed persist could discard a session while a
+    # concurrent mutation was using it, and a slow older broadcast could
+    # overwrite a newer snapshot on the client.
+    mutation_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, repr=False, compare=False
+    )
+    # Client identity for per-IP admission (not persisted; restored rows are
+    # already accounted for by the global cap).
+    client_ip: str | None = field(default=None, repr=False, compare=False)
     # Monotonic per-session write version. Captured into PersistenceSnapshot
     # under ``lock`` so the DB can reject an older racing writer.
     persist_version: int = 0
@@ -249,6 +259,17 @@ def all_sessions() -> list[Session]:
         return list(_sessions.values())
 
 
+def is_current_session(session: Session) -> bool:
+    """True when ``session`` is still the registry's live object for its id.
+
+    Mutation endpoints hold a session reference across awaits. If a failed
+    durable write evicted that object, a waiter must not continue mutating the
+    detached state; callers re-check after acquiring ``mutation_lock``.
+    """
+    with _lock:
+        return _sessions.get(session.id) is session
+
+
 def _finish_if_over(session: Session) -> None:
     if not session.board.is_game_over(claim_draw=True):
         return
@@ -342,7 +363,13 @@ async def _opponent_turn(session: Session) -> None:
         await stockfish.stop(session)
 
 
-def create_game(color: str, opponent: str, strength: str = "curious") -> Session:
+def create_game(
+    color: str,
+    opponent: str,
+    strength: str = "curious",
+    *,
+    client_ip: str | None = None,
+) -> Session:
     """Create a session; raises EngineUnavailable (503) for unavailable opponents.
 
     - ``stockfish``: 503 when no UCI binary resolves.
@@ -365,6 +392,7 @@ def create_game(color: str, opponent: str, strength: str = "curious") -> Session
         orientation=orientation,
         opponent=opponent,
         strength=strength,
+        client_ip=client_ip,
         play_token=token,
         play_token_hash=hash_play_token(token),
     )
@@ -372,6 +400,10 @@ def create_game(color: str, opponent: str, strength: str = "curious") -> Session
         active = [s for s in _sessions.values() if s.status == "active"]
         if len(active) >= MAX_ACTIVE_SESSIONS:
             raise EngineUnavailable("server is at active-game capacity")
+        if client_ip is not None:
+            same_client = sum(1 for s in active if s.client_ip == client_ip)
+            if same_client >= MAX_ACTIVE_SESSIONS_PER_IP:
+                raise EngineUnavailable("too many active games for this client")
         if opponent == "stockfish":
             sf_active = sum(1 for s in active if s.opponent == "stockfish")
             if sf_active >= MAX_STOCKFISH_SESSIONS:
@@ -410,7 +442,10 @@ async def discard_session(session: Session) -> None:
     """
     await stockfish.stop(session)
     with _lock:
-        _sessions.pop(session.id, None)
+        # A failed writer may have been rehydrated/replaced already; never
+        # remove a different live session that happens to share the id.
+        if _sessions.get(session.id) is session:
+            _sessions.pop(session.id, None)
 
 
 async def capture_persistence_snapshot(session: Session) -> PersistenceSnapshot:

@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
-import secrets
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from .. import arena, config, journal, trainer
+from .auth import require_admin
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -140,13 +140,6 @@ def _checkpoints() -> list[str]:
     if not config.CHECKPOINTS_DIR.is_dir():
         return []
     return sorted(p.name for p in config.CHECKPOINTS_DIR.glob("*.pt"))
-
-
-def require_admin(x_admin_token: str = Header(default="")) -> None:
-    if not config.ADMIN_TOKEN:
-        raise HTTPException(status_code=503, detail="admin token not configured")
-    if not secrets.compare_digest(x_admin_token, config.ADMIN_TOKEN):
-        raise HTTPException(status_code=403, detail="invalid admin token")
 
 
 @router.get("/metrics")

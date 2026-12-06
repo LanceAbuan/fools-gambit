@@ -128,7 +128,9 @@ def test_rehydrate_after_undo_keeps_result_cleared(tmp_path: Path, monkeypatch: 
     # The browser keeps its capability cookie across a server restart; the
     # fresh TestClient models that by presenting the token explicitly.
     with _boot(tmp_path, monkeypatch, "takeback.db") as client:
-        after = client.get(f"/api/play/{gid}").json()
+        after = client.get(
+            f"/api/play/{gid}", headers={"X-Play-Token": token}
+        ).json()
         assert after == before
         assert after["status"] == "active"
         assert after["winner"] is None

@@ -23,6 +23,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -57,6 +58,26 @@ _connections_by_ip: dict[str, int] = {}
 # The admission counters are plain synchronous critical sections (no awaits),
 # so a threading.Lock is both sufficient and safe across app/test loops.
 _conn_lock = threading.Lock()
+
+# Serializes train-topic subscription (flush + backlog + registration) against
+# the journal tail loop. Without one lock, a subscribe could advance the shared
+# cursor and then lose the lines appended before its registration, or receive
+# the same lines both as backlog and as live frames. Locks are per event loop:
+# the app/tests may create several loops in one process, and an asyncio.Lock
+# must never be shared across them.
+_train_feed_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+
+
+def train_feed_lock() -> asyncio.Lock:
+    """The train-feed handoff lock for the running event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _train_feed_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _train_feed_locks[loop] = lock
+    return lock
 
 
 class _FrameTooLarge(Exception):
@@ -408,6 +429,34 @@ async def _reject(ws: WebSocket, message: str) -> None:
     )
 
 
+async def _subscribe_train(ws: WebSocket) -> None:
+    """Atomically flush the tail, snapshot backlog, and register a subscriber.
+
+    The shared journal cursor is advanced under ``train_feed_lock()``; the tail
+    loop takes the same lock. Pending events are delivered to already-connected
+    clients first, then the new client receives metrics + aggregate backlog.
+    No per-subscribe ``seek_to_now`` (which used to skip lines for existing
+    subscribers) and no window in which live frames can slip between the
+    backlog snapshot and registration.
+    """
+    # File scans stay off the event loop. This snapshot may be a little older
+    # than the registration instant; that is fine for telemetry, and it must
+    # not delay the atomic journal handoff below.
+    snapshot = await asyncio.to_thread(metrics_snapshot)
+    # Local import: telemetry imports this module's hub, so a top-level import
+    # would be circular.
+    from .telemetry import flush_journal
+
+    async with train_feed_lock():
+        await flush_journal()
+        backlog = await asyncio.to_thread(journal.backlog)
+        await hub.subscribe_snapshot("train", ws, "metrics", snapshot)
+        for payload in backlog:
+            # Additive marker: these are replayed backlog lines, not the live
+            # tail — the client can render them as history.
+            await hub.send_to(ws, "train", "log", {**payload, "replayed": True})
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     """Subscribe protocol: {"seq": n, "type": "subscribe", "topic": "lobby"|"train"|"game:{id}"}.
@@ -491,29 +540,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     await _reject(ws, "invalid play token")
                     continue
             if topic.startswith("game:"):
-                # Validate and build the snapshot before registration so the
-                # first frame on the wire is always the state snapshot.
-                await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
+                # Serialize with the mutation/persist/broadcast critical
+                # section: the snapshot cannot be older than a live frame the
+                # client is about to receive, and a session evicted by a failed
+                # write is never subscribed in its detached state.
+                async with session.mutation_lock:
+                    if not engine.is_current_session(session):
+                        await _reject(ws, "game state changed; retry")
+                        continue
+                    await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
             elif topic == "train":
-                # FS-6b: advance the journal cursor BEFORE this connection
-                # counts as subscribed (sync — no await between seek and
-                # subscribe), so live/game_end frames accumulated while
-                # nobody watched are never replayed: a client joining
-                # mid-stream gets live frames from subscription time onward.
-                # Recent aggregate history still arrives via journal.backlog().
-                journal.seek_to_now()
-                # File scans (metrics file + ledger replay + journal tail
-                # window) run in a thread: they are ms-scale on a healthy
-                # disk but must never sit on the event loop where a stalled
-                # read would freeze every WS fan-out. The metrics snapshot is
-                # queued atomically with registration; backlog lines follow.
-                snapshot = await asyncio.to_thread(metrics_snapshot)
-                await hub.subscribe_snapshot(topic, ws, "metrics", snapshot)
-                for payload in await asyncio.to_thread(journal.backlog):
-                    # Additive marker: these are replayed backlog lines, not
-                    # the live tail — the client can drop its ts-sniffing
-                    # heuristic and render them as history (or skip them).
-                    await hub.send_to(ws, topic, "log", {**payload, "replayed": True})
+                await _subscribe_train(ws)
             else:  # lobby
                 await hub.subscribe_snapshot(
                     topic, ws, "lobby", {"active_games": lobby_state()}

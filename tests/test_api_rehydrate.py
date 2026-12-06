@@ -142,11 +142,26 @@ def _boot(
     """A fresh app on a named temp FSG_DB; memory + pooled connection dropped first."""
     monkeypatch.setattr(config, "DB_PATH", tmp_path / name)
     monkeypatch.setattr(config, "ARENA_LEDGER_PATH", tmp_path / "no-arena.jsonl")  # isolate
+    monkeypatch.setattr(config, "ADMIN_TOKEN", "test-admin")
     if ttl_min is not None:
         monkeypatch.setattr(config, "GAME_TTL_MIN", ttl_min)
     db.reset_for_tests()
     engine.reset_for_tests()
     return TestClient(create_app())
+
+
+def _recover_token(client: TestClient, gid: str) -> str:
+    """Admin-mediated recovery for a legacy game with no owner capability."""
+    response = client.post(
+        f"/api/play/{gid}/token/rotate",
+        headers={"X-Admin-Token": "test-admin"},
+    )
+    assert response.status_code == 200, response.text
+    return str(response.json()["play_token"])
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"X-Play-Token": token}
 
 
 def _legal_moves(fen: str) -> list[str]:
@@ -168,23 +183,29 @@ def test_restart_cycle_restores_state_lobby_ws_and_continuation(
         ).json()
         gid = created["game_id"]
         token = created["play_token"]
-        empty_gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+        empty_created = client.post("/api/play/new", json={"color": "white"}).json()
+        empty_gid = empty_created["game_id"]
+        empty_token = empty_created["play_token"]
         for frm, to in (("e2", "e4"), ("d2", "d4")):
             assert client.post(
                 f"/api/play/{gid}/move",
                 json={"from": frm, "to": to},
                 headers={"X-Play-Token": token},
             ).status_code == 200
-        before = client.get(f"/api/play/{gid}").json()
-        empty_before = client.get(f"/api/play/{empty_gid}").json()
+        before = client.get(f"/api/play/{gid}", headers=_auth(token)).json()
+        empty_before = client.get(
+            f"/api/play/{empty_gid}", headers=_auth(empty_token)
+        ).json()
         assert empty_before["moves"] == []  # zero-move game also hits the DB
 
     # -- full restart: same DB file, memory + connection dropped by _boot --
     with _boot(tmp_path, monkeypatch, "cycle.db") as client:
-        after = client.get(f"/api/play/{gid}").json()
+        after = client.get(f"/api/play/{gid}", headers=_auth(token)).json()
         assert after == before  # identical snapshot: fen, history, status, winner, last_move
         assert _legal_moves(after["fen"]) == _legal_moves(before["fen"])
-        empty_after = client.get(f"/api/play/{empty_gid}").json()
+        empty_after = client.get(
+            f"/api/play/{empty_gid}", headers=_auth(empty_token)
+        ).json()
         assert empty_after == empty_before
 
         # the lobby lists both restored games, with the persisted strength
@@ -232,8 +253,14 @@ def test_reaper_still_reaps_rehydrated_sessions(tmp_path: Path, monkeypatch: pyt
     """last_activity is derived from the persisted updated_at: a game idle before
     the restart is reaped after it (TTL semantics unchanged)."""
     with _boot(tmp_path, monkeypatch, "reap.db") as client:
-        gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
-        assert client.post(f"/api/play/{gid}/move", json={"from": "e2", "to": "e4"}).status_code == 200
+        created = client.post("/api/play/new", json={"color": "white"}).json()
+        gid = created["game_id"]
+        token = created["play_token"]
+        assert client.post(
+            f"/api/play/{gid}/move",
+            json={"from": "e2", "to": "e4"},
+            headers=_auth(token),
+        ).status_code == 200
 
     # Backdate the persisted game so rehydration must map updated_at -> last_activity.
     conn = sqlite3.connect(tmp_path / "reap.db")
@@ -244,10 +271,12 @@ def test_reaper_still_reaps_rehydrated_sessions(tmp_path: Path, monkeypatch: pyt
     with _boot(tmp_path, monkeypatch, "reap.db", ttl_min=0.01) as client:  # 0.6 s TTL
         deadline = time.time() + 5.0
         while time.time() < deadline:
-            if client.get(f"/api/play/{gid}").json()["status"] == "finished":
+            if client.get(
+                f"/api/play/{gid}", headers=_auth(token)
+            ).json()["status"] == "finished":
                 break
             time.sleep(REAP_SCAN)
-        snap = client.get(f"/api/play/{gid}").json()
+        snap = client.get(f"/api/play/{gid}", headers=_auth(token)).json()
         assert snap["status"] == "finished"
         assert snap["winner"] == "black"  # the human (White) abandoned -> loss
         assert engine.get_session(gid).reason == "abandoned"
@@ -271,8 +300,13 @@ def test_legacy_db_migration_adds_strength_and_restores(tmp_path: Path, monkeypa
         with sqlite3.connect(dbfile) as conn:
             cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(games)")}
         assert "strength" in cols
+        assert "play_token_hash" in cols
 
-        snap = client.get("/api/play/legacy001").json()
+        # SRV-001: the legacy NULL-hash bypass is closed. Private state needs a
+        # capability; the admin recovery endpoint issues one.
+        assert client.get("/api/play/legacy001").status_code == 403
+        token = _recover_token(client, "legacy001")
+        snap = client.get("/api/play/legacy001", headers=_auth(token)).json()
         assert snap["game_id"] == "legacy001"
         assert snap["moves"] == ["e4", "e5"]
         assert snap["status"] == "active"
@@ -280,7 +314,11 @@ def test_legacy_db_migration_adds_strength_and_restores(tmp_path: Path, monkeypa
 
         # writes work against the migrated schema (persist names the new column);
         # the rehydrated legacy session also gets a live Fool reply (2 + 1 + 1 plies)
-        assert client.post("/api/play/legacy001/move", json={"from": "g1", "to": "f3"}).status_code == 200
+        assert client.post(
+            "/api/play/legacy001/move",
+            json={"from": "g1", "to": "f3"},
+            headers=_auth(token),
+        ).status_code == 200
         games = client.get("/api/games", params={"kind": "play"}).json()["games"]
         assert next(g for g in games if g["id"] == "legacy001")["plies"] == 4
 
@@ -292,7 +330,10 @@ def test_migration_is_idempotent_across_boots(tmp_path: Path, monkeypatch: pytes
     with _boot(tmp_path, monkeypatch, "legacy2.db"):
         pass
     with _boot(tmp_path, monkeypatch, "legacy2.db") as client:  # second boot: no duplicate ALTER
-        assert client.get("/api/play/legacy002").json()["status"] == "active"
+        token = _recover_token(client, "legacy002")
+        assert client.get(
+            "/api/play/legacy002", headers=_auth(token)
+        ).json()["status"] == "active"
         with sqlite3.connect(dbfile) as conn:
             cols = [str(row[1]) for row in conn.execute("PRAGMA table_info(games)")]
         assert cols.count("strength") == 1
@@ -312,12 +353,15 @@ def test_malformed_stored_uci_skips_game_without_crashing(tmp_path: Path, monkey
 
     with _boot(tmp_path, monkeypatch, "corrupt.db") as client:
         assert client.get("/api/health").json()["ok"] is True  # boot survived
-        assert client.get("/api/play/good0001").json()["moves"] == ["e4", "e5"]
+        token = _recover_token(client, "good0001")
+        assert client.get(
+            "/api/play/good0001", headers=_auth(token)
+        ).json()["moves"] == ["e4", "e5"]
         # corrupt games are absent from play (404 on both the boot + lazy paths)...
         assert client.get("/api/play/bad00001").status_code == 404
         assert client.get("/api/play/bad00002").status_code == 404
-        # ...and PGN export rejects corrupt stored SAN instead of 500ing.
-        assert client.get("/api/games/bad00001/pgn").status_code == 422
+        # ...and PGN export cannot authenticate a corrupt/unrestorable session.
+        assert client.get("/api/games/bad00001/pgn").status_code == 404
         # ...but the archive listing still shows every stored row untouched
         rows = client.get("/api/games", params={"kind": "play"}).json()["games"]
         assert {g["id"] for g in rows} == {"good0001", "bad00001", "bad00002"}
@@ -330,7 +374,10 @@ def test_duplicate_game_rows_first_wins(tmp_path: Path, monkeypatch: pytest.Monk
     _insert_game(dbfile, "dup00001", [], orientation="black")  # duplicate row
 
     with _boot(tmp_path, monkeypatch, "dupes.db") as client:
-        assert client.get("/api/play/dup00001").json()["moves"] == ["e4"]
+        token = _recover_token(client, "dup00001")
+        assert client.get(
+            "/api/play/dup00001", headers=_auth(token)
+        ).json()["moves"] == ["e4"]
         with client.websocket_connect("/ws") as ws:
             ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
             lobby = ws.receive_json()
@@ -355,20 +402,22 @@ def test_finished_game_restores_lazily_with_result_state(tmp_path: Path, monkeyp
 
     with _boot(tmp_path, monkeypatch, "finished.db") as client:
         assert engine.all_sessions() == []  # not restored at boot
-        snap = client.get(f"/api/play/{gid}").json()  # lazy miss -> rebuilt from the DB
+        snap = client.get(
+            f"/api/play/{gid}", headers=_auth(token)
+        ).json()  # lazy miss -> rebuilt from the DB
         assert len(engine.all_sessions()) == 1
         assert snap["status"] == "finished"
         assert snap["winner"] == "black"
         assert client.post(
             f"/api/play/{gid}/move",
             json={"from": "a2", "to": "a3"},
-            headers={"X-Play-Token": token},
+            headers=_auth(token),
         ).status_code == 409
         assert client.post(
-            f"/api/play/{gid}/resign", headers={"X-Play-Token": token}
+            f"/api/play/{gid}/resign", headers=_auth(token)
         ).status_code == 409
         # PGN now round-trips the real result post-restart (memory fallback used '*')
-        pgn = client.get(f"/api/games/{gid}/pgn").text
+        pgn = client.get(f"/api/games/{gid}/pgn", headers=_auth(token)).text
         assert "1. e4" in pgn
         assert "0-1" in pgn
 
@@ -387,13 +436,13 @@ def test_rehydrated_session_reports_oriented_turn(tmp_path: Path, monkeypatch: p
         before = client.get(f"/api/play/{gid}").json()
         assert len(before["moves"]) == 1
     with _boot(tmp_path, monkeypatch, "black.db") as client:
-        after = client.get(f"/api/play/{gid}").json()
+        after = client.get(f"/api/play/{gid}", headers=_auth(token)).json()
         assert after == before
         # the human's first move is accepted (it is Black's turn, not a stranded position)
         assert client.post(
             f"/api/play/{gid}/move",
             json={"from": "e7", "to": "e5"},
-            headers={"X-Play-Token": token},
+            headers=_auth(token),
         ).status_code == 200
 
 
