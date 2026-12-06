@@ -132,7 +132,7 @@
   });
 </script>
 
-<main class="page-wrap">
+<div class="page-wrap">
   <div class="page-heading">
     <div>
       <div class="eyebrow">THE GAME OF CHANCE</div>
@@ -258,7 +258,7 @@
       <div class="quote">“The journey of a thousand miles<br />begins with a single step.”</div>
     </aside>
   </div>
-</main>
+</div>
 
 <style>
   .notice.think {

@@ -483,7 +483,7 @@
   }
   onkeydown={onBoardKeydown}
 >
-  <svg viewBox="0 0 800 800" role="presentation" class:inert={!active}>
+  <svg viewBox="0 0 800 800" role="presentation" aria-hidden="true" class:inert={!active}>
     {#if !mini}
       <defs>
         <radialGradient id={uid} cx="50%" cy="50%" r="50%">
@@ -501,8 +501,6 @@
         width="100"
         height="100"
         class={isDark(sq) ? 'dark' : 'light'}
-        role={active ? 'button' : undefined}
-        aria-label={`square ${sq}`}
         onpointerdown={(e) => onSquareDown(sq, e)}
       />
     {/each}
@@ -553,8 +551,6 @@
         class:glide={glideIds.has(p.id)}
         style={glideOverride(p.id)}
         transform={`translate(${pos.x} ${pos.y})`}
-        role={active ? 'button' : undefined}
-        aria-label={`${p.color === 'w' ? 'white' : 'black'} ${pieceName(p.type)} on ${p.square}`}
         onpointerdown={(e) => onPieceDown(p, e)}
         onpointermove={onPieceMove}
         onpointerup={onPieceUp}

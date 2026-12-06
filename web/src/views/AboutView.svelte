@@ -16,7 +16,7 @@
   });
 </script>
 
-<main class="page-wrap about-wrap">
+<div class="page-wrap about-wrap">
   <div class="page-heading">
     <div>
       <div class="eyebrow">THE CARD WITHOUT A NUMBER</div>
@@ -121,4 +121,4 @@
       <strong>Play the champion yourself</strong>
     </div>
   </section>
-</main>
+</div>

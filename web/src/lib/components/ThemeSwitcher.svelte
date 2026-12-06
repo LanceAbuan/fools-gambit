@@ -16,7 +16,8 @@
   });
 
   function onKeydown(e: KeyboardEvent): void {
-    const group = e.currentTarget as HTMLElement;
+    const group = (e.currentTarget as HTMLElement).closest('.theme-switch');
+    if (!group) return;
     const radios = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
     const index = radios.findIndex((r) => r.getAttribute('aria-checked') === 'true');
     let next = -1;
@@ -33,7 +34,7 @@
   }
 </script>
 
-<div class="theme-switch" role="radiogroup" aria-label="Colour theme" tabindex="-1" onkeydown={onKeydown}>
+<div class="theme-switch" role="radiogroup" aria-label="Colour theme">
   <span class="theme-switch-label" aria-hidden="true">Theme</span>
   <div class="theme-segments">
     {#each THEMES as t (t.id)}
@@ -48,6 +49,7 @@
         class:active={settings.theme === t.id}
         data-swatch={t.id}
         onclick={() => setSetting('theme', t.id)}
+        onkeydown={onKeydown}
       >
         <span class="swatch" aria-hidden="true"></span>
         <span class="theme-name" aria-hidden="true">{t.label}</span>

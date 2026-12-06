@@ -43,7 +43,11 @@
   </button>
   <nav aria-label="sections">
     {#each tabs as t (t.id)}
-      <button class:active={tab === t.id} onclick={() => goto(t.id)}>{t.label}</button>
+      <button
+        class:active={tab === t.id}
+        aria-current={tab === t.id ? 'page' : undefined}
+        onclick={() => goto(t.id)}
+      >{t.label}</button>
     {/each}
   </nav>
   <span class="nav-star">✳</span>
