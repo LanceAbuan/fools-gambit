@@ -326,18 +326,18 @@ export function Watch() {
   // slots[0] directly makes the big board jump to whichever parallel game moved
   // last. Pin a game until it actually leaves the feed (ended / TTL), then
   // re-pin to the newest one.
-  const [pinnedGame, setPinnedGame] = useState<number | null>(null);
+  const [pinnedGame, setPinnedGame] = useState<string | null>(null);
   const featured = useMemo(() => {
     if (pinnedGame !== null) {
-      const pinned = slots.find((s) => s.game === pinnedGame);
+      const pinned = slots.find((s) => s.key === pinnedGame);
       if (pinned) return pinned;
     }
     return slots[0] ?? null;
   }, [pinnedGame, slots]);
   useEffect(() => {
-    if (featured && featured.game !== pinnedGame) setPinnedGame(featured.game);
+    if (featured && featured.key !== pinnedGame) setPinnedGame(featured.key);
   }, [featured, pinnedGame]);
-  const thumbs = slots.filter((s) => s.game !== featured?.game).slice(0, 4);
+  const thumbs = slots.filter((s) => s.key !== featured?.key).slice(0, 4);
 
   useEffect(() => {
     if (follow && feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
@@ -395,7 +395,7 @@ export function Watch() {
               {thumbs.length > 0 ? (
                 <div className="thumb-grid">
                   {thumbs.map((slot) => (
-                    <div key={slot.game} className="thumb">
+                    <div key={slot.key} className="thumb">
                       <Board
                         mini
                         fen={slot.fen}

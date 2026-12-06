@@ -209,16 +209,35 @@ class GameStore {
   /** Start a game: live backend when reachable, demo only for network failure. */
   async startGame(color: Color, opponent: Opponent, strength: string): Promise<void> {
     this.set({ startError: null });
+    // A live game owns a server-side session/engine. Retire it once the
+    // replacement is durable instead of orphaning it until the TTL reaper.
+    const previous =
+      this.state.mode === 'live' && this.state.gameId
+        ? {
+            id: this.state.gameId,
+            token: this.state.playToken,
+            active: !this.over,
+          }
+        : null;
+    let created: api.NewGameResponse | null = null;
     try {
-      const created = await api.newGame(color, opponent, strength);
-      const snap = await api.getState(created.game_id);
+      created = await api.newGame(color, opponent, strength);
+      const token = created.play_token ?? null;
+      const snap = await api.getState(created.game_id, token);
+      if (previous?.active) {
+        try {
+          await api.resign(previous.id, previous.token);
+        } catch {
+          /* best effort: the TTL reaper remains the backstop */
+        }
+      }
       this.cancelDemo();
       this.lastLive = { color, opponent, strength };
       this.set({
         mode: 'live',
         backendUp: true,
         gameId: created.game_id,
-        playToken: created.play_token ?? null,
+        playToken: token,
         playColor: created.orientation,
         orientation: created.orientation,
         resigned: false,
@@ -232,6 +251,13 @@ class GameStore {
       this.applySnapshot(snap);
       this.setNotice(null);
     } catch (err) {
+      if (created) {
+        try {
+          await api.resign(created.game_id, created.play_token);
+        } catch {
+          /* best effort cleanup */
+        }
+      }
       if (err instanceof api.NetworkError) {
         this.set({ backendUp: false });
         this.startLocal(color, 'fool', strength);
@@ -391,7 +417,7 @@ class GameStore {
   private async refreshState(fallbackReason?: string): Promise<void> {
     if (!this.state.gameId) return;
     try {
-      const snap = await api.getState(this.state.gameId);
+      const snap = await api.getState(this.state.gameId, this.state.playToken);
       this.applySnapshot(snap, fallbackReason);
     } catch {
       /* unreachable/404 — the notice already tells the user what happened */
@@ -405,6 +431,8 @@ class GameStore {
    */
   private async liveUndo(): Promise<void> {
     if (!this.state.gameId || this.state.thinking) return;
+    // One mutation in flight at a time; `thinking` also disables canUndo.
+    this.set({ thinking: true });
     try {
       const snap = await api.undo(this.state.gameId, this.state.playToken);
       this.applySnapshot(snap);
@@ -420,12 +448,16 @@ class GameStore {
       this.setNotice(
         err instanceof api.ApiError ? `UNDO REJECTED · ${err.message}` : 'CONNECTION LOST · UNDO NOT SENT',
       );
+    } finally {
+      this.set({ thinking: false });
     }
   }
 
   private async liveResign(): Promise<void> {
     if (!this.state.gameId || this.state.thinking) return;
-    this.set({ resigned: true, thinking: false });
+    // Keep the mutation guard until the server confirms, so undo cannot race
+    // the resignation.
+    this.set({ resigned: true, thinking: true });
     try {
       const snap = await api.resign(this.state.gameId, this.state.playToken);
       this.applySnapshot(snap);
@@ -435,6 +467,8 @@ class GameStore {
       this.setNotice(
         err instanceof api.ApiError ? `RESIGN REJECTED · ${err.message}` : 'CONNECTION LOST · RESIGN NOT SENT',
       );
+    } finally {
+      this.set({ thinking: false });
     }
   }
 
