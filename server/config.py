@@ -25,6 +25,12 @@ RUNS_DIR: Path = Path(os.environ.get("FSG_RUNS", str(ROOT / "runs")))
 # <ARTIFACTS_DIR>/models/<id> layout for migration.
 ARTIFACTS_DIR: Path = Path(os.environ.get("FSG_ARTIFACTS", str(ROOT / "artifacts")))
 ARTIFACT_CHANNEL: str = os.environ.get("FSG_ARTIFACT_CHANNEL", "champion")
+# Worker ONNX export channel (latest.json). Run-scoped inside the trainer, so
+# the server only looks when explicitly told where it is (plan §9: the server
+# does not guess trainer paths).
+ONNX_MODELS_DIR: Path | None = (
+    Path(os.environ["FSG_ONNX_MODELS"]) if os.environ.get("FSG_ONNX_MODELS") else None
+)
 TRAIN_LOG_PATH: Path = Path(os.environ.get("FSG_TRAIN_LOG", str(ROOT / "data" / "train_log.jsonl")))
 ARENA_LEDGER_PATH: Path = Path(os.environ.get("FSG_ARENA_LEDGER", str(ROOT / "data" / "arena.jsonl")))
 WEB_DIST: Path = Path(os.environ.get("FSG_WEB_DIST", str(ROOT / "web" / "dist")))

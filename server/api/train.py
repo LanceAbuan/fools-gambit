@@ -22,6 +22,7 @@ from ..model_registry import (
     resolve_legacy_models,
     resolve_manifest_model,
     resolve_manifest_models,
+    resolve_onnx_export,
 )
 from .auth import require_admin
 
@@ -190,6 +191,26 @@ def _checkpoints() -> list[dict[str, Any]]:
                 "updated_at": ref.mtime,
                 "is_channel_head": legacy_head is not None
                 and ref.model_id == legacy_head.model_id,
+            },
+        )
+
+    # Worker ONNX export channel — listed only when explicitly configured
+    # (the server never guesses trainer paths).
+    onnx = resolve_onnx_export(config.ONNX_MODELS_DIR)
+    if onnx is not None:
+        entries.setdefault(
+            onnx.model_id,
+            {
+                "model_id": onnx.model_id,
+                "name": f"onnx-v{onnx.weight_version}",
+                "tag": f"onnx-v{onnx.weight_version}",
+                "source": "onnx",
+                "elo": None,
+                "regime": None,
+                "generation": onnx.weight_version,
+                "checkpoint": str(onnx.path),
+                "updated_at": onnx.exported_at,
+                "is_channel_head": True,
             },
         )
 
