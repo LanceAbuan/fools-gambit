@@ -670,6 +670,9 @@ as-written so the original reasoning remains auditable.
 | A | ENG-2 artifact registry (`artifacts.py`) | #264 | merged |
 | A | ENG-3 event envelopes (`events.py`) | #264 | merged |
 | B | §9 steps 2–3: manifest-first serving + session pinning (`server/model_registry.py`, `server/model_server.py`, games schema) | #268 | merged |
+| B | §9 step 1: trainer-side champion manifest publishing (`training/engine/publishing.py`) | #270 | merged |
+| B | §9 step 3: registry-backed `/api/checkpoints` | #271 | merged |
+| B | §4 Phase B: ONNX export channel compatibility reader | #272 | merged |
 
 ### Recorded deviation (accepted)
 
@@ -697,6 +700,11 @@ as written.
 
 ### Remaining (unchanged)
 
-Phase B: trainer-side manifest publishing (§9 step 1), `/api/checkpoints` on
-the registry (§9 step 3), run-scoped event envelopes (§9 step 4). Phases C, D,
-E, F: not started.
+Phase B is **complete** (2026-12-08): registry, manifest-first serving,
+session pinning, trainer-side manifest publication, registry-backed
+`/api/checkpoints`, and the ONNX export compatibility reader are all merged.
+The ONNX reader surfaces worker exports only when `FSG_ONNX_MODELS` is set —
+the server never guesses trainer paths.
+
+Phases C (learner extraction), D (measurement extraction), E (orchestrator
+shadow mode), F (opt-in integration, owner-gated): not started.
