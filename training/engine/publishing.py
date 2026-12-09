@@ -19,7 +19,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -111,13 +111,15 @@ def publish_champion_manifest(
     glicko: Mapping[str, Any] | None = None,
     generation: int | None = None,
     channel: str = DEFAULT_CHANNEL,
+    clock: Callable[[], float] | None = None,
 ) -> str:
     """Publish one champion checkpoint as an immutable manifest bundle.
 
     Writes the checkpoint bytes into the content-addressed store (identical
     content deduplicates to the same artifact id), then atomically advances
     the channel with a versioned JSON pointer. Monotonic: an older
-    ``generation`` never overwrites a newer channel.
+    ``generation`` never overwrites a newer channel. ``clock`` injects the
+    manifest timestamp (deterministic tests).
 
     Returns the published ``model_id``.
     """
@@ -145,7 +147,9 @@ def publish_champion_manifest(
         metadata["generation"] = int(generation)
 
     store = ArtifactStore(root)
-    manifest = store.write({CHECKPOINT_NAME: payload}, kind="model", metadata=metadata)
+    manifest = store.write(
+        {CHECKPOINT_NAME: payload}, kind="model", metadata=metadata, clock=clock
+    )
 
     channel_path = store.channel_path(channel)
     existing = _read_channel_generation(channel_path)
