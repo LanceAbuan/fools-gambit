@@ -44,7 +44,13 @@ import psutil
 
 log = logging.getLogger(__name__)
 
-TRAINER_SCRIPT = "scripts/train.py"  # matched after backslash normalization
+TRAINER_SCRIPTS = (
+    "scripts/train.py",
+    "scripts/train_engine.py",
+    "launch_night.py",
+)
+# Back-compat alias for callers/tests that referenced the single script.
+TRAINER_SCRIPT = TRAINER_SCRIPTS[0]
 CACHE_TTL_SECONDS = 30.0
 
 # Injectable clock (tests replace this; production code never reassigns it).
@@ -102,7 +108,7 @@ def _scan_processes(run_id: str | None) -> bool:
         log.warning("trainer liveness: process scan failed", exc_info=True)
         return False
     normalized = [_normalize(line) for line in cmdlines]
-    trainers = [line for line in normalized if TRAINER_SCRIPT in line]
+    trainers = [line for line in normalized if any(marker in line for marker in TRAINER_SCRIPTS)]
     if not trainers:
         return False
     if run_id:
