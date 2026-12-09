@@ -48,6 +48,7 @@ from .ladder import (
     PromotionDecision,
     decide_promotion,
     due_snapshot_minutes,
+    finalize_promotion,
     update_elo,
     update_match_pair,
 )
@@ -1567,29 +1568,15 @@ def run_training(
                 )
                 decision = decide_promotion(match, candidate_glicko, profile.ladder)
                 last_decision = decision
-                promote = decision.promote
+                # WP6 stage 2 (extracted): combine screen + confirmation and
+                # demand a Wilson lower bound above the configured floor.
+                outcome = finalize_promotion(match, confirm_match, decision, profile.ladder)
+                promote = outcome.promote
                 if confirm_match is not None:
-                    # WP6: combine both stages and demand a Wilson lower
-                    # bound above the configured floor.
-                    from .ladder import wilson_lower_bound
-
-                    games = match.games + confirm_match.games
-                    wins = match.wins + confirm_match.wins
-                    draws = match.draws + confirm_match.draws
-                    # NOTE: do not name this `score` — the frozen eval-set
-                    # call earlier in this function uses the imported
-                    # `training.eval_set.score`, and a local `score = ...`
-                    # anywhere in `run_training` makes it local for the whole
-                    # body, turning every `[EVAL]` call into UnboundLocalError.
-                    combined_score = (wins + 0.5 * draws) / games if games else 0.0
-                    lb = wilson_lower_bound(combined_score, games)
-                    promote = (
-                        combined_score >= profile.ladder.promote_win_rate
-                        and lb > profile.ladder.confirm_lower_bound
-                    )
                     log.info(
                         "[GATE] %s combined score %.3f over %d games, Wilson LB %.3f -> %s",
-                        tag, combined_score, games, lb, "promote" if promote else "hold",
+                        tag, outcome.combined_score, match.games + confirm_match.games,
+                        outcome.wilson_lb, "promote" if promote else "hold",
                     )
                 ledger.append(
                     LedgerEntry(
