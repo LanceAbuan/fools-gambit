@@ -305,6 +305,7 @@ def save_run_state(
     champion_glicko: dict[str, float] | None = None,
     ema_state: dict[str, torch.Tensor] | None = None,
     spool_claims: list[str] | tuple[str, ...] | None = None,
+    replay_rng_state: object | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -349,6 +350,9 @@ def save_run_state(
         "torch_rng_state": torch.get_rng_state(),
         "numpy_rng_state": np.random.get_state(),
         "play_rng_state": play_rng.bit_generator.state,
+        # Phase F: the engine replay backend's sampling stream. None for
+        # legacy runs; old state files lack the key and restore as before.
+        "replay_rng_state": replay_rng_state,
         "champion_tag": champion_tag,
         "champion_elo": champion_elo,
         "champion_glicko": champion_glicko,
@@ -463,6 +467,11 @@ def restore_run_state(
         if not examples:
             log.warning("[RESUME] state carries no replay examples; the buffer will refill from the spool")
     buffer.add(examples)
+    replay_rng_state = state.get("replay_rng_state")
+    if replay_rng_state is not None:
+        set_rng_state = getattr(buffer, "set_rng_state", None)
+        if callable(set_rng_state):
+            set_rng_state(replay_rng_state)
     torch.set_rng_state(state["torch_rng_state"])  # type: ignore[arg-type]
     np.random.set_state(state["numpy_rng_state"])  # type: ignore[call-overload]
     play_rng.bit_generator.state = state["play_rng_state"]  # type: ignore[assignment]
