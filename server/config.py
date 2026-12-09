@@ -19,6 +19,12 @@ ALLOWED_ORIGINS: list[str] = [
 METRICS_PATH: Path = Path(os.environ.get("FSG_METRICS", str(ROOT / "data" / "metrics.json")))
 CHECKPOINTS_DIR: Path = Path(os.environ.get("FSG_CHECKPOINTS", str(ROOT / "data" / "checkpoints")))
 RUNS_DIR: Path = Path(os.environ.get("FSG_RUNS", str(ROOT / "runs")))
+# Published model artifacts (manifest-first serving). The directory is the
+# ArtifactStore root: <ARTIFACTS_DIR>/artifacts/<id>/manifest.json plus
+# <ARTIFACTS_DIR>/channels/<channel>. The resolver also accepts the plan's
+# <ARTIFACTS_DIR>/models/<id> layout for migration.
+ARTIFACTS_DIR: Path = Path(os.environ.get("FSG_ARTIFACTS", str(ROOT / "artifacts")))
+ARTIFACT_CHANNEL: str = os.environ.get("FSG_ARTIFACT_CHANNEL", "champion")
 TRAIN_LOG_PATH: Path = Path(os.environ.get("FSG_TRAIN_LOG", str(ROOT / "data" / "train_log.jsonl")))
 ARENA_LEDGER_PATH: Path = Path(os.environ.get("FSG_ARENA_LEDGER", str(ROOT / "data" / "arena.jsonl")))
 WEB_DIST: Path = Path(os.environ.get("FSG_WEB_DIST", str(ROOT / "web" / "dist")))

@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS games (
   winner TEXT,
   reason TEXT,
   pgn TEXT,
-  play_token_hash TEXT
+  play_token_hash TEXT,
+  model_id TEXT
 );
 CREATE TABLE IF NOT EXISTS moves (
   game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
@@ -162,8 +163,8 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
     conn.execute(
         "INSERT INTO games"
         " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-        " status, winner, reason, pgn, play_token_hash)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+        " status, winner, reason, pgn, play_token_hash, model_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT DO UPDATE SET"
         " kind = excluded.kind,"
         " created_at = excluded.created_at,"
@@ -175,7 +176,8 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
         " winner = excluded.winner,"
         " reason = excluded.reason,"
         " pgn = excluded.pgn,"
-        " play_token_hash = excluded.play_token_hash",
+        " play_token_hash = excluded.play_token_hash,"
+        " model_id = excluded.model_id",
         (
             snap.game_id,
             snap.kind,
@@ -189,6 +191,7 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
             snap.reason,
             snap.pgn,
             snap.play_token_hash,
+            snap.model_id,
         ),
     )
 
@@ -362,6 +365,9 @@ def migrate() -> None:
         if "play_token_hash" not in columns:
             conn.execute("ALTER TABLE games ADD COLUMN play_token_hash TEXT")
             log.info("db migration: games.play_token_hash column added")
+        if "model_id" not in columns:
+            conn.execute("ALTER TABLE games ADD COLUMN model_id TEXT")
+            log.info("db migration: games.model_id column added")
         # SRV-001: legacy active games predate capability tokens. Give each a
         # random, unrecoverable hash so the old NULL-means-open bypass is
         # closed. The owner recovers access via the admin-authenticated
@@ -472,7 +478,7 @@ RestoreSource = tuple[dict[str, Any], list[str]]  # (games row, ordered UCIs)
 
 _GAME_COLUMNS = (
     "id, kind, created_at, updated_at, orientation, opponent, strength, status, winner, reason,"
-    " play_token_hash"
+    " play_token_hash, model_id"
 )
 
 

@@ -1,16 +1,15 @@
-"""Neural opponent "nn" (FS-1): singleton champion loader + MCTS reply path.
+"""Neural opponent "nn" (FS-1): manifest-first champion loading + MCTS reply.
 
-Champion resolution: the newest valid ``runs/<regime>/champion.json`` pointer
-across all regimes wins (mtime order — a fresh training run in any regime
-promotes its champion to the play server). The pointer's ``checkpoint_path``
-is resolved against the repo root when relative (the training pipeline writes
-relative paths). The ``.pt`` checkpoint carries the embedded
-:class:`training.model.ModelConfig` + state dict, so a champion trained with
-any preset loads without extra wiring.
+Resolution is manifest-first: a published artifact channel wins, with the
+legacy ``runs/<regime>/champion.json`` pointers as fallback. The resolved
+:class:`~server.model_registry.ModelRef` is the unit of identity, so a play
+session can pin one model for its lifetime instead of silently switching when
+a newer champion is published mid-game.
 
-Reload: the pointer's mtime is checked on every move request; a newer champion
-swaps in atomically under the module lock (the training pipeline replaces the
-pointer file in place). A failed reload keeps the previous champion serving.
+Reload: the current channel is checked on every move request; a new model id
+loads atomically under the module lock. A failed load keeps the previous
+current champion serving. Pinned sessions load by id and never follow the
+current channel.
 
 Device: CUDA when available, else CPU. The blocking MCTS search runs inside
 ``asyncio.to_thread`` under the session's lock in :mod:`server.engine`,
@@ -23,7 +22,6 @@ the import unless a model is actually used.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import threading
 from dataclasses import dataclass
@@ -33,6 +31,18 @@ from typing import TYPE_CHECKING, Any
 import chess
 
 from . import config
+from .model_registry import (
+    ModelRef,
+    legacy_model_from_pointer,
+    resolve_legacy_models,
+    verify_bundle,
+)
+from .model_registry import (
+    resolve_model as registry_resolve_model,
+)
+from .model_registry import (
+    resolve_model_by_id as registry_resolve_model_by_id,
+)
 
 if TYPE_CHECKING:
     from .engine import Session
@@ -60,7 +70,10 @@ class Champion:
     tag: str
     elo: float
     regime: str
-    mtime: float  # champion.json mtime this load is keyed on
+    mtime: float  # channel/pointer mtime this load is keyed on
+    model_id: str = ""
+    source: str = "legacy"
+    generation: int | None = None
 
 
 def _resolve_ckpt_path(raw: object) -> Path | None:
@@ -74,95 +87,228 @@ def _resolve_ckpt_path(raw: object) -> Path | None:
 
 
 def _load_champion(pointer: Path, mtime: float) -> Champion:
-    """Build a :class:`Champion` from a champion.json pointer (blocking I/O + torch)."""
+    """Build a :class:`Champion` from a legacy champion.json pointer."""
+    ref = legacy_model_from_pointer(pointer, repo_root=config.ROOT)
+    if ref is None:
+        raise FileNotFoundError(f"champion pointer {pointer} has no readable checkpoint")
+    return _load_ref(ref)
+
+
+def _load_ref(ref: ModelRef) -> Champion:
+    """Load one resolved model reference (blocking I/O + torch)."""
     import torch
 
     from training.model import GambitNet, ModelConfig
     from training.selfplay import BatchNNEvaluator
 
-    data = json.loads(pointer.read_text(encoding="utf-8"))
-    ckpt = _resolve_ckpt_path(data.get("checkpoint_path", ""))
-    if ckpt is None:
-        raise FileNotFoundError(f"champion pointer {pointer} has no readable checkpoint")
-    payload = torch.load(ckpt, map_location="cpu", weights_only=False)
-    model_config = ModelConfig.from_dict(payload["config"])  # config embedded in the .pt
+    if ref.manifest is not None:
+        if ref.bundle_dir is None:
+            raise ValueError(f"manifest model {ref.model_id} has no bundle directory")
+        verify_bundle(ref.manifest, ref.bundle_dir)
+    payload = torch.load(ref.checkpoint_path, map_location="cpu", weights_only=False)
+    config_data = ref.model_config if ref.source == "manifest" and ref.model_config is not None else payload["config"]
+    model_config = ModelConfig.from_dict(config_data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = GambitNet(model_config).to(device)
     model.load_state_dict(payload["model_state"])
     model.eval()
-    elo_raw = data.get("elo")
+    tag = ref.tag if ref.source == "manifest" else str(payload.get("tag", ref.tag))
     return Champion(
         model=model,
         evaluator=BatchNNEvaluator(model, device),
         device=device,
-        tag=str(payload.get("tag", data.get("tag", "unknown"))),
-        elo=DEFAULT_ELO if elo_raw is None else float(elo_raw),
-        regime=pointer.parent.name,
-        mtime=mtime,
+        tag=tag,
+        elo=ref.elo,
+        regime=ref.regime,
+        mtime=ref.mtime,
+        model_id=ref.model_id,
+        source=ref.source,
+        generation=ref.generation,
     )
 
 
 class ModelServer:
-    """Thread-safe singleton holding at most one loaded champion."""
+    """Thread-safe model registry/loader with per-id champion caching."""
 
     def __init__(self) -> None:
-        self._mutex = threading.Lock()
+        self._mutex = threading.RLock()
         self._champion: Champion | None = None
+        self._champions: dict[str, Champion] = {}
+        self._refs: dict[str, ModelRef] = {}
+        self._current_id: str | None = None
+
+    # -- resolution ---------------------------------------------------------
+
+    def resolve_model(self, *, verify: bool = False) -> ModelRef | None:
+        """Manifest-first current model reference (legacy fallback)."""
+
+        ref = registry_resolve_model(
+            config.ARTIFACTS_DIR,
+            config.RUNS_DIR,
+            repo_root=config.ROOT,
+            channel=config.ARTIFACT_CHANNEL,
+            verify=verify,
+        )
+        if ref is not None:
+            self._refs[ref.model_id] = ref
+        return ref
+
+    def resolve_model_by_id(self, model_id: str, *, verify: bool = False) -> ModelRef | None:
+        """Resolve a pinned model id, independent of the current channel."""
+
+        if not verify:
+            cached = self._refs.get(model_id)
+            if cached is not None:
+                return cached
+        ref = registry_resolve_model_by_id(
+            model_id,
+            config.ARTIFACTS_DIR,
+            config.RUNS_DIR,
+            repo_root=config.ROOT,
+            verify=verify,
+        )
+        if ref is not None:
+            self._refs[ref.model_id] = ref
+        return ref
+
+    def resolve_model_ref(self, *, verify: bool = False) -> ModelRef | None:
+        """Alias for :meth:`resolve_model` for callers that prefer the noun."""
+
+        return self.resolve_model(verify=verify)
+
+    def current_model_id(self) -> str | None:
+        """The current channel's model id, if any."""
+
+        ref = self.resolve_model()
+        return ref.model_id if ref is not None else self._current_id
 
     def resolve_champion(self) -> tuple[Path, float] | None:
-        """(champion.json, mtime) of the newest valid pointer; None when absent.
+        """Legacy ``(champion.json, mtime)`` resolution, newest valid pointer.
 
-        Valid = readable JSON whose ``checkpoint_path`` resolves to a file.
+        Kept for compatibility with callers/tests that inspect the legacy
+        pointer directly. Serving itself is manifest-first via
+        :meth:`resolve_model`.
         """
-        best: tuple[Path, float] | None = None
-        for pointer in config.RUNS_DIR.glob(f"*/{CHAMPION_FILENAME}"):
-            try:
-                data = json.loads(pointer.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if _resolve_ckpt_path(data.get("checkpoint_path") if isinstance(data, dict) else None) is None:
-                continue
-            try:
-                mtime = pointer.stat().st_mtime
-            except OSError:
-                continue
-            if best is None or mtime > best[1]:
-                best = (pointer, mtime)
-        return best
+
+        refs = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+        if not refs:
+            return None
+        ref = refs[0]
+        if ref.pointer_path is None:
+            return None
+        return ref.pointer_path, ref.mtime
 
     def available(self) -> bool:
-        """Whether a champion exists on disk (gates ``create_game(opponent="nn")``)."""
-        return self.resolve_champion() is not None
+        """Whether any manifest or legacy model can be served."""
+
+        return self.resolve_model() is not None
 
     @property
     def loaded(self) -> Champion | None:
-        """The in-memory champion (None before first use / after shutdown)."""
+        """The in-memory current champion (None before first use / shutdown)."""
+
         return self._champion
 
-    def current(self) -> Champion | None:
-        """Current champion, (re)loading when champion.json's mtime changed.
+    def current(self, model_id: str | None = None) -> Champion | None:
+        """Current champion, or a specific pinned model when ``model_id`` is given.
 
-        Thread-safe: loads/swap happen under the module lock; a vanished or
-        broken pointer keeps the previously loaded champion serving.
+        With no argument this is the manifest-first current channel, reloading
+        when its model id changes. A failed load keeps the previous current
+        champion serving. Passing ``model_id`` delegates to :meth:`for_model`
+        and never changes the current channel selection.
         """
+
+        if model_id is not None:
+            return self.for_model(model_id)
         with self._mutex:
-            pointer = self.resolve_champion()
-            if pointer is None:
-                return self._champion  # pointer removed: keep serving the in-memory model
-            path, mtime = pointer
-            if self._champion is not None and self._champion.mtime == mtime:
+            ref = self.resolve_model()
+            if ref is None:
+                return self._champion  # pointer/channel removed: keep serving memory
+            self._refs[ref.model_id] = ref
+            if self._champion is not None and self._current_id == ref.model_id:
                 return self._champion
-            try:
-                champion = _load_champion(path, mtime)
-            except Exception:
-                log.exception("failed to load champion from %s; keeping previous", path)
+            cached = self._champions.get(ref.model_id)
+            if cached is not None:
+                self._champion = cached
+                self._current_id = ref.model_id
+                return cached
+            champion = self._load_with_fallback(ref)
+            if champion is None:
                 return self._champion
             self._champion = champion
-            log.info(
-                "champion loaded: regime=%s tag=%s elo=%.1f device=%s",
-                champion.regime, champion.tag, champion.elo, champion.device,
-            )
+            self._current_id = champion.model_id
             return champion
+
+    def for_model(self, model_id: str) -> Champion | None:
+        """Load/cache one pinned model id; never follows the current channel."""
+
+        with self._mutex:
+            cached = self._champions.get(model_id)
+            if cached is not None:
+                return cached
+            ref = self._refs.get(model_id)
+            if ref is None:
+                ref = self.resolve_model_by_id(model_id)
+            if ref is None:
+                return None
+            try:
+                champion = self._load_ref(ref)
+            except Exception:
+                log.exception("failed to load pinned model %s", model_id)
+                return None
+            self._champions[model_id] = champion
+            # ``loaded()`` tracks the most recently used model for compatibility
+            # with the existing health/tests surface. ``current()`` re-resolves
+            # the channel and switches back when the published model differs.
+            self._champion = champion
+            self._current_id = model_id
+            return champion
+
+    def champion_for_session(self, session: Session) -> Champion:
+        """The model this session must use, honoring its pin when present."""
+
+        model_id = getattr(session, "model_id", None)
+        if model_id:
+            champion = self.for_model(model_id)
+            if champion is None:
+                raise RuntimeError(f"pinned model unavailable: {model_id}")
+            return champion
+        champion = self.current()
+        if champion is None:
+            raise RuntimeError("no trained model available")
+        return champion
+
+    def _load_with_fallback(self, ref: ModelRef) -> Champion | None:
+        """Load ``ref``; on manifest failure fall back to the legacy pointer."""
+
+        try:
+            champion = self._load_ref(ref)
+        except Exception:
+            log.exception("failed to load %s model %s", ref.source, ref.model_id)
+            champion = None
+        if champion is None and ref.source == "manifest":
+            legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+            if legacy:
+                fallback = legacy[0]
+                self._refs[fallback.model_id] = fallback
+                try:
+                    champion = self._load_ref(fallback)
+                except Exception:
+                    log.exception("legacy fallback model %s also failed", fallback.model_id)
+                    return None
+                self._champions[fallback.model_id] = champion
+                return champion
+            return None
+        if champion is not None:
+            self._champions[ref.model_id] = champion
+        return champion
+
+    def _load_ref(self, ref: ModelRef) -> Champion:
+        champion = _load_ref(ref)
+        self._champions[ref.model_id] = champion
+        return champion
+
+    # -- inference ----------------------------------------------------------
 
     def best_move(self, session: Session) -> chess.Move | None:
         """Blocking NN reply for the session's side to move. Runs on a worker thread.
@@ -170,12 +316,11 @@ class ModelServer:
         Raises ``RuntimeError`` when no champion can be loaded — the engine
         caller degrades that move to the Fool (mirrors the Stockfish crash path).
         """
+
         board = session.board
         if board.is_game_over():
             return None
-        champion = self.current()
-        if champion is None:
-            raise RuntimeError("no trained model available")
+        champion = self.champion_for_session(session)
         from training.selfplay import MCTSSearch, SearchConfig
 
         if not _NN_SLOTS.acquire(timeout=0.05):
@@ -191,56 +336,78 @@ class ModelServer:
             _NN_SLOTS.release()
 
     def shutdown(self) -> None:
-        """Drop the loaded model and free device memory (app shutdown / tests)."""
-        with self._mutex:
-            champion, self._champion = self._champion, None
-        if champion is None:
-            return
-        try:
-            import torch
+        """Drop loaded models and free device memory (app shutdown / tests)."""
 
-            device_type = champion.device.type
-            # Champion is a frozen dataclass: its fields cannot be deleted.
-            # Drop our reference to the snapshot instead; the tensors are
-            # released once no caller holds it either.
-            champion = None
-            if device_type == "cuda":
-                torch.cuda.empty_cache()
-            log.info("champion model released (device %s)", device_type)
-        except Exception:
-            log.debug("champion cleanup failed", exc_info=True)
+        with self._mutex:
+            champions = list(self._champions.values())
+            if self._champion is not None and all(
+                self._champion is not item for item in champions
+            ):
+                champions.append(self._champion)
+            self._champions.clear()
+            self._refs.clear()
+            self._champion = None
+            self._current_id = None
+        for champion in champions:
+            try:
+                device_type = champion.device.type
+                if device_type == "cuda":
+                    import torch
+
+                    torch.cuda.empty_cache()
+                log.info("champion model released (device %s)", device_type)
+            except Exception:
+                log.debug("champion cleanup failed", exc_info=True)
 
 
 _singleton = ModelServer()
 
 
+def resolve_model(*, verify: bool = False) -> ModelRef | None:
+    """Singleton: manifest-first current model reference."""
+
+    return _singleton.resolve_model(verify=verify)
+
+
+def resolve_model_by_id(model_id: str, *, verify: bool = False) -> ModelRef | None:
+    """Singleton: resolve one pinned model id."""
+
+    return _singleton.resolve_model_by_id(model_id, verify=verify)
+
+
 def resolve_champion() -> tuple[Path, float] | None:
-    """Singleton: newest valid champion pointer (see :meth:`ModelServer.resolve_champion`)."""
+    """Singleton: newest valid legacy champion pointer."""
+
     return _singleton.resolve_champion()
 
 
 def available() -> bool:
-    """Singleton: whether any champion exists on disk."""
+    """Singleton: whether any manifest or legacy model exists."""
+
     return _singleton.available()
 
 
 def loaded() -> Champion | None:
-    """Singleton: the in-memory champion, if any."""
+    """Singleton: the in-memory current champion, if any."""
+
     return _singleton.loaded
 
 
-def current() -> Champion | None:
-    """Singleton: current champion (mtime-checked reload; None when absent).
+def current(model_id: str | None = None) -> Champion | None:
+    """Singleton: current champion, or a pinned model when ``model_id`` is given."""
 
-    Public wrapper over :meth:`ModelServer.current` so callers that need the
-    model itself (position analysis) use the exact same singleton/reload path
-    as the play opponent, and tests can swap it without touching private state.
-    """
-    return _singleton.current()
+    return _singleton.current(model_id)
+
+
+def for_model(model_id: str) -> Champion | None:
+    """Singleton: load/cache one pinned model id."""
+
+    return _singleton.for_model(model_id)
 
 
 def best_move(session: Session) -> chess.Move | None:
     """Singleton: blocking NN reply (see :meth:`ModelServer.best_move`)."""
+
     return _singleton.best_move(session)
 
 
@@ -250,6 +417,7 @@ async def warmup_async() -> None:
     Keeps the first NN move inside the < 2s gate — otherwise torch/CUDA init
     + model load land inside the user's first move (~3s cold on this box).
     """
+
     try:
         await asyncio.to_thread(_singleton.current)
     except Exception:  # pre-warm is best-effort; per-move fallback exists
@@ -258,9 +426,11 @@ async def warmup_async() -> None:
 
 def shutdown() -> None:
     """Singleton: release the model + device memory."""
+
     _singleton.shutdown()
 
 
 def reset_for_tests() -> None:
     """Test isolation: release any in-memory champion."""
+
     _singleton.shutdown()

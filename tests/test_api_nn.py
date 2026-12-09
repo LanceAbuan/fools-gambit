@@ -79,6 +79,7 @@ def _future_mtime(pointer: Path) -> None:
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "nn.db")
     monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path / "artifacts")
     (tmp_path / "runs").mkdir()
     db.reset_for_tests()
     engine.reset_for_tests()
@@ -151,28 +152,57 @@ def test_nn_opens_when_human_is_black(client: TestClient, tmp_path: Path):
     assert len(state["moves"]) == 1  # the NN opened as White
 
 
-def test_reload_on_champion_mtime_change(client: TestClient, tmp_path: Path):
+def test_pinned_session_keeps_model_across_champion_publish(
+    client: TestClient, tmp_path: Path
+):
+    """ENG-8 pinning contract: a live game keeps the model it started with even
+    when a newer champion is published mid-game; only new games follow the
+    channel. (Supersedes the old mid-game reload-on-mtime behavior.)"""
     runs = tmp_path / "runs"
-    _write_champion(runs, tag="tiny-0001", seed=0)
+    _write_champion(runs, tag="tiny-0001", seed=0, regime="scratch")
     body = client.post("/api/play/new", json={"color": "white", "opponent": "nn"}).json()
     client.post(f"/api/play/{body['game_id']}/move", json={"from": "e2", "to": "e4"})
     assert model_server.loaded() is not None
     assert model_server.loaded().tag == "tiny-0001"
+    pinned_id = engine.get_session(body["game_id"]).model_id
+    assert pinned_id  # the session was created with an explicit model pin
 
-    # A new champion: fresh weights + newer pointer mtime (set explicitly to be
-    # independent of filesystem timestamp granularity).
-    _write_champion(runs, tag="tiny-0002", seed=1)
-    _future_mtime(runs / "scratch" / "champion.json")
+    # A newer champion is published in a *different* regime, so both pointers
+    # stay valid and the pinned legacy id remains resolvable from disk.
+    _write_champion(runs, tag="tiny-0002", seed=1, regime="finetune")
+    _future_mtime(runs / "finetune" / "champion.json")
 
+    # Mid-game move: still the pinned model, not the new champion.
     r = client.post(f"/api/play/{body['game_id']}/move", json={"from": "d2", "to": "d4"})
     assert r.status_code == 200
     assert model_server.loaded() is not None
-    assert model_server.loaded().tag == "tiny-0002"  # reloaded, not the cached champion
+    assert model_server.loaded().tag == "tiny-0001"
+    assert engine.get_session(body["game_id"]).model_id == pinned_id
+
+    # The pin survives persistence: the restore path re-derives the same identity.
+    row, ucis = db.restore_one(body["game_id"])
+    assert row is not None
+    restored = engine._session_from_row(row, ucis)
+    assert restored is not None and restored.model_id == pinned_id
+
+    # A fresh server (restart simulation) can still resolve the pinned id.
+    fresh = model_server.ModelServer()
+    ref = fresh.resolve_model_by_id(pinned_id)
+    assert ref is not None and ref.tag == "tiny-0001"
+
+    # Only a *new* game picks up the newly published champion.
+    body2 = client.post("/api/play/new", json={"color": "white", "opponent": "nn"}).json()
+    r2 = client.post(f"/api/play/{body2['game_id']}/move", json={"from": "e2", "to": "e4"})
+    assert r2.status_code == 200
+    assert model_server.loaded() is not None
+    assert model_server.loaded().tag == "tiny-0002"
+    assert engine.get_session(body2["game_id"]).model_id != pinned_id
 
 
 def test_device_cleanup_on_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "nn-shutdown.db")
     monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path / "artifacts")
     (tmp_path / "runs").mkdir()
     db.reset_for_tests()
     engine.reset_for_tests()

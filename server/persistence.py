@@ -38,6 +38,7 @@ class PersistenceSnapshot:
     pgn: str | None
     version: int = 0
     play_token_hash: str | None = None
+    model_id: str | None = None
 
     @property
     def id(self) -> str:

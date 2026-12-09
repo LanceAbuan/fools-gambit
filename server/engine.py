@@ -129,6 +129,9 @@ class Session:
     # hash but not the raw token.
     play_token: str | None = field(default=None, repr=False, compare=False)
     play_token_hash: str | None = None
+    # Pinned serving identity for NN games. None for non-NN games and for
+    # legacy rows written before model pinning existed.
+    model_id: str | None = None
 
     @property
     def human_color(self) -> chess.Color:
@@ -190,6 +193,7 @@ class Session:
             pgn=self.pgn if self.status == "finished" else None,
             version=self.persist_version,
             play_token_hash=self.play_token_hash,
+            model_id=self.model_id,
         )
 
     def persist_snapshot(self) -> PersistenceSnapshot:
@@ -382,8 +386,12 @@ def create_game(
     """
     if opponent == "stockfish" and stockfish.resolve_binary() is None:
         raise EngineUnavailable("stockfish binary not found")
-    if opponent == "nn" and not model_server.available():
-        raise EngineUnavailable("no trained model yet - run scripts/train.py")
+    model_id: str | None = None
+    if opponent == "nn":
+        ref = model_server.resolve_model()
+        if ref is None:
+            raise EngineUnavailable("no trained model yet - run scripts/train.py")
+        model_id = ref.model_id
     orientation = color if color != "random" else random.choice(["white", "black"])
     token = new_play_token()
     session = Session(
@@ -395,6 +403,7 @@ def create_game(
         client_ip=client_ip,
         play_token=token,
         play_token_hash=hash_play_token(token),
+        model_id=model_id,
     )
     with _lock:
         active = [s for s in _sessions.values() if s.status == "active"]
@@ -732,6 +741,7 @@ def _session_from_row(row: dict[str, Any], ucis: list[str]) -> Session | None:
         play_token_hash=(
             str(row["play_token_hash"]) if row.get("play_token_hash") else None
         ),
+        model_id=(str(row["model_id"]) if row.get("model_id") else None),
     )
 
 
