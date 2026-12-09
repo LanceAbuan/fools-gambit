@@ -115,3 +115,28 @@ def implements_protocol(learner: TorchLearner) -> bool:
     """Runtime conformance to the engine ``Learner`` protocol."""
 
     return isinstance(learner, Learner)
+
+
+def replay_batch_from_legacy(
+    tensors: torch.Tensor,
+    policies: torch.Tensor,
+    values: torch.Tensor,
+    masks: torch.Tensor,
+) -> ReplayBatch[Any]:
+    """Adapt one legacy ``TrainingBuffer.sample()`` tuple into a ReplayBatch.
+
+    The pipeline's buffer returns stacked CPU tensors (float32); the engine
+    contract wants per-row states and python floats. The roundtrip is exact:
+    ``unbind`` is a view, and float32 → python float → float32 conversion is
+    lossless. Proven bit-exact by ``tests/test_torch_learner.py``.
+    """
+
+    if tensors.ndim < 1:
+        raise ValueError("legacy tensors must be a stacked batch")
+    return ReplayBatch(
+        states=tuple(tensors.unbind(0)),
+        policies=tuple(policies.unbind(0)),
+        values=tuple(values.tolist()),
+        policy_masks=tuple(masks.tolist()),
+        indices=tuple(range(tensors.shape[0])),
+    )

@@ -19,7 +19,7 @@ from torch import optim
 
 from training.engine.learner import LearnerExample, ReplayBatch
 from training.model import MODEL_TINY, GambitNet, ModelConfig
-from training.torch_learner import TorchLearner
+from training.torch_learner import TorchLearner, replay_batch_from_legacy
 from training.value_targets import wdl_soft_cross_entropy
 
 # Production v2 models use the WDL head (pipeline default); MODEL_TINY alone
@@ -193,6 +193,44 @@ def test_torch_learner_rejects_empty_batch_and_bad_head():
         learner.train_step(empty)
     with pytest.raises(ValueError, match="value_head"):
         TorchLearner(candidate, optim.Adam(candidate.parameters()), value_head="bogus")
+
+
+def test_legacy_tuple_conversion_is_lossless_and_bit_exact():
+    """C-2 wiring: the pipeline samples a legacy tuple; the conversion to
+    ReplayBatch must be lossless so train_step matches the inline math on the
+    original stacked tensors."""
+    reference, candidate = _fresh_pair()
+    g = torch.Generator().manual_seed(11)
+    rows = 6
+    tensors = torch.rand(rows, TINY_WDL.in_channels, 8, 8, generator=g)
+    logits = torch.rand(rows, ACTIONS, generator=g)
+    policies = logits / logits.sum(dim=-1, keepdim=True)
+    values = torch.tensor([1.0, 0.0, -1.0, 0.37, -0.5, 0.5])
+    masks = torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+
+    converted = replay_batch_from_legacy(tensors, policies, values, masks)
+    # Lossless roundtrip: unbind/stack and float32->python->float32.
+    assert torch.equal(torch.stack(list(converted.states)), tensors)
+    assert torch.equal(torch.stack([torch.as_tensor(p, dtype=torch.float32) for p in converted.policies]), policies)
+    assert converted.values == pytest.approx(values.tolist(), abs=0.0)
+    assert converted.policy_masks == pytest.approx(masks.tolist(), abs=0.0)
+
+    ref_opt = optim.Adam(reference.parameters(), lr=1e-3)
+    cand_opt = optim.Adam(candidate.parameters(), lr=1e-3)
+    learner = TorchLearner(candidate, cand_opt, value_head="wdl")
+
+    expected = _reference_pipeline_step(
+        reference, ref_opt, tensors, policies, values, masks, grad_clip=0.0
+    )
+    actual = learner.train_step(converted)
+    for key, expected_value in expected.items():
+        assert actual[key] == pytest.approx(expected_value, abs=0.0), key
+
+    for (ref_name, ref_param), (cand_name, cand_param) in zip(
+        reference.state_dict().items(), candidate.state_dict().items()
+    ):
+        assert ref_name == cand_name
+        assert torch.equal(ref_param, cand_param), f"parameter diverged: {ref_name}"
 
 
 def implements_protocol_ok(learner: TorchLearner) -> bool:

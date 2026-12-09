@@ -87,7 +87,8 @@ from .selfplay import (
     StreamContext,
 )
 from .tablebase import TablebaseCorrector
-from .trainer import TrainingBuffer, wdl_targets, wdl_value_loss
+from .torch_learner import TorchLearner, replay_batch_from_legacy
+from .trainer import TrainingBuffer, wdl_targets
 
 log = logging.getLogger(__name__)
 # Cached frozen eval-set tensors; scoring reloads only when the path changes.
@@ -980,6 +981,19 @@ def run_training(
             queued_evaluator = QueuedNNEvaluator(model, device)
             log.info("[SELFPLAY] parallel_games=%d via the queued evaluator", effective_parallel)
 
+        # Phase C: the optimize step runs through the engine Learner boundary
+        # (TorchLearner) — proven bit-exact against the former inline math by
+        # tests/test_torch_learner.py. Loss values, gradients, grad-clip,
+        # optimizer steps, and EMA updates are behavior-identical.
+        learner = TorchLearner(
+            model,
+            optimizer,
+            value_head=profile.model.value_head,
+            grad_clip=profile.grad_clip,
+            ema=ema,
+            device=device,
+        )
+
         for iteration in range(iteration_start, profile.iterations):
             # --- collect (provider-driven, §5.2) ----------------------------
             _beat("collect", iteration=iteration)
@@ -1163,37 +1177,18 @@ def run_training(
                 if batch is None or len(batch[0]) < profile.min_examples:
                     log.info("[TRAIN] buffer too small (%s), skipping step", len(buffer))
                     break
-                tensors, policies, values, masks = batch
-                tensors = tensors.to(device)
-                policies = policies.to(device)
-                values = values.to(device)
-                masks = masks.to(device)
-                optimizer.zero_grad()
-                pred_policy, pred_value = model(tensors)
-                log_probs = torch.log_softmax(pred_policy, dim=-1)
-                # WP2: PCR fast rows carry an all-zero policy and mask 0.0 —
-                # they train the value head only.
-                per_row_policy = -(policies * log_probs).sum(dim=-1)
-                policy_loss = (per_row_policy * masks).sum() / masks.sum().clamp(min=1.0)
-                if profile.model.value_head == "wdl":
-                    # TRN-001: soft cross-entropy on W/D/L distributions from
-                    # the mover's perspective. Exact terminal results remain
-                    # one-hot while continuous values keep their expected
-                    # score; the MSE term is dropped for this head.
-                    value_loss = wdl_value_loss(pred_value, values)
-                else:
-                    value_loss = torch.nn.functional.mse_loss(pred_value, values)
-                loss = policy_loss + value_loss
-                loss.backward()
-                if profile.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), profile.grad_clip)
-                optimizer.step()
-                if ema is not None:
-                    ema.update(model)
+                # Phase C: the optimize step lives behind the engine Learner
+                # boundary (bit-exact with the former inline math — see
+                # tests/test_torch_learner.py). Device movement, WP2 masking,
+                # TRN-001 W/D/L targets, grad-clip, and EMA are all inside.
+                # NOTE: named step_metrics — `metrics` is the MetricsWriter
+                # instance for data/metrics.json; shadowing it here would make
+                # the per-iteration dashboard writes hit a throwaway dict.
+                step_metrics = learner.train_step(replay_batch_from_legacy(*batch))
                 summary.steps += 1
-                last_loss = float(loss.item())
-                last_policy_loss = float(policy_loss.item())
-                last_value_loss = float(value_loss.item())
+                last_loss = step_metrics["loss"]
+                last_policy_loss = step_metrics["policy_loss"]
+                last_value_loss = step_metrics["value_loss"]
             if last_loss is not None:
                 summary.final_loss = last_loss
                 log.info("[TRAIN] iter %d: loss %.4f", iteration, last_loss)
