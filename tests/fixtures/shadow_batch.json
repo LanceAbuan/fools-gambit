@@ -1,0 +1,19 @@
+{
+  "run_id": "shadow-fixture-1",
+  "iterations": [
+    {
+      "games": 3,
+      "games_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "train_artifact": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "checkpoint_artifact": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "eval": {"policy_ce": 1.5, "eval_n": 16}
+    },
+    {
+      "games": 2,
+      "games_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "train_artifact": null,
+      "checkpoint_artifact": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "eval": {}
+    }
+  ]
+}
