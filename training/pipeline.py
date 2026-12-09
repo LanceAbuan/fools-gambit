@@ -1181,11 +1181,14 @@ def run_training(
                 # boundary (bit-exact with the former inline math — see
                 # tests/test_torch_learner.py). Device movement, WP2 masking,
                 # TRN-001 W/D/L targets, grad-clip, and EMA are all inside.
-                metrics = learner.train_step(replay_batch_from_legacy(*batch))
+                # NOTE: named step_metrics — `metrics` is the MetricsWriter
+                # instance for data/metrics.json; shadowing it here would make
+                # the per-iteration dashboard writes hit a throwaway dict.
+                step_metrics = learner.train_step(replay_batch_from_legacy(*batch))
                 summary.steps += 1
-                last_loss = metrics["loss"]
-                last_policy_loss = metrics["policy_loss"]
-                last_value_loss = metrics["value_loss"]
+                last_loss = step_metrics["loss"]
+                last_policy_loss = step_metrics["policy_loss"]
+                last_value_loss = step_metrics["value_loss"]
             if last_loss is not None:
                 summary.final_loss = last_loss
                 log.info("[TRAIN] iter %d: loss %.4f", iteration, last_loss)
