@@ -682,6 +682,10 @@ as-written so the original reasoning remains auditable.
 | D | §4 Phase D: confirmation-stage replay coverage (scripted screen/confirm through the real gate wiring) | #281 | merged |
 | E | §4 Phase E: shadow-mode run driver over recorded batch fixtures (`training/engine/shadow.py`) | #283 | merged |
 | E | §4 Phase E: trainer-side journal→shadow bridge + smoke-run parity (`training/shadow_parity.py`) | #284 | merged |
+| F | §4 Phase F: opt-in run planning CLI behind `--engine-v2` (`training/engine/plan.py`, `scripts/train_engine.py`) | #286 | merged |
+| F | §4 Phase F: opt-in engine replay backend behind the legacy surface (`training/replay_backend.py`) | #287 | merged |
+| F | §4 Phase F: replay selection in `run_training` + run-state RNG persistence | #288 | merged |
+| F | §4 Phase F: opt-in training path behind `--engine-v2 --launch` (owner-gated) | #289 | merged |
 
 ### Recorded deviation (accepted)
 
@@ -741,4 +745,14 @@ totals, and per-iteration artifact bindings (#284). Event streams and
 final state are deterministic under an injected clock; replay is
 idempotent. No live training.
 
-Phase F (opt-in integration, owner-gated): not started.
+Phase F is **complete** (2026-12-09): the opt-in path exists end to end —
+run planning + `--engine-v2` CLI (#286), the engine replay backend behind
+the legacy surface (#287), replay selection in `run_training` with the
+engine RNG stream persisted in run state (#288), and the owner-gated
+`--launch` wiring (#289). The legacy path remains the default everywhere;
+the opt-in path is exercised only by explicit flag. All six phases are
+now merged. The overnight training launch is the next step, under the
+owner's authorization (2026-12-08): GPU use is required, with a GPU
+pre-flight smoke, CUDA + utilization verification, and confirmation of
+no interference with the market-prediction workload before the run
+starts.
