@@ -159,3 +159,60 @@ def test_replay_promotion_decisions_from_ledger_records(tmp_path):
     for row in rows:
         if row.get("kind") == "baseline":
             assert bool(row["promoted"]) is True
+
+
+def test_confirmation_stage_replay_from_ledger(tmp_path, monkeypatch):
+    """D-final: the WP6 confirmation stage is replayable from the record.
+
+    Scripted screen/confirm matches run through the real gate wiring with a
+    confirm-enabled profile; the recorded ledger row must equal the
+    finalize_promotion verdict reconstructed from the recorded screen row
+    plus the confirmation match.
+    """
+    from dataclasses import replace
+
+    from training.pipeline import SMOKE_PROFILE, run_training
+
+    ladder = replace(
+        SMOKE_PROFILE.ladder,
+        screen_games=2,
+        confirm_games=2,
+        screen_threshold=0.4,
+        promote_win_rate=0.55,
+        confirm_lower_bound=0.0,
+    )
+    profile = replace(SMOKE_PROFILE, name="gate-confirm-replay", ladder=ladder)
+    screen = MatchResult(candidate="cand", champion="champ", games=2, wins=1, draws=0, losses=1)
+    confirm = MatchResult(candidate="cand", champion="champ", games=2, wins=2, draws=0, losses=0)
+    calls: list[int] = []
+
+    def fake_arena_match(candidate, champion, device, arena_config, candidate_tag, champion_tag, on_progress=None):
+        calls.append(arena_config.games)
+        return screen if len(calls) == 1 else confirm
+
+    monkeypatch.setattr("training.pipeline._arena_match", fake_arena_match)
+    run_training(
+        profile,
+        run_id="confirm-replay",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+    )
+
+    assert len(calls) == 2  # screen + confirmation both played
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "data" / "arena.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    arena_rows = [row for row in rows if row.get("kind") == "arena"]
+    assert len(arena_rows) == 1
+    row = arena_rows[0]
+    assert (int(row["games"]), int(row["wins"]), int(row["draws"]), int(row["losses"])) == (2, 1, 0, 1)
+
+    screen_row = _match(int(row["wins"]), int(row["draws"]), int(row["losses"]))
+    rating = GlickoRating(r=float(row["glicko_r"]), rd=float(row["glicko_rd"]))
+    decision = decide_promotion(screen_row, rating, ladder)
+    outcome = finalize_promotion(screen_row, confirm, decision, ladder)
+    assert outcome.promote is True
+    assert bool(row["promoted"]) is True
+    assert bool(row["promoted"]) == outcome.promote
