@@ -335,6 +335,61 @@ def decide_promotion(
     return PromotionDecision(promote=False, reason="hold_below_threshold", **common)
 
 
+@dataclass(frozen=True)
+class TwoStageOutcome:
+    """Final gate verdict: the screen SPRT decision plus the WP6 confirmation.
+
+    ``decision`` is always the screen match's SPRT verdict — the journal,
+    metrics ``sprt=`` field, and promote/hold logs carry those fields even
+    when the confirmation stage overrides the final ``promote`` flag.
+    ``combined_score``/``wilson_lb`` are None when no confirmation ran.
+    """
+
+    decision: PromotionDecision
+    promote: bool
+    combined_score: float | None
+    wilson_lb: float | None
+
+
+def finalize_promotion(
+    screen: MatchResult,
+    confirm: MatchResult | None,
+    decision: PromotionDecision,
+    config: LadderConfig,
+) -> TwoStageOutcome:
+    """Combine the screen gate with the optional confirmation stage (WP6).
+
+    Without confirmation the screen decision stands. With one, the stages
+    are pooled and promotion demands BOTH the pooled score at/above
+    ``promote_win_rate`` AND a Wilson lower bound strictly above
+    ``confirm_lower_bound`` — the exact math the pipeline ran inline before
+    this extraction (parity-pinned by tests/test_ladder.py).
+    """
+
+    if confirm is None:
+        return TwoStageOutcome(
+            decision=decision,
+            promote=decision.promote,
+            combined_score=None,
+            wilson_lb=None,
+        )
+    games = screen.games + confirm.games
+    wins = screen.wins + confirm.wins
+    draws = screen.draws + confirm.draws
+    combined_score = (wins + 0.5 * draws) / games if games else 0.0
+    lb = wilson_lower_bound(combined_score, games)
+    promote = (
+        combined_score >= config.promote_win_rate
+        and lb > config.confirm_lower_bound
+    )
+    return TwoStageOutcome(
+        decision=decision,
+        promote=promote,
+        combined_score=combined_score,
+        wilson_lb=lb,
+    )
+
+
 class Arena:
     """Runs a candidate-vs-champion match, both colors, sequential games.
 
