@@ -37,7 +37,8 @@ from .ema import EmaWeights
 from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
 from .evaluator import QueuedNNEvaluator
-from .glicko import GlickoRating, expected_games_to_accept, match_honesty
+from .gate_events import GateEventInputs, build_gate_journal_event
+from .glicko import GlickoRating, match_honesty
 from .heartbeat import HEARTBEAT_FILENAME, write_heartbeat
 from .hf import upload_checkpoint
 from .journal import TrainingJournal
@@ -1677,56 +1678,30 @@ def run_training(
                 else None
             )
             journal.append(
-                {
-                    "kind": "arena",
-                    "iteration": iteration,
-                    "checkpoint": tag,
-                    "opponent": opponent_for_event,
-                    "games": last_match.games if last_match is not None else 0,
-                    "wins": last_match.wins if last_match is not None else 0,
-                    "draws": last_match.draws if last_match is not None else 0,
-                    "losses": last_match.losses if last_match is not None else 0,
-                    # FB-1: the gate record carries the gate event identity
-                    # (absolute iteration) and every opening FEN actually
-                    # played, so any gate is reproducible from
-                    # (run_seed, gate_index) -> sample_gate_openings.
-                    "gate_index": iteration,
-                    "openings": list(last_match.openings) if last_match is not None else [],
-                    "arena_result": {
-                        "win_rate": last_match.win_rate,
-                        "promoted": promote,
-                        "decision": last_decision.to_dict() if last_decision is not None else None,
-                    }
-                    if last_match is not None
-                    else None,
-                    "sprt": last_decision.to_dict() if last_decision is not None else None,
-                    "glicko": {
-                        "candidate_r": round(candidate_glicko_after.r, 2),
-                        "candidate_rd": round(candidate_glicko_after.rd, 2),
-                        "champion_r": round(champion_glicko_after.r, 2),
-                        "champion_rd": round(champion_glicko_after.rd, 2),
-                    },
-                    "honesty": honesty.to_dict() if honesty is not None else None,
-                    "sprt_games_to_accept": (
-                        expected_games_to_accept(
-                            last_match.win_rate,
-                            last_match.draws / last_match.games if last_match.games else 0.0,
-                            elo0=profile.ladder.sprt_elo0,
-                            elo1=profile.ladder.sprt_elo1,
-                            alpha=profile.ladder.sprt_alpha,
-                            beta=profile.ladder.sprt_beta,
-                        )
-                        if last_match is not None
-                        else None
-                    ),
-                    "elo": champion_elo,
-                    "loss": last_loss,
-                    "policy_loss": last_policy_loss,
-                    "value_loss": last_value_loss,
-                    "encoder_version": encoder_version,
-                    "regime": regime.name,
-                    "run_id": resolved_run_id,
-                }
+                build_gate_journal_event(
+                    GateEventInputs(
+                        iteration=iteration,
+                        checkpoint_tag=tag,
+                        opponent=opponent_for_event,
+                        match=last_match,
+                        promote=promote,
+                        decision=last_decision,
+                        candidate_glicko=candidate_glicko_after,
+                        champion_glicko=champion_glicko_after,
+                        honesty=honesty,
+                        sprt_elo0=profile.ladder.sprt_elo0,
+                        sprt_elo1=profile.ladder.sprt_elo1,
+                        sprt_alpha=profile.ladder.sprt_alpha,
+                        sprt_beta=profile.ladder.sprt_beta,
+                        champion_elo=champion_elo,
+                        loss=last_loss,
+                        policy_loss=last_policy_loss,
+                        value_loss=last_value_loss,
+                        encoder_version=encoder_version,
+                        regime=regime.name,
+                        run_id=resolved_run_id,
+                    )
+                )
             )
 
             # --- FS-5: persist resumable state at every checkpoint ------------
