@@ -61,7 +61,31 @@ def test_cli_rejects_invalid_plan():
     assert "invalid plan" in result.stderr
 
 
-def test_cli_engine_v2_without_dry_run_is_not_wired():
+def test_cli_engine_v2_without_dry_run_requires_launch():
     result = run_cli("--engine-v2")
     assert result.returncode == 2
-    assert "not wired" in result.stderr
+    assert "--launch" in result.stderr
+
+
+def test_cli_launch_runs_opt_in_training(tmp_path):
+    result = run_cli(
+        "--engine-v2",
+        "--launch",
+        "--profile",
+        "smoke",
+        "--run-id",
+        "cli-launch",
+        "--iterations",
+        "1",
+        "--base-dir",
+        str(tmp_path / "runs"),
+        "--data-dir",
+        str(tmp_path / "data"),
+    )
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["run_id"] == "cli-launch"
+    assert summary["iterations_completed"] == 1
+    assert summary["checkpoints"] == ["ckpt-000002-0002"]
+    assert summary["steps"] > 0
+    assert (tmp_path / "runs" / "scratch" / "cli-launch" / "checkpoints").is_dir()
