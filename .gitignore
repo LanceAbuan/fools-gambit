@@ -36,3 +36,6 @@ tmp_u1u2/
 tmp_u9/
 web-react/dist/
 web/dist-svelte-backup/
+
+# Engine artifact-store test/smoke output (never commit)
+artifacts/

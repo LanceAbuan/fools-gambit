@@ -676,6 +676,10 @@ as-written so the original reasoning remains auditable.
 | C | §4 Phase C: `TorchLearner` — engine `Learner` protocol over the pipeline optimize math, bit-exact parity (losses `abs=0.0`, `torch.equal` parameters) | #274 | merged |
 | C | §4 Phase C: `run_training` optimize loop wired through the engine `Learner` boundary (`TorchLearner` + `replay_batch_from_legacy`); fixed a `metrics`-writer shadowing bug CI caught (a58da47) | #275 | merged |
 | C | §4 Phase C: injectable sampling RNG for `TrainingBuffer` (default = global numpy RNG, bit-identical, resume-safe) | #276 | merged |
+| D | §4 Phase D: two-stage promotion decision behind `ladder.finalize_promotion` + ledger-record replay test | #278 | merged |
+| D | §4 Phase D: arena journal event assembly behind a pure builder (`training/gate_events.py`) | #279 | merged |
+| D | §4 Phase D: frozen eval-set path + caller-cached loading (`training/eval_scoring.py`) | #280 | merged |
+| D | §4 Phase D: confirmation-stage replay coverage (scripted screen/confirm through the real gate wiring) | #281 | merged |
 
 ### Recorded deviation (accepted)
 
@@ -719,5 +723,13 @@ seeded stream, which would change draw sequences and resume trajectories,
 so the swap is only safe behind the opt-in gate (and needs its own RNG
 stream persisted in run state).
 
-Phases D (measurement extraction), E (orchestrator shadow mode), F
-(opt-in integration, owner-gated): not started.
+Phases E (orchestrator shadow mode) and F (opt-in integration,
+owner-gated): not started.
+
+Phase D is **complete** (2026-12-09): the gate's two-stage promotion
+decision, the arena journal event assembly, and frozen eval-set scoring
+orchestration are extracted behind pure, parity-tested builders/functions
+(#278, #279, #280), and both gate decision paths — screen-only and
+screen+confirm — are replayable from recorded ledger rows (#281). Gate
+evidence now travels through named boundaries; the journal/metrics output
+is unchanged.
