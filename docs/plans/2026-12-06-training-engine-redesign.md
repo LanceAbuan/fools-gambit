@@ -1,7 +1,7 @@
 # Fool's Gambit — Training Engine Redesign
 
 Date: 2026-12-06
-Status: proposed
+Status: in-progress (see §14 execution ledger)
 Scope: training engine, Rust hot path, artifact/measurement boundaries
 Source baseline: `4e3994e` on `staging` (React frontend merged)
 Companion: [High-level frontend plan](2026-12-06-frontend-rebuild-high-level.md)
@@ -162,11 +162,24 @@ versioned.
 - Defer gate-evidence and `GameBatch` schemas until their measurement and
   worker contracts are extracted; do not invent parallel formats in isolation.
 
+> Amendment 2026-12-08: measurement, learner, and orchestrator *contracts*
+> were merged during Phase A (PRs #265–#267) as inert, CPU-tested modules.
+> The deferral above now applies to their **extraction wiring** (the actual
+> Phase C/D/E migrations), not to the schema definitions themselves. See §14
+> for the accepted-deviation record.
+
 ### Phase B — artifact registry (CPU-only)
 
 - Implement content-addressed artifact storage and atomic channel pointers.
 - Add a compatibility reader for existing `champion.json` and `latest.json`.
 - Verify with temporary directories and synthetic files.
+
+> Amendment 2026-12-08: the registry itself landed with Phase A (PR #264).
+> The serving-side migration — manifest-first `model_server` resolution with
+> legacy `champion.json` fallback and per-session pinning — landed as PR
+> #268 (§9 steps 2–3). Still open in Phase B: trainer-side manifest
+> publishing (§9 step 1), the `latest.json` (worker ONNX) compatibility
+> reader, and `/api/checkpoints` backed by the registry.
 
 ### Phase C — learner extraction (CPU-only tests)
 
@@ -328,11 +341,11 @@ lifetime.
 Migration is additive:
 
 1. Write manifests/bundles while continuing to emit today's files.
-2. Teach `model_server` to prefer manifests with legacy fallback.
-3. Pin sessions and switch `/api/checkpoints` to the registry.
+2. Teach `model_server` to prefer manifests with legacy fallback. *(landed — #268)*
+3. Pin sessions and switch `/api/checkpoints` to the registry. *(session pinning landed — #268; `/api/checkpoints` open)*
 4. Move trainer/worker telemetry to run-scoped event envelopes.
 5. Retire mtime selection, absolute checkpoint paths, the replay feeder, and
-   the unmounted legacy control surface.
+   the unmounted legacy control surface. *(mtime selection is now only the legacy fallback order — #268; full retirement open)*
 
 ## 10. Measurement findings
 
@@ -640,3 +653,50 @@ Acceptance:
 Phase A is additive and isolated. Rollback is a normal revert of the Phase A
 PR: the live trainer, server, data, checkpoints, and launchers do not reference
 the package. No data migration or compatibility shim is required.
+
+## 14. Execution ledger
+
+Kept per the plan's own "one source of truth per fact" principle: every merged
+slice is recorded here against the phase/workstream it belongs to, deviations
+are stated with their rationale, and findings from §8–12 are marked resolved
+when a merged PR fixes them. Updated as slices merge; the sections above stay
+as-written so the original reasoning remains auditable.
+
+### Merged slices
+
+| Phase | Slice | PR | Status |
+|---|---|---|---|
+| A | ENG-1 run spec + RNG streams (`spec.py`, `rng.py`) | #264 | merged |
+| A | ENG-2 artifact registry (`artifacts.py`) | #264 | merged |
+| A | ENG-3 event envelopes (`events.py`) | #264 | merged |
+| B | §9 steps 2–3: manifest-first serving + session pinning (`server/model_registry.py`, `server/model_server.py`, games schema) | #268 | merged |
+
+### Recorded deviation (accepted)
+
+The plan schedules measurement (§3.4/Phase D) and learner (§3.3/Phase C)
+contracts for later phases, and §4 Phase A explicitly defers gate-evidence and
+`GameBatch` schemas. PRs #265–#267 merged measurement, learner, and
+orchestrator *contracts* during Phase A anyway.
+
+Rationale: the slices are inert contracts (no production imports, CPU-only
+tests, deleteable per the Phase A rollback clause), so the deferral's stated
+purpose — avoiding invented parallel formats with no consumer — is only
+partially triggered. The residual risk is that the `GateEvidence`/replay
+schemas were fixed before their worker/producer consumers existed; if Phase D
+extraction reveals a mismatch, the contract version bumps rather than the
+migration reordering. Phase order for *extraction* work remains B → C → D → E
+as written.
+
+### Findings resolved
+
+| Finding | Where | Resolved by |
+|---|---|---|
+| Play sessions not pinned; promotion switches NN opponent mid-game | §9 | #268 |
+| Champion selection by pointer-mtime scanning | §9 | #268 (manifest-first, mtime only as legacy fallback order) |
+| `champion.json` has no schema version or checkpoint hash | §9 | #268 (versioned manifests, SHA-256 verified at load; legacy pointers still unverified by design) |
+
+### Remaining (unchanged)
+
+Phase B: trainer-side manifest publishing (§9 step 1), `/api/checkpoints` on
+the registry (§9 step 3), run-scoped event envelopes (§9 step 4). Phases C, D,
+E, F: not started.
