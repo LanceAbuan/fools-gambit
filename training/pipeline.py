@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -58,6 +59,7 @@ from .ledger import ArenaLedger, LedgerEntry, MetricsWriter, recompute_elos, rec
 from .model import GambitNet, ModelConfig
 from .openings import gate_opening_seed
 from .regimes import RegimeConfig, RunPaths, build_data_provider, create_run, get_regime
+from .replay_backend import EngineReplayBackend
 from .resume import (
     load_latest_run_state,
     profile_signature,
@@ -700,6 +702,7 @@ def run_training(
     search_kind: str | None = None,
     playout_randomization: bool | None = None,
     init_checkpoint: str | Path | None = None,
+    replay_backend: str = "legacy",
 ) -> RunSummary:
     """Run the full loop: collect -> optimize -> ladder -> arena -> ledger.
 
@@ -710,7 +713,14 @@ def run_training(
     checkpoint file (e.g. the WP-D warm-start artifact); it is ignored on
     resume (a resumed run rebuilds its own weights) and raises on an
     incompatible file.
+
+    `replay_backend="legacy"` (the default) keeps the numpy-global sampling
+    stream. `"engine"` is the Phase F opt-in: the replay buffer samples from
+    its own seeded stream, which changes draw sequences and is therefore
+    only selected explicitly; its RNG state is persisted in run state.
     """
+    if replay_backend not in ("legacy", "engine"):
+        raise ValueError("replay_backend must be 'legacy' or 'engine'")
     started = time.monotonic()
     if profile.seed is not None:
         torch.manual_seed(profile.seed)
@@ -750,7 +760,20 @@ def run_training(
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
     tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
-    buffer: TrainingBuffer = TrainingBuffer(max_size=profile.buffer_size)
+    if replay_backend == "engine":
+        replay_seed = (
+            profile.seed
+            if profile.seed is not None
+            else int.from_bytes(
+                hashlib.sha256(resolved_run_id.encode("utf-8")).digest()[:8], "big"
+            )
+        )
+        buffer: TrainingBuffer | EngineReplayBackend = EngineReplayBackend(
+            max_size=profile.buffer_size, seed=replay_seed
+        )
+        log.info("[REPLAY] engine backend (seed=%d)", replay_seed)
+    else:
+        buffer = TrainingBuffer(max_size=profile.buffer_size)
     # WP-B: encoder-layout stamp for every journal record this run writes.
     encoder_version = encoder_version_for(model.config.in_channels)
 
@@ -1407,6 +1430,9 @@ def run_training(
                         ),
                         ema_state=ema.state_dict() if ema is not None else None,
                         spool_claims=pending_claims,
+                        replay_rng_state=(
+                            buffer.rng_state() if replay_backend == "engine" else None
+                        ),
                     )
                     _moved, failed_claims = ack_spool_claims_status(
                         spool_dir, pending_claims
@@ -1715,6 +1741,9 @@ def run_training(
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
                 ema_state=ema.state_dict() if ema is not None else None,
                 spool_claims=pending_claims,
+                replay_rng_state=(
+                    buffer.rng_state() if replay_backend == "engine" else None
+                ),
             )
             _moved, failed_claims = ack_spool_claims_status(
                 spool_dir, pending_claims

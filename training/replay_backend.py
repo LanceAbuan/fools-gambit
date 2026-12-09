@@ -69,7 +69,7 @@ class EngineReplayBackend:
         converted = [
             LearnerExample(
                 state=example["board_tensor"],
-                policy=tuple(example["policy"]),  # type: ignore[arg-type]
+                policy=tuple(float(p) for p in example["policy"]),  # type: ignore[union-attr]
                 value=float(example["value"]),  # type: ignore[arg-type]
                 policy_mask=float(example.get("policy_mask", 1.0)),  # type: ignore[arg-type]
             )
