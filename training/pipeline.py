@@ -35,7 +35,8 @@ import torch
 
 from .ema import EmaWeights
 from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
-from .eval_set import EVAL_SET_FILENAME, load_eval_set, score
+from .eval_scoring import load_cached_eval_set, resolve_eval_set_path
+from .eval_set import score
 from .evaluator import QueuedNNEvaluator
 from .gate_events import GateEventInputs, build_gate_journal_event
 from .glicko import GlickoRating, match_honesty
@@ -1244,18 +1245,12 @@ def run_training(
             # accuracy (research A88).
             if profile.eval_every > 0 and (iteration + 1) % profile.eval_every == 0:
                 try:
-                    evalset_path = (
-                        Path(profile.eval_set_path)
-                        if profile.eval_set_path
-                        else paths.root / EVAL_SET_FILENAME
-                    )
+                    evalset_path = resolve_eval_set_path(profile.eval_set_path, paths.root)
                     if evalset_path.is_file():
-                        if _eval_cache.get("path") != str(evalset_path):
-                            _eval_cache["data"] = load_eval_set(evalset_path)
-                            _eval_cache["path"] = str(evalset_path)
+                        eval_data = load_cached_eval_set(evalset_path, _eval_cache)
                         scores = score(
                             model,
-                            _eval_cache["data"],
+                            eval_data,
                             device,
                             value_head=profile.model.value_head,
                         )
