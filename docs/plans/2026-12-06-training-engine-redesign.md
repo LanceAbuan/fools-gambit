@@ -673,6 +673,9 @@ as-written so the original reasoning remains auditable.
 | B | §9 step 1: trainer-side champion manifest publishing (`training/engine/publishing.py`) | #270 | merged |
 | B | §9 step 3: registry-backed `/api/checkpoints` | #271 | merged |
 | B | §4 Phase B: ONNX export channel compatibility reader | #272 | merged |
+| C | §4 Phase C: `TorchLearner` — engine `Learner` protocol over the pipeline optimize math, bit-exact parity (losses `abs=0.0`, `torch.equal` parameters) | #274 | merged |
+| C | §4 Phase C: `run_training` optimize loop wired through the engine `Learner` boundary (`TorchLearner` + `replay_batch_from_legacy`); fixed a `metrics`-writer shadowing bug CI caught (a58da47) | #275 | merged |
+| C | §4 Phase C: injectable sampling RNG for `TrainingBuffer` (default = global numpy RNG, bit-identical, resume-safe) | #276 | merged |
 
 ### Recorded deviation (accepted)
 
@@ -706,5 +709,15 @@ session pinning, trainer-side manifest publication, registry-backed
 The ONNX reader surfaces worker exports only when `FSG_ONNX_MODELS` is set —
 the server never guesses trainer paths.
 
-Phases C (learner extraction), D (measurement extraction), E (orchestrator
-shadow mode), F (opt-in integration, owner-gated): not started.
+Phase C is **complete** (2026-12-08): model/optimizer/target logic runs
+behind the engine `Learner` protocol inside `run_training` (#274, #275),
+and the legacy replay buffer has an injectable, determinism-tested sampler
+(#276) with semantics parity-pinned to the engine twin. One deliberate
+deferral: swapping the pipeline's `TrainingBuffer` storage for the engine
+`ReplayBuffer` moves to Phase F — the engine buffer samples from its own
+seeded stream, which would change draw sequences and resume trajectories,
+so the swap is only safe behind the opt-in gate (and needs its own RNG
+stream persisted in run state).
+
+Phases D (measurement extraction), E (orchestrator shadow mode), F
+(opt-in integration, owner-gated): not started.
