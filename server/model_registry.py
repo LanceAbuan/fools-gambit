@@ -401,6 +401,56 @@ def resolve_manifest_models(
     return refs
 
 
+@dataclass(frozen=True)
+class OnnxExportRef:
+    """One worker-visible ONNX export (from a ``latest.json`` pointer)."""
+
+    weight_version: int
+    path: Path
+    sha256: str
+    exported_at: float
+
+    @property
+    def model_id(self) -> str:
+        return f"onnx:v{self.weight_version}"
+
+
+def resolve_onnx_export(
+    models_dir: str | Path | None,
+    *,
+    verify: bool = False,
+) -> OnnxExportRef | None:
+    """The worker ONNX export channel, adapted for listings; None when absent.
+
+    Phase B compatibility reader (plan §4/§9): the worker fleet's
+    ``latest.json`` is the strongest existing channel (filename, SHA-256,
+    weight version); this makes it visible to the registry without importing
+    trainer internals. ``verify=True`` checks the file hash before returning.
+    """
+
+    if models_dir is None:
+        return None
+    from training.engine.publishing import read_onnx_pointer
+
+    pointer = read_onnx_pointer(models_dir)
+    if pointer is None:
+        return None
+    ref = OnnxExportRef(
+        weight_version=pointer.weight_version,
+        path=pointer.path,
+        sha256=pointer.sha256,
+        exported_at=pointer.exported_at,
+    )
+    if verify:
+        if not pointer.path.is_file():
+            log.warning("onnx pointer names a missing file: %s", pointer.path)
+            return None
+        if _sha256_file(pointer.path) != pointer.sha256:
+            log.warning("onnx export hash mismatch: %s", pointer.path)
+            return None
+    return ref
+
+
 def resolve_model_by_id(
     model_id: str,
     artifacts_dir: str | Path,

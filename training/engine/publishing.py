@@ -20,6 +20,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -190,4 +191,53 @@ def publish_champion_manifest_best_effort(
         return publish_champion_manifest(root, checkpoint_path, **kwargs)
     except Exception:
         log.warning("manifest publication failed (non-fatal)", exc_info=True)
+        return None
+
+
+# -- ONNX export channel (plan §4 Phase B compatibility reader) ---------------
+
+
+@dataclass(frozen=True)
+class OnnxPointer:
+    """One published ONNX export, as recorded by the worker's ``latest.json``.
+
+    Mirrors the worker fleet's pointer contract (filename-only path resolved
+    against the models dir, SHA-256, weight version, export timestamp) so the
+    registry can see worker-visible exports without importing trainer
+    internals.
+    """
+
+    weight_version: int
+    path: Path
+    sha256: str
+    exported_at: float
+
+
+def read_onnx_pointer(models_dir: str | Path) -> OnnxPointer | None:
+    """Read a worker ``latest.json`` export pointer; None when absent/unusable.
+
+    Compatibility reader (plan §4 Phase B): BOM-tolerant (PowerShell/editors
+    write one happily), filename-only paths resolve against ``models_dir``.
+    A corrupt pointer yields ``None`` rather than an exception — callers use
+    it for listings, where one bad pointer must not hide the other channels.
+    """
+
+    pointer_path = Path(models_dir) / "latest.json"
+    if not pointer_path.is_file():
+        return None
+    try:
+        data = json.loads(pointer_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise TypeError("pointer must be a JSON object")
+        weight_version = int(data["weight_version"])
+        raw_path = Path(str(data["path"]))
+        model_path = raw_path if raw_path.is_absolute() else Path(models_dir) / raw_path
+        return OnnxPointer(
+            weight_version=weight_version,
+            path=model_path,
+            sha256=str(data["sha256"]),
+            exported_at=float(data.get("exported_at", 0.0)),
+        )
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        log.warning("ignoring corrupt onnx pointer %s: %s", pointer_path, exc)
         return None
