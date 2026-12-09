@@ -189,9 +189,26 @@ class _RingBuffer:
 
 
 class TrainingBuffer:
-    def __init__(self, max_size=MAX_BUFFER_SIZE):
+    """Legacy replay buffer (Phase C boundary).
+
+    Storage/sampling semantics are parity-pinned against the engine twin
+    ``training.engine.learner.ReplayBuffer`` (tests/test_engine_learner.py).
+    ``run_training`` still uses this class; swapping in the engine buffer is
+    the Phase F opt-in (it samples from its own seeded stream, which would
+    change draw sequences and resume trajectories).
+
+    ``rng`` is a RandomState-compatible object exposing ``choice``. The
+    default (``None``) binds the global numpy RNG — exactly the pre-extraction
+    behavior, and resume-safe because ``run_training`` seeds it from
+    ``profile.seed`` and the state file restores it (FS-5). Tests inject a
+    dedicated ``np.random.RandomState`` for determinism without touching
+    global state.
+    """
+
+    def __init__(self, max_size=MAX_BUFFER_SIZE, rng=None):
         self.buffer = _RingBuffer(max_size)
         self._lock = threading.Lock()
+        self._rng = np.random if rng is None else rng
 
     def add(self, examples):
         with self._lock:
@@ -203,7 +220,7 @@ class TrainingBuffer:
                 return None
             # Adaptive: use whatever is available, up to batch_size
             actual_size = min(len(self.buffer), batch_size)
-            indices = np.random.choice(len(self.buffer), actual_size, replace=False)
+            indices = self._rng.choice(len(self.buffer), actual_size, replace=False)
             batch = [self.buffer[i] for i in indices]
         tensors = torch.stack([torch.FloatTensor(ex['board_tensor']) for ex in batch])
         policies = torch.stack([torch.FloatTensor(ex['policy']) for ex in batch])

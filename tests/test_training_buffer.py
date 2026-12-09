@@ -3,6 +3,7 @@ import os
 import sys
 
 import numpy as np
+import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -135,3 +136,49 @@ class TestTrainingBuffer:
         buf.add([self._make_example()])
         assert len(buf.buffer) == 0
         assert buf.sample(4) is None
+
+    # --- Phase C: injectable sampling RNG (default = global, bit-identical) ---
+
+    def test_sample_with_injected_rng_is_deterministic(self):
+        """Same examples + same seeded RandomState => identical batches."""
+        examples = [self._make_example(value=float(i)) for i in range(40)]
+        first = TrainingBuffer(max_size=100, rng=np.random.RandomState(42))
+        second = TrainingBuffer(max_size=100, rng=np.random.RandomState(42))
+        first.add(examples)
+        second.add(examples)
+        batch_a = first.sample(16)
+        batch_b = second.sample(16)
+        assert batch_a is not None and batch_b is not None
+        for tensor_a, tensor_b in zip(batch_a, batch_b):
+            assert torch.equal(tensor_a, tensor_b)
+
+    def test_injected_rng_matches_global_seeded(self):
+        """Default (global RNG) must draw exactly like a RandomState seeded
+        identically — the resume-safety contract: run_training seeds the
+        global RNG from profile.seed and the state file restores it."""
+        examples = [self._make_example(value=float(i)) for i in range(40)]
+        np.random.seed(123)
+        global_buffer = TrainingBuffer(max_size=100)
+        global_buffer.add(examples)
+        global_batch = global_buffer.sample(16)
+
+        seeded = TrainingBuffer(max_size=100, rng=np.random.RandomState(123))
+        seeded.add(examples)
+        seeded_batch = seeded.sample(16)
+
+        assert global_batch is not None and seeded_batch is not None
+        for tensor_a, tensor_b in zip(global_batch, seeded_batch):
+            assert torch.equal(tensor_a, tensor_b)
+
+    def test_injected_rng_leaves_global_state_untouched(self):
+        """Sampling through an injected RandomState must not advance the
+        global numpy stream other consumers rely on."""
+        np.random.seed(7)
+        examples = [self._make_example() for _ in range(40)]  # consumes global RNG first
+        state_before = np.random.get_state()
+        buf = TrainingBuffer(max_size=100, rng=np.random.RandomState(99))
+        buf.add(examples)
+        assert buf.sample(16) is not None
+        state_after = np.random.get_state()
+        assert np.array_equal(state_after[1], state_before[1])
+        assert state_after[2] == state_before[2] and state_after[3] == state_before[3]
