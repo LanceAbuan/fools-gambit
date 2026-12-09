@@ -196,3 +196,26 @@ def test_latest_run_id_reads_the_newest_run(tmp_path: Path):
         encoding="utf-8",
     )
     assert journal.latest_run_id(path) == "second-light"
+
+
+def test_scan_matches_opt_in_and_overnight_launchers(monkeypatch: pytest.MonkeyPatch):
+    """Phase F entrypoints and the overnight launcher count as trainers.
+
+    The 2026-12-09 overnight run exposed this: a trainer launched via
+    ``scripts/train_engine.py`` or the launch_night.py runbook read as dead
+    on the metrics feed because the scan only knew ``scripts/train.py``.
+    """
+    monkeypatch.setattr(trainer, "_cmdlines", lambda: [
+        "python scripts/train_engine.py --engine-v2 --launch --profile night-v2",
+    ])
+    assert trainer._scan_processes(None) is True
+
+    monkeypatch.setattr(trainer, "_cmdlines", lambda: [
+        r'"C:\Users\lance\AppData\Roaming\uv\python\python.exe" D:\temp\opencode\launch_night.py',
+    ])
+    assert trainer._scan_processes(None) is True
+
+    monkeypatch.setattr(trainer, "_cmdlines", lambda: [
+        "python -m uvicorn server.main:app", "python some_other_job.py",
+    ])
+    assert trainer._scan_processes(None) is False
