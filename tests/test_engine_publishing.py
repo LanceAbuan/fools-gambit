@@ -1,0 +1,161 @@
+"""Champion manifest publication (plan §9 step 1): bundle, channel, monotonicity.
+
+CPU-only and stdlib-only: checkpoints are plain bytes; torch is never imported.
+The interop assertions deliberately cross the trainer/server boundary by
+resolving published bundles through ``server.model_registry`` — the real
+acceptance for §9 step 1 is "trainer-published artifacts are server-servable".
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import pytest
+
+from server import model_registry
+from training.engine import publishing
+
+PAYLOAD_V1 = b"checkpoint-bytes-v1"
+PAYLOAD_V2 = b"checkpoint-bytes-v2"
+
+MODEL_CONFIG = {"dim": 32, "depth": 4}
+
+
+def _publish(root: Path, tmp: Path, *, payload: bytes = PAYLOAD_V1, generation: int | None = 7):
+    """Write a fake checkpoint to disk and publish it; returns the model id."""
+    ckpt = tmp / "runs" / "scratch" / "checkpoints" / "tiny-0007.pt"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_bytes(payload)
+    return publishing.publish_champion_manifest(
+        root,
+        ckpt,
+        tag="tiny-0007",
+        elo=912.5,
+        regime="scratch",
+        run_id="run-abc",
+        model_config=MODEL_CONFIG,
+        glicko={"r": 912.5, "rd": 55.0},
+        generation=generation,
+    )
+
+
+def test_publish_writes_immutable_bundle_and_channel(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    model_id = _publish(root, tmp_path)
+
+    bundle = root / "artifacts" / model_id
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["kind"] == "model"
+    assert manifest["metadata"]["tag"] == "tiny-0007"
+    assert manifest["metadata"]["elo"] == pytest.approx(912.5)
+    assert manifest["metadata"]["regime"] == "scratch"
+    assert manifest["metadata"]["run_id"] == "run-abc"
+    assert manifest["metadata"]["generation"] == 7
+    assert manifest["metadata"]["model_config"] == MODEL_CONFIG
+    assert manifest["metadata"]["checkpoint_file"] == "model.pt"
+    assert manifest["files"]["model.pt"]["size"] == len(PAYLOAD_V1)
+    assert (bundle / "model.pt").read_bytes() == PAYLOAD_V1
+
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["schema_version"] == 1
+    assert channel["model_id"] == model_id
+    assert channel["generation"] == 7
+    assert channel["tag"] == "tiny-0007"
+    assert channel["manifest_sha256"] == model_id
+    assert channel["promoted_at"] > 0
+
+
+def test_published_artifact_is_server_servable(tmp_path: Path):
+    """The §9 step 1 acceptance: what the trainer publishes, the server serves."""
+    root = tmp_path / "artifacts"
+    model_id = _publish(root, tmp_path)
+
+    ref = model_registry.resolve_manifest_model(root, channel="champion", verify=True)
+    assert ref is not None and ref.is_manifest
+    assert ref.model_id == model_id
+    assert ref.tag == "tiny-0007"
+    assert ref.generation == 7
+
+    pinned = model_registry.resolve_model_by_id(
+        model_id, root, tmp_path / "runs", repo_root=tmp_path
+    )
+    assert pinned is not None and pinned.model_id == model_id
+
+
+def test_republish_identical_content_deduplicates(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    first = _publish(root, tmp_path, generation=7)
+    second = _publish(root, tmp_path, generation=7)  # byte-identical manifest content
+
+    assert first == second  # content-addressed identity
+    bundles = [p for p in (root / "artifacts").iterdir() if p.is_dir()]
+    assert len(bundles) == 1
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["generation"] == 7
+
+
+def test_new_generation_publishes_new_artifact(tmp_path: Path):
+    """The checkpoint bytes plus the generation are the manifest content: a new
+    generation is a new immutable artifact, and the channel follows it."""
+    root = tmp_path / "artifacts"
+    first = _publish(root, tmp_path, generation=7)
+    second = _publish(root, tmp_path, generation=8)
+
+    assert first != second
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["generation"] == 8
+    assert channel["model_id"] == second
+
+
+def test_channel_is_monotonic_in_generation(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    _publish(root, tmp_path, generation=9)
+    _publish(root, tmp_path, payload=PAYLOAD_V2, generation=3)  # older generation
+
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["generation"] == 9  # older publish did not regress the channel
+    ref = model_registry.resolve_manifest_model(root)
+    assert ref is not None
+    assert (ref.bundle_dir / "model.pt").read_bytes() == PAYLOAD_V1
+
+
+def test_equal_generation_with_new_content_advances(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    _publish(root, tmp_path, payload=PAYLOAD_V1, generation=7)
+    new_id = _publish(root, tmp_path, payload=PAYLOAD_V2, generation=7)
+
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["model_id"] == new_id
+
+
+def test_best_effort_never_raises(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_bytes(b"")  # unwritable "root": a file, not a directory
+    ckpt = tmp_path / "c.pt"
+    ckpt.write_bytes(PAYLOAD_V1)
+
+    with caplog.at_level(logging.WARNING, logger="training.engine.publishing"):
+        result = publishing.publish_champion_manifest_best_effort(
+            blocker,
+            ckpt,
+            tag="t",
+            elo=800.0,
+            regime="scratch",
+            run_id="r",
+            model_config=MODEL_CONFIG,
+        )
+    assert result is None
+    assert "manifest publication failed" in caplog.text
+
+
+def test_default_root_and_channel_match_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FSG_ARTIFACTS", str(tmp_path / "custom"))
+    monkeypatch.setenv("FSG_ARTIFACT_CHANNEL", "candidate")
+    assert publishing.default_artifacts_root() == tmp_path / "custom"
+    assert publishing.default_channel() == "candidate"
+
+    monkeypatch.delenv("FSG_ARTIFACTS")
+    monkeypatch.delenv("FSG_ARTIFACT_CHANNEL")
+    assert publishing.default_artifacts_root().name == "artifacts"
+    assert publishing.default_channel() == "champion"

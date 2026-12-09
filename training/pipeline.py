@@ -1649,7 +1649,8 @@ def run_training(
             # observed corruption).
             assert champion_ckpt_path is not None, "champion resolved without its checkpoint path"
             _save_champion(champion_file, champion_model, champion_tag or tag, champion_elo,
-                           resolved_run_id, champion_ckpt_path, champion_glicko)
+                           resolved_run_id, champion_ckpt_path, champion_glicko,
+                           generation=iteration)
             ledger_rows = ledger.read()
             elo_map = recompute_elos(ledger_rows, profile.ladder.base_elo, profile.ladder.k_factor)
             glicko_map = recompute_glickos(ledger_rows)
@@ -1844,6 +1845,7 @@ def _save_champion(
     run_id: str,
     checkpoint_path: Path,
     glicko: GlickoRating | None = None,
+    generation: int | None = None,
 ) -> None:
     """champion.json is a POINTER to the champion checkpoint (.pt holds weights).
 
@@ -1881,3 +1883,29 @@ def _save_champion(
     # Same atomic protocol as checkpoints: a torn champion.json must never
     # replace the last valid pointer (and its Elo lineage) on disk.
     _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))
+
+    # Plan §9 step 1 (additive): also publish the same checkpoint as an
+    # immutable, verified manifest bundle + channel pointer. Today's files
+    # remain authoritative; manifest serving is preferred once present.
+    # Best-effort: a manifest failure must never break the training run.
+    try:
+        from training.engine.publishing import (
+            default_artifacts_root,
+            default_channel,
+            publish_champion_manifest_best_effort,
+        )
+
+        publish_champion_manifest_best_effort(
+            default_artifacts_root(),
+            resolved,
+            tag=tag,
+            elo=elo,
+            regime=champion_file.parent.name,
+            run_id=run_id,
+            model_config=model.config.to_dict(),
+            glicko=glicko.to_dict() if glicko is not None else None,
+            generation=generation,
+            channel=default_channel(),
+        )
+    except Exception:  # pragma: no cover - defensive: publication is optional
+        log.warning("champion manifest publication skipped (non-fatal)", exc_info=True)

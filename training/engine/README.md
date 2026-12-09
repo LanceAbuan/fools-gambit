@@ -14,6 +14,7 @@ intentionally independent of the live pipeline, PyTorch, and GPU runtimes.
 | `measurement.py` | Immutable gate evidence, Glicko-2/SPRT math, pure promotion decisions |
 | `learner.py` | Replay/batch contracts, deterministic sampling, W/D/L targets, learner protocol |
 | `orchestrator.py` | Pure event-sourced run state machine, idempotent transitions, artifact bindings |
+| `publishing.py` | Best-effort champion manifest publication into the artifact store (plan §9 step 1) |
 
 ## Rules
 
