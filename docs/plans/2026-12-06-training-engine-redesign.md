@@ -680,6 +680,8 @@ as-written so the original reasoning remains auditable.
 | D | §4 Phase D: arena journal event assembly behind a pure builder (`training/gate_events.py`) | #279 | merged |
 | D | §4 Phase D: frozen eval-set path + caller-cached loading (`training/eval_scoring.py`) | #280 | merged |
 | D | §4 Phase D: confirmation-stage replay coverage (scripted screen/confirm through the real gate wiring) | #281 | merged |
+| E | §4 Phase E: shadow-mode run driver over recorded batch fixtures (`training/engine/shadow.py`) | #283 | merged |
+| E | §4 Phase E: trainer-side journal→shadow bridge + smoke-run parity (`training/shadow_parity.py`) | #284 | merged |
 
 ### Recorded deviation (accepted)
 
@@ -723,9 +725,6 @@ seeded stream, which would change draw sequences and resume trajectories,
 so the swap is only safe behind the opt-in gate (and needs its own RNG
 stream persisted in run state).
 
-Phases E (orchestrator shadow mode) and F (opt-in integration,
-owner-gated): not started.
-
 Phase D is **complete** (2026-12-09): the gate's two-stage promotion
 decision, the arena journal event assembly, and frozen eval-set scoring
 orchestration are extracted behind pure, parity-tested builders/functions
@@ -733,3 +732,13 @@ orchestration are extracted behind pure, parity-tested builders/functions
 screen+confirm — are replayable from recorded ledger rows (#281). Gate
 evidence now travels through named boundaries; the journal/metrics output
 is unchanged.
+
+Phase E is **complete** (2026-12-09): a shadow-mode driver replays recorded
+batch fixtures through the engine orchestrator state machine (#283), and
+the trainer-side bridge re-expresses a real smoke run's journal and
+checkpoints as a shadow fixture with parity on iteration count, game
+totals, and per-iteration artifact bindings (#284). Event streams and
+final state are deterministic under an injected clock; replay is
+idempotent. No live training.
+
+Phase F (opt-in integration, owner-gated): not started.
