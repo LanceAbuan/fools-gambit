@@ -344,6 +344,63 @@ def resolve_model(
     return resolve_legacy_model(runs_dir, repo_root=repo_root)
 
 
+def _all_bundle_dirs(root: Path) -> Iterator[Path]:
+    """Every directory under the store's bundle roots holding a manifest.json."""
+
+    bases = [root]
+    if root.name != "artifacts":
+        bases.append(root / "artifacts")
+    seen: set[Path] = set()
+    for base in bases:
+        for dirname in ("models", "artifacts"):
+            directory = base / dirname
+            if not directory.is_dir():
+                continue
+            for child in sorted(directory.iterdir()):
+                candidate = child / "manifest.json"
+                resolved = candidate.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                if candidate.is_file():
+                    yield child
+
+
+def resolve_manifest_models(
+    artifacts_dir: str | Path,
+    *,
+    channel: str = DEFAULT_CHANNEL,
+    verify: bool = False,
+) -> list[ModelRef]:
+    """Every servable model bundle in the store, newest manifest first.
+
+    Enumeration endpoint for listings (e.g. ``/api/checkpoints``): unlike
+    :func:`resolve_manifest_model` this does not follow the channel — it lists
+    all published history. Invalid or tampered bundles are skipped (or
+    rejected under ``verify=True``).
+    """
+
+    root = Path(artifacts_dir)
+    refs: list[ModelRef] = []
+    for bundle_dir in _all_bundle_dirs(root):
+        manifest = _load_manifest(bundle_dir)
+        if manifest is None or manifest.kind != MODEL_ARTIFACT_KIND:
+            continue
+        if verify:
+            try:
+                verify_bundle(manifest, bundle_dir)
+            except (OSError, ValueError):
+                continue
+        ref = _manifest_ref(manifest, bundle_dir, channel_mtime=manifest.created_at)
+        if ref is not None:
+            refs.append(ref)
+    refs.sort(
+        key=lambda ref: ref.manifest.created_at if ref.manifest is not None else 0.0,
+        reverse=True,
+    )
+    return refs
+
+
 def resolve_model_by_id(
     model_id: str,
     artifacts_dir: str | Path,

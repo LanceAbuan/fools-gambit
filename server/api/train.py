@@ -1,10 +1,12 @@
 """Training telemetry + admin-gated training controls — §14.0 pinned contract.
 
-Metrics/checkpoints read from files the WP-C pipeline writes (`data/metrics.json`,
-`data/checkpoints/*.pt`); per-regime Elo is replayed from the trainer's own
-arena ledger (`data/arena.jsonl`, :mod:`server.arena`) so it agrees with the
-trainer by construction. Control endpoints stay 503 until the training
-service attaches. ADMIN_TOKEN guards destructive calls.
+Metrics read from files the WP-C pipeline writes (`data/metrics.json`);
+per-regime Elo is replayed from the trainer's own arena ledger
+(`data/arena.jsonl`, :mod:`server.arena`) so it agrees with the trainer by
+construction. ``/api/checkpoints`` is registry-backed (plan §9 step 3): it
+lists published manifest bundles plus legacy champion pointers. Control
+endpoints stay 503 until the training service attaches. ADMIN_TOKEN guards
+destructive calls.
 """
 from __future__ import annotations
 
@@ -16,6 +18,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import arena, config, journal, trainer
+from ..model_registry import (
+    resolve_legacy_models,
+    resolve_manifest_model,
+    resolve_manifest_models,
+)
 from .auth import require_admin
 
 router = APIRouter()
@@ -136,10 +143,57 @@ def metrics_snapshot() -> dict[str, Any]:
     return snapshot
 
 
-def _checkpoints() -> list[str]:
-    if not config.CHECKPOINTS_DIR.is_dir():
-        return []
-    return sorted(p.name for p in config.CHECKPOINTS_DIR.glob("*.pt"))
+def _checkpoints() -> list[dict[str, Any]]:
+    """Registry-backed checkpoint listing (plan §9 step 3).
+
+    The pipeline writes ``runs/<regime>/<run>/checkpoints`` and (since manifest
+    publication) content-addressed bundles — the legacy ``data/checkpoints``
+    directory is structurally empty. This lists every servable model known to
+    the registry: published manifest bundles plus legacy champion pointers,
+    newest first, with the channel heads flagged.
+    """
+
+    entries: dict[str, dict[str, Any]] = {}
+
+    manifest_refs = resolve_manifest_models(config.ARTIFACTS_DIR, channel=config.ARTIFACT_CHANNEL)
+    channel_ref = resolve_manifest_model(
+        config.ARTIFACTS_DIR, channel=config.ARTIFACT_CHANNEL
+    )
+    for ref in manifest_refs:
+        entries[ref.model_id] = {
+            "model_id": ref.model_id,
+            "name": ref.tag,
+            "tag": ref.tag,
+            "source": ref.source,
+            "elo": ref.elo,
+            "regime": ref.regime,
+            "generation": ref.generation,
+            "checkpoint": str(ref.checkpoint_path),
+            "updated_at": ref.manifest.created_at if ref.manifest is not None else ref.mtime,
+            "is_channel_head": channel_ref is not None and ref.model_id == channel_ref.model_id,
+        }
+
+    legacy_refs = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+    legacy_head = legacy_refs[0] if legacy_refs else None
+    for ref in legacy_refs:
+        entries.setdefault(
+            ref.model_id,
+            {
+                "model_id": ref.model_id,
+                "name": ref.tag,
+                "tag": ref.tag,
+                "source": ref.source,
+                "elo": ref.elo,
+                "regime": ref.regime,
+                "generation": ref.generation,
+                "checkpoint": str(ref.checkpoint_path),
+                "updated_at": ref.mtime,
+                "is_channel_head": legacy_head is not None
+                and ref.model_id == legacy_head.model_id,
+            },
+        )
+
+    return sorted(entries.values(), key=lambda entry: entry["updated_at"], reverse=True)
 
 
 @router.get("/metrics")
@@ -148,7 +202,7 @@ def metrics() -> dict[str, Any]:
 
 
 @router.get("/checkpoints")
-def checkpoints() -> dict[str, list[str]]:
+def checkpoints() -> dict[str, list[dict[str, Any]]]:
     return {"checkpoints": _checkpoints()}
 
 
