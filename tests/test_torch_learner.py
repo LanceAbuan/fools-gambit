@@ -1,9 +1,9 @@
-"""Bit-exact parity: TorchLearner vs. the pipeline's inline optimize step.
+﻿"""Bit-exact parity: TorchLearner vs. the pipeline's inline optimize step.
 
 The reference implementation in this file is copied verbatim from
 ``training/pipeline.py`` lines ~1160-1192 (the run_training optimize loop):
 same op order, same formulas. The learner must produce identical losses and
-identical parameter updates on identical inputs — that is the Phase C
+identical parameter updates on identical inputs â€” that is the Phase C
 extraction contract.
 
 CPU-only: tiny GambitNet (MODEL_TINY), no CUDA, no training runs.
@@ -179,7 +179,7 @@ def test_torch_learner_state_dict_round_trip():
     assert all(math.isfinite(v) for v in metrics.values())
     learner_second.load_state_dict(learner_first.state_dict())
 
-    # Same restored state + same batch ⇒ identical next-step metrics.
+    # Same restored state + same batch â‡’ identical next-step metrics.
     metrics_again = learner_first.train_step(batch)
     metrics_restored = learner_second.train_step(batch)
     assert metrics_restored == pytest.approx(metrics_again, abs=0.0)
@@ -237,3 +237,70 @@ def implements_protocol_ok(learner: TorchLearner) -> bool:
     from training.engine.learner import Learner as Protocol
 
     return isinstance(learner, Protocol)
+
+def test_learner_batch_keeps_tensor_rows_from_legacy_sample():
+    rows = 8
+    tensors = torch.rand(rows, 3, 4, 4)
+    policies = torch.rand(rows, 16)
+    values = torch.rand(rows)
+    masks = torch.ones(rows)
+    batch = replay_batch_from_legacy(tensors, policies, values, masks)
+    assert all(isinstance(policy, torch.Tensor) for policy in batch.policies)
+    assert batch.policies[0].shape == (16,)
+    assert batch.indices == tuple(range(rows))
+
+    custom = replay_batch_from_legacy(tensors, policies, values, masks, indices=[7, 3, 1, 9, 0, 2, 4, 5])
+    assert custom.indices == (7, 3, 1, 9, 0, 2, 4, 5)
+
+def test_scalar_value_head_does_not_broadcast_against_unsqueezed_prediction():
+    class UnsqueezedValueNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.policy_head = torch.nn.Linear(2, 4)
+            self.value_head = torch.nn.Linear(2, 1)
+
+        def forward(self, x):
+            return self.policy_head(x), self.value_head(x)
+
+    model = UnsqueezedValueNet()
+    with torch.no_grad():
+        model.value_head.weight.zero_()
+        model.value_head.bias.copy_(torch.tensor([2.0]))
+    learner = TorchLearner(
+        model, optim.SGD(model.parameters(), lr=0.0), value_head="scalar"
+    )
+    batch = ReplayBatch(
+        states=tuple(torch.zeros(2) for _ in range(3)),
+        policies=tuple(torch.full((4,), 0.25) for _ in range(3)),
+        values=(2.0, 2.0, 2.0),
+        policy_masks=(1.0, 1.0, 1.0),
+        indices=(0, 1, 2),
+    )
+    metrics = learner.train_step(batch)
+    # (B,1) preds vs (B,) targets must be per-row MSE (0.0), not the
+    # (B,B) broadcast matrix (which returned 1.333 with nonzero gradient).
+    assert metrics["value_loss"] == pytest.approx(0.0, abs=1e-7)
+
+
+def test_state_dict_round_trips_ema_shadow():
+    from training.ema import EmaWeights
+
+    model_a = GambitNet(TINY_WDL)
+    model_b = GambitNet(TINY_WDL)
+    ema_a = EmaWeights(model_a, decay=0.9)
+    ema_b = EmaWeights(model_b, decay=0.9)
+    learner_a = TorchLearner(model_a, optim.Adam(model_a.parameters()), ema=ema_a)
+    learner_b = TorchLearner(model_b, optim.Adam(model_b.parameters()), ema=ema_b)
+
+    with torch.no_grad():
+        for param in model_a.parameters():
+            param.add_(1.0)
+    ema_a.update(model_a)
+
+    state = learner_a.state_dict()
+    assert "ema" in state
+    learner_b.load_state_dict(state)
+    for shadow_a, shadow_b in zip(
+        ema_a.state_dict().values(), ema_b.state_dict().values(), strict=True
+    ):
+        assert torch.equal(shadow_a, shadow_b)

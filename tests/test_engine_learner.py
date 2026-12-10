@@ -190,3 +190,18 @@ def test_learner_protocol_accepts_a_minimal_cpu_implementation():
     restored = _ToyLearner()
     restored.load_state_dict(learner.state_dict())
     assert restored.seen == [(0,)]
+def test_replay_batch_preserves_tensor_policy_rows():
+    torch = pytest.importorskip("torch")
+    rows = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    batch = ReplayBatch(
+        states=("a", "b", "c"),
+        policies=tuple(rows.unbind(0)),
+        values=(0.0, 0.0, 0.0),
+        policy_masks=(1.0, 1.0, 1.0),
+        indices=(0, 1, 2),
+    )
+    # Rows must stay tensor views: re-tupling them materialized one 0-d
+    # tensor per action (2.4M per optimize step at B=512, A=4672).
+    assert all(isinstance(policy, torch.Tensor) for policy in batch.policies)
+    assert batch.policies[1].shape == (4,)
+    assert torch.equal(batch.policies[1], rows[1])
