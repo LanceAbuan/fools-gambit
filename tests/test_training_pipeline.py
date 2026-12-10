@@ -576,3 +576,41 @@ def test_iteration_cadence_gate_does_not_crash(tmp_path):
     assert summary.iterations_completed == profile.iterations
     assert summary.checkpoints, "gate checkpoint recorded"
     assert summary.arena_games > 0, "gate arena ran"
+
+
+def test_ema_eval_copy_is_built_lazily(tmp_path, monkeypatch):
+    """The EMA deepcopy/apply must only run when an iteration uses it."""
+    from dataclasses import replace
+
+    from training.ema import EmaWeights
+
+    calls = {"apply_to": 0}
+    original = EmaWeights.apply_to
+
+    def counting_apply(self, target):
+        calls["apply_to"] += 1
+        return original(self, target)
+
+    monkeypatch.setattr(EmaWeights, "apply_to", counting_apply)
+    profile = replace(
+        SMOKE_PROFILE,
+        ema_decay=0.9,
+        ema_min_iteration=0,
+        snapshot_every_iteration=False,
+        checkpoint_every_iterations=0,
+        ladder=replace(
+            SMOKE_PROFILE.ladder,
+            markers_minutes=(10_000.0,),
+            repeat_every_minutes=10_000.0,
+        ),
+    )
+    run_training(
+        profile,
+        run_id="lazy-ema",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+    )
+
+    # Only the final iteration takes the snapshot/gate path; earlier
+    # iterations have no checkpoint/export/gate to consume the copy.
+    assert calls["apply_to"] == 1
