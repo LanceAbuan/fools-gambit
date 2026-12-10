@@ -80,6 +80,10 @@ class _Spec:
     _bool_fields: ClassVar[tuple[str, ...]] = ()
     _enum_fields: ClassVar[dict[str, frozenset[str]]] = {}
     _pattern_fields: ClassVar[dict[str, re.Pattern[str]]] = {}
+    # name -> (low, high, low_inclusive, high_inclusive); None = unbounded
+    _range_fields: ClassVar[
+        dict[str, tuple[float | None, float | None, bool, bool]]
+    ] = {}
 
     def __post_init__(self) -> None:
         owner = type(self).__name__
@@ -90,6 +94,22 @@ class _Spec:
             _positive_int(owner, name, getattr(self, name), allow_zero=True)
         for name in self._finite_float_fields:
             object.__setattr__(self, name, _finite_float(owner, name, getattr(self, name)))
+        for name, (low, high, low_ok, high_ok) in self._range_fields.items():
+            value = getattr(self, name)
+            below = low is not None and (
+                value < low if low_ok else value <= low
+            )
+            above = high is not None and (
+                value > high if high_ok else value >= high
+            )
+            if below or above:
+                low_text = "-inf" if low is None else str(low)
+                high_text = "inf" if high is None else str(high)
+                left = "[" if low_ok else "("
+                right = "]" if high_ok else ")"
+                raise SpecValidationError(
+                    f"{owner}.{name} must be in {left}{low_text}, {high_text}{right}"
+                )
         for name in self._bool_fields:
             if not isinstance(getattr(self, name), bool):
                 raise SpecValidationError(f"{owner}.{name} must be a boolean")
@@ -187,6 +207,16 @@ class SearchSpec(_Spec):
     _enum_fields: ClassVar[dict[str, frozenset[str]]] = {
         "search_kind": frozenset({"puct", "gumbel"}),
     }
+    _range_fields: ClassVar[
+        dict[str, tuple[float | None, float | None, bool, bool]]
+    ] = {
+        "cpuct": (0.0, None, True, True),
+        "dirichlet_alpha": (0.0, None, False, True),
+        "dirichlet_epsilon": (0.0, 1.0, True, True),
+        "gumbel_c_visit": (0.0, None, False, True),
+        "gumbel_c_scale": (0.0, None, False, True),
+        "temperature": (0.0, None, True, True),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +240,11 @@ class DataSpec(_Spec):
     _enum_fields: ClassVar[dict[str, frozenset[str]]] = {
         "sampling": frozenset({"uniform", "recency"}),
     }
+    _range_fields: ClassVar[
+        dict[str, tuple[float | None, float | None, bool, bool]]
+    ] = {
+        "validation_fraction": (0.0, 1.0, True, True),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +267,12 @@ class GateSpec(_Spec):
         "metric": frozenset({"win_rate", "score_rate"}),
         "decision_rule": frozenset({"threshold", "sprt"}),
     }
+    _range_fields: ClassVar[
+        dict[str, tuple[float | None, float | None, bool, bool]]
+    ] = {
+        "promotion_threshold": (0.0, 1.0, True, True),
+        "confidence": (0.0, 1.0, False, False),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +292,14 @@ class RunSpec(_Spec):
         "mode": frozenset({"train", "selfplay", "evaluate"}),
     }
     _pattern_fields: ClassVar[dict[str, re.Pattern[str]]] = {"name": _RUN_NAME}
+    _range_fields: ClassVar[
+        dict[str, tuple[float | None, float | None, bool, bool]]
+    ] = {
+        # Keeps seed canonical-JSON friendly: Python 3.13 caps int<->str
+        # conversion at 4300 digits, and an unbounded seed (e.g. 10**5000)
+        # constructed fine but made content_hash raise.
+        "seed": (0, 2**4096 - 1, True, True),
+    }
 
     def __post_init__(self) -> None:
         super().__post_init__()
