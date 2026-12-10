@@ -154,3 +154,10 @@ def test_manifest_is_deeply_immutable(tmp_path):
     # to_dict still returns plain JSON-native copies.
     assert manifest.to_dict()["metadata"]["nested"]["values"] == [1, 2]
     assert store.verify(manifest) is True
+
+
+def test_parent_id_must_be_an_artifact_id():
+    manifest = ArtifactManifest(kind="model", parent_id="a" * 64)
+    assert manifest.parent_id == "a" * 64
+    with pytest.raises(ArtifactError, match="parent_id"):
+        ArtifactManifest(kind="model", parent_id="not-an-artifact-id")
