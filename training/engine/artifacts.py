@@ -38,6 +38,51 @@ def _require(condition: bool, message: str) -> None:
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
+
+class _FrozenDict(dict):
+    """A dict that refuses mutation (keeps ``isinstance(x, dict)``).
+
+    Manifests are frozen dataclasses, but ``files``/``metadata`` were
+    plain dicts, so callers could mutate a manifest into an internally
+    invalid artifact_id/content_hash pair. A dict subclass blocks writes
+    while staying compatible with consumers that require real dicts
+    (JSON serialization, ``isinstance(..., dict)``).
+    """
+
+    def _immutable(self, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("manifest data is immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    __ior__ = _immutable
+    clear = _immutable
+    pop = _immutable
+    popitem = _immutable
+    setdefault = _immutable
+    update = _immutable
+
+
+def _freeze_json(value: Any) -> Any:
+    """Deeply freeze JSON-native data (dicts/lists become read-only)."""
+
+    if isinstance(value, Mapping):
+        return _FrozenDict(
+            {key: _freeze_json(item) for key, item in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: Any) -> Any:
+    """Inverse of :func:`_freeze_json` for JSON serialization/copies."""
+
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    return value
+
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -105,17 +150,24 @@ class ArtifactManifest:
         stamp = (clock or time.time)() if created_at is None else created_at
         _require(isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
                  and math.isfinite(stamp), "created_at must be a finite number")
+        # Deep-freeze: `files`/`metadata` are read-only mappings (nested
+        # lists become tuples) so callers cannot mutate a manifest into an
+        # internally invalid artifact_id/content_hash pair.
         self.__dict__.update(schema_version=schema_version, kind=kind, created_at=float(stamp),
-                             files=normalized_files, metadata=normalized_metadata, parent_id=parent_id)
+                             files=_freeze_json(normalized_files),
+                             metadata=_freeze_json(normalized_metadata),
+                             parent_id=parent_id)
         object.__setattr__(self, "artifact_id", artifact_id or self.content_hash())
     def content_hash(self) -> str:
         fields = ("schema_version", "kind", "files", "metadata", "parent_id")
-        payload = _canonical_json({name: getattr(self, name) for name in fields}).encode()
+        payload = _canonical_json(
+            _thaw_json({name: getattr(self, name) for name in fields})
+        ).encode()
         return hashlib.sha256(payload).hexdigest()
     def to_dict(self) -> dict[str, Any]:
         return {"schema_version": self.schema_version, "artifact_id": self.artifact_id, "kind": self.kind,
-                "created_at": self.created_at, "files": json.loads(_canonical_json(self.files)),
-                "metadata": json.loads(_canonical_json(self.metadata)), "parent_id": self.parent_id}
+                "created_at": self.created_at, "files": _thaw_json(self.files),
+                "metadata": _thaw_json(self.metadata), "parent_id": self.parent_id}
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArtifactManifest:
         _require(isinstance(data, Mapping), "manifest must be a mapping")
