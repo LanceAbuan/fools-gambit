@@ -265,6 +265,7 @@ def test_state_restores_arena_totals_and_ladder_clock(tmp_path):
         profile=tiny_profile(),
         arena_games_total=9,
         last_snapshot_minute=15.0,
+        elapsed_minutes=42.0,
     )
 
     state = load_latest_run_state(paths)
@@ -278,3 +279,4 @@ def test_state_restores_arena_totals_and_ladder_clock(tmp_path):
     )
     assert restored.arena_games_total == 9
     assert restored.last_snapshot_minute == 15.0
+    assert restored.elapsed_minutes == 42.0

@@ -86,6 +86,8 @@ class RunState:
     # ladder markers (extra gates) or postponed them.
     arena_games_total: int = 0
     last_snapshot_minute: float = 0.0
+    # Cumulative run minutes across resumes (hybrid distill/ladder clocks).
+    elapsed_minutes: float = 0.0
 
 
 def profile_signature(profile: object) -> dict[str, object]:
@@ -324,6 +326,7 @@ def save_run_state(
     replay_backend: str = "legacy",
     arena_games_total: int = 0,
     last_snapshot_minute: float = 0.0,
+    elapsed_minutes: float = 0.0,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -386,6 +389,7 @@ def save_run_state(
         "replay_backend": replay_backend,
         "arena_games_total": int(arena_games_total),
         "last_snapshot_minute": float(last_snapshot_minute),
+        "elapsed_minutes": float(elapsed_minutes),
         "regime": paths.regime,
         "run_id": paths.run_id,
         "ts": time.time(),
@@ -511,6 +515,7 @@ def restore_run_state(
         ema_state=state.get("ema_state") if isinstance(state.get("ema_state"), dict) else None,
         arena_games_total=int(state.get("arena_games_total", 0) or 0),
         last_snapshot_minute=float(state.get("last_snapshot_minute", 0.0) or 0.0),
+        elapsed_minutes=float(state.get("elapsed_minutes", 0.0) or 0.0),
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",
