@@ -77,6 +77,28 @@ test('watch renders run-scoped boards, lobby, finishes, and deduped journal', as
   await expect(page.getByText('dedupe-marker')).toHaveCount(1);
 });
 
+test('watch live-board squares stay uniform across empty and occupied ranks', async ({ page }) => {
+  await installFakeSocket(page);
+  await page.goto('/watch');
+
+  const firstBoard = page.locator('.compact-board').first();
+  const squares = firstBoard.locator('.compact-board__square');
+  await expect(squares).toHaveCount(64);
+  await expect(firstBoard).toBeVisible();
+
+  const boxes = await squares.evaluateAll((nodes) => nodes.map((node) => {
+    const rect = node.getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  }));
+  const uniform = (values: number[]) => {
+    const first = values[0] ?? 0;
+    return values.every((value) => Math.abs(value - first) <= 0.02);
+  };
+
+  expect(uniform(boxes.map((box) => box.width))).toBe(true);
+  expect(uniform(boxes.map((box) => box.height))).toBe(true);
+});
+
 test('training renders REST metrics, checkpoints, arena, and journal', async ({ page }) => {
   await installFakeSocket(page);
   await mockTrainingApi(page);
