@@ -1,4 +1,4 @@
-"""Contract tests for the CPU-only engine specification schemas."""
+﻿"""Contract tests for the CPU-only engine specification schemas."""
 
 import importlib.util
 import json
@@ -268,3 +268,36 @@ def test_to_dict_returns_an_independent_nested_copy():
     assert run.model.filters == 32
     assert run.search.num_simulations == 64
     assert RunSpec().to_dict()["model"]["filters"] == 32
+
+@pytest.mark.parametrize(
+    ("factory", "field", "value"),
+    [
+        (SearchSpec, "dirichlet_alpha", 0.0),
+        (SearchSpec, "dirichlet_alpha", -1.0),
+        (SearchSpec, "dirichlet_epsilon", -0.1),
+        (SearchSpec, "dirichlet_epsilon", 1.5),
+        (SearchSpec, "temperature", -1.0),
+        (SearchSpec, "cpuct", -0.5),
+        (SearchSpec, "gumbel_c_visit", 0.0),
+        (SearchSpec, "gumbel_c_scale", 0.0),
+        (DataSpec, "validation_fraction", -0.1),
+        (DataSpec, "validation_fraction", 1.5),
+        (GateSpec, "confidence", 0.0),
+        (GateSpec, "confidence", 1.0),
+        (GateSpec, "promotion_threshold", 1.5),
+        (RunSpec, "seed", 2**4096),
+    ],
+)
+def test_spec_ranges_reject_out_of_domain_values(factory, field, value):
+    with pytest.raises(SpecValidationError):
+        factory(**{field: value})
+
+
+def test_spec_ranges_accept_boundary_values():
+    SearchSpec(dirichlet_epsilon=0.0)
+    SearchSpec(dirichlet_epsilon=1.0)
+    SearchSpec(temperature=0.0)
+    DataSpec(validation_fraction=0.0)
+    DataSpec(validation_fraction=1.0)
+    GateSpec(confidence=0.5)
+    RunSpec(seed=2**4096 - 1)
