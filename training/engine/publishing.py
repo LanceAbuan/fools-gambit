@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from training.durability import fsync_directory
+
 from .artifacts import ArtifactManifest, ArtifactStore
 
 log = logging.getLogger(__name__)
@@ -111,6 +113,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
+        fsync_directory(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
