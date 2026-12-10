@@ -78,9 +78,16 @@ def _channel_payload(
 
 def _read_channel_payload(path: Path) -> dict[str, Any] | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except OSError:
         return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        # ArtifactStore.publish writes a bare artifact id; treat it as a
+        # minimal channel document so both writers share one reader.
+        stripped = text.strip()
+        return {"model_id": stripped} if stripped else None
     return payload if isinstance(payload, dict) else None
 
 

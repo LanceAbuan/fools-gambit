@@ -191,3 +191,24 @@ def test_older_same_run_publish_is_refused(tmp_path: Path):
     assert _publish(root, tmp_path, payload=PAYLOAD_V2, generation=3) is None
     channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
     assert channel["generation"] == 9
+
+
+def test_store_resolve_reads_trainer_json_channel(tmp_path: Path):
+    from training.engine.artifacts import ArtifactStore
+
+    root = tmp_path / "artifacts"
+    model_id = _publish(root, tmp_path, generation=3)
+
+    store = ArtifactStore(root)
+    assert store.resolve("champion").artifact_id == model_id
+
+
+def test_store_bare_channel_round_trip(tmp_path: Path):
+    from training.engine.artifacts import ArtifactStore
+
+    root = tmp_path / "artifacts"
+    store = ArtifactStore(root)
+    manifest = store.write({"model.pt": b"x"}, kind="model", metadata={"run_id": "r"})
+    store.publish("latest", manifest)
+
+    assert store.resolve("latest").artifact_id == manifest.artifact_id

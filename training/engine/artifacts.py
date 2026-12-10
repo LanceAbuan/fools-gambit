@@ -210,7 +210,22 @@ class ArtifactStore:
         path = self.channel_path(channel)
         if not path.is_file():
             raise FileNotFoundError(f"channel {channel!r} is not published")
-        return self.read_manifest(path.read_text(encoding="utf-8").strip())
+        text = path.read_text(encoding="utf-8").strip()
+        artifact_id = text
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            # Trainer-published channel documents carry the id in
+            # ``model_id``; store-published channels are bare ids.
+            model_id = payload.get("model_id")
+            _require(
+                isinstance(model_id, str),
+                f"channel {channel!r} has no model_id",
+            )
+            artifact_id = model_id
+        return self.read_manifest(artifact_id)
     def verify(self, manifest: ArtifactManifest) -> bool:
         _require(isinstance(manifest, ArtifactManifest), "manifest must be an ArtifactManifest")
         _require(manifest.artifact_id == manifest.content_hash(),
