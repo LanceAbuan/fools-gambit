@@ -825,6 +825,8 @@ def run_training(
     champion_glicko: GlickoRating | None = None
 
     # --- FS-5 resume: exact rebuild from persisted state -------------------
+    arena_games_total = 0
+    last_snapshot_minute = 0.0
     state = load_latest_run_state(paths) if is_resume else None
     if state is not None:
         saved_backend = state.get("replay_backend")
@@ -848,6 +850,8 @@ def run_training(
         iteration_start = restored.iterations_completed
         champion_tag = restored.champion_tag
         champion_elo = restored.champion_elo
+        arena_games_total = restored.arena_games_total
+        last_snapshot_minute = restored.last_snapshot_minute
         if restored.champion_glicko is not None:
             champion_glicko = GlickoRating.from_dict(restored.champion_glicko)
             log.info(
@@ -988,9 +992,7 @@ def run_training(
             )
 
     _beat("starting", iteration=iteration_start)
-    last_snapshot_minute = 0.0
     last_iteration_lr = -1.0  # WP-A: forces the first iteration's LR log line
-    arena_games_total = 0
     last_loss: float | None = None
     last_policy_loss: float | None = None
     last_value_loss: float | None = None
@@ -1531,6 +1533,8 @@ def run_training(
                             buffer.rng_state() if replay_backend == "engine" else None
                         ),
                         replay_backend=replay_backend,
+                        arena_games_total=arena_games_total,
+                        last_snapshot_minute=last_snapshot_minute,
                     )
                     _moved, failed_claims = ack_spool_claims_status(
                         spool_dir, pending_claims
@@ -1849,6 +1853,8 @@ def run_training(
                     buffer.rng_state() if replay_backend == "engine" else None
                 ),
                 replay_backend=replay_backend,
+                arena_games_total=arena_games_total,
+                last_snapshot_minute=last_snapshot_minute,
             )
             _moved, failed_claims = ack_spool_claims_status(
                 spool_dir, pending_claims

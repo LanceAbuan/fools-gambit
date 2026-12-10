@@ -81,6 +81,11 @@ class RunState:
     # TRN-006: EMA shadow tensors paired with this exact model/optimizer state.
     # None on state files written before EMA pairing (or when EMA is disabled).
     ema_state: dict[str, torch.Tensor] | None = None
+    # Lifetime arena games and ladder marker clock. Both were session-local
+    # before, so resume under-reported arena totals and re-fired wall-clock
+    # ladder markers (extra gates) or postponed them.
+    arena_games_total: int = 0
+    last_snapshot_minute: float = 0.0
 
 
 def profile_signature(profile: object) -> dict[str, object]:
@@ -317,6 +322,8 @@ def save_run_state(
     spool_claims: list[str] | tuple[str, ...] | None = None,
     replay_rng_state: object | None = None,
     replay_backend: str = "legacy",
+    arena_games_total: int = 0,
+    last_snapshot_minute: float = 0.0,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -377,6 +384,8 @@ def save_run_state(
         # to silently drop an engine stream by restoring into the legacy
         # backend (or vice versa).
         "replay_backend": replay_backend,
+        "arena_games_total": int(arena_games_total),
+        "last_snapshot_minute": float(last_snapshot_minute),
         "regime": paths.regime,
         "run_id": paths.run_id,
         "ts": time.time(),
@@ -500,6 +509,8 @@ def restore_run_state(
         profile_signature=dict(state.get("profile_signature", {})),  # type: ignore[arg-type]
         champion_glicko=state.get("champion_glicko") if isinstance(state.get("champion_glicko"), dict) else None,
         ema_state=state.get("ema_state") if isinstance(state.get("ema_state"), dict) else None,
+        arena_games_total=int(state.get("arena_games_total", 0) or 0),
+        last_snapshot_minute=float(state.get("last_snapshot_minute", 0.0) or 0.0),
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",
