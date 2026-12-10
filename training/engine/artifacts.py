@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from training.durability import fsync_directory, fsync_file
+
 SCHEMA_VERSION = 1
 _MANIFEST_NAME = "manifest.json"
 _CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -142,6 +144,7 @@ class ArtifactStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, path)
+            fsync_directory(path.parent)
         finally:
             Path(tmp_name).unlink(missing_ok=True)
     def write(self, files: Mapping[str, bytes], *, kind: str, metadata: Mapping[str, Any] | None = None,
@@ -174,9 +177,12 @@ class ArtifactStore:
                 target = _safe_join(tmp_dir, name)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(payload)
+                fsync_file(target)
             self._write_text(tmp_dir / _MANIFEST_NAME, _canonical_json(manifest.to_dict()) + "\n")
+            fsync_directory(tmp_dir)
             try:
                 os.replace(tmp_dir, final_dir)
+                fsync_directory(self.artifacts_dir)
             except OSError:
                 if not final_dir.is_dir():
                     raise

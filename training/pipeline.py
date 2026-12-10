@@ -34,6 +34,7 @@ from typing import BinaryIO, Literal
 import numpy as np
 import torch
 
+from .durability import fsync_directory
 from .ema import EmaWeights
 from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .eval_scoring import load_cached_eval_set, resolve_eval_set_path
@@ -508,6 +509,7 @@ def _save_checkpoint(
             reloaded = GambitNet(config)
             reloaded.load_state_dict(data["model_state"])
         os.replace(tmp, resolved)
+        fsync_directory(resolved.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()

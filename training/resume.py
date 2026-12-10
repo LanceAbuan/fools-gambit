@@ -42,6 +42,7 @@ from typing import Any, Protocol
 import numpy as np
 import torch
 
+from .durability import fsync_directory
 from .regimes import REGIME_NAMES, RunPaths
 
 log = logging.getLogger(__name__)
@@ -399,6 +400,7 @@ def save_run_state(
         if bad_member is not None:
             raise OSError(f"corrupt state member {bad_member!r}")
         os.replace(tmp, target)
+        fsync_directory(target.parent)
     except BaseException:
         # Never unlink the previous valid state. The temp sibling is the only
         # artifact this failed save owns.
