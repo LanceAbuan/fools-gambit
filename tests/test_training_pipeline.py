@@ -1,4 +1,4 @@
-﻿"""End-to-end smoke: tiny profile produces checkpoint + ledger + metrics (<2 min CPU)."""
+"""End-to-end smoke: tiny profile produces checkpoint + ledger + metrics (<2 min CPU)."""
 import os
 import sys
 

@@ -1,4 +1,4 @@
-﻿"""WP-C training pipeline v2 â€” the self-play -> optimize -> gate loop.
+"""WP-C training pipeline v2 â€” the self-play -> optimize -> gate loop.
 
 Orchestrates (all CPU-safe; CUDA used when available):
   1. regime config + lineage (`runs/<regime>/<run-id>/`, Â§5.2)

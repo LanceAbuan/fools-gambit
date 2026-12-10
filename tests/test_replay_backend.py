@@ -1,4 +1,4 @@
-﻿"""Opt-in engine replay backend parity tests (Phase F, F-2).
+"""Opt-in engine replay backend parity tests (Phase F, F-2).
 
 The engine-backed buffer must present the legacy TrainingBuffer surface:
 add/len/clear, oldest-to-newest buffer view, adaptive sampling, 4-tuple

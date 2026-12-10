@@ -1,4 +1,4 @@
-﻿"""Bit-exact parity: TorchLearner vs. the pipeline's inline optimize step.
+"""Bit-exact parity: TorchLearner vs. the pipeline's inline optimize step.
 
 The reference implementation in this file is copied verbatim from
 ``training/pipeline.py`` lines ~1160-1192 (the run_training optimize loop):
