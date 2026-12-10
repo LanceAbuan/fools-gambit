@@ -825,6 +825,9 @@ def run_training(
     champion_glicko: GlickoRating | None = None
 
     # --- FS-5 resume: exact rebuild from persisted state -------------------
+    arena_games_total = 0
+    last_snapshot_minute = 0.0
+    elapsed_offset_minutes = 0.0
     state = load_latest_run_state(paths) if is_resume else None
     if state is not None:
         saved_backend = state.get("replay_backend")
@@ -848,6 +851,9 @@ def run_training(
         iteration_start = restored.iterations_completed
         champion_tag = restored.champion_tag
         champion_elo = restored.champion_elo
+        arena_games_total = restored.arena_games_total
+        last_snapshot_minute = restored.last_snapshot_minute
+        elapsed_offset_minutes = restored.elapsed_minutes
         if restored.champion_glicko is not None:
             champion_glicko = GlickoRating.from_dict(restored.champion_glicko)
             log.info(
@@ -988,9 +994,7 @@ def run_training(
             )
 
     _beat("starting", iteration=iteration_start)
-    last_snapshot_minute = 0.0
     last_iteration_lr = -1.0  # WP-A: forces the first iteration's LR log line
-    arena_games_total = 0
     last_loss: float | None = None
     last_policy_loss: float | None = None
     last_value_loss: float | None = None
@@ -1104,7 +1108,9 @@ def run_training(
                 # 104-plane v2 models train on move-stack-history encodings.
                 encoder_version=encoder_version,
             )
-            elapsed_minutes = (time.monotonic() - started) / 60.0
+            elapsed_minutes = elapsed_offset_minutes + (
+                time.monotonic() - started
+            ) / 60.0
             progress = (iteration + 1) / max(profile.iterations, 1)
             collect_started = time.monotonic()
             stream_context = StreamContext(
@@ -1471,7 +1477,9 @@ def run_training(
                 elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
-            elapsed_minutes = (time.monotonic() - started) / 60.0
+            elapsed_minutes = elapsed_offset_minutes + (
+                time.monotonic() - started
+            ) / 60.0
             # Gate cadence is measured in ITERATIONS, not process-uptime: the
             # wall-clock marker restarts at 0 on every resume, and with the
             # watchdog/restart cadence the 180-minute marker was unreachable, so
@@ -1531,6 +1539,9 @@ def run_training(
                             buffer.rng_state() if replay_backend == "engine" else None
                         ),
                         replay_backend=replay_backend,
+                        arena_games_total=arena_games_total,
+                        last_snapshot_minute=last_snapshot_minute,
+                        elapsed_minutes=elapsed_minutes,
                     )
                     _moved, failed_claims = ack_spool_claims_status(
                         spool_dir, pending_claims
@@ -1849,6 +1860,9 @@ def run_training(
                     buffer.rng_state() if replay_backend == "engine" else None
                 ),
                 replay_backend=replay_backend,
+                arena_games_total=arena_games_total,
+                last_snapshot_minute=last_snapshot_minute,
+                elapsed_minutes=elapsed_minutes,
             )
             _moved, failed_claims = ack_spool_claims_status(
                 spool_dir, pending_claims

@@ -240,3 +240,43 @@ class TestSize:
         _save(paths, 1, buffer)
         state_size = (paths.state / "state-000001.pt").stat().st_size
         assert state_size < 0.8 * len(pickled.getvalue())
+
+
+def test_state_restores_arena_totals_and_ladder_clock(tmp_path):
+    from training.model import MODEL_TINY, GambitNet
+    from training.regimes import create_run, get_regime
+    from training.resume import load_latest_run_state, restore_run_state, save_run_state
+    from training.trainer import TrainingBuffer
+
+    paths = create_run(get_regime("scratch"), "accounting", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    save_run_state(
+        paths,
+        iterations_completed=3,
+        model=model,
+        optimizer=optimizer,
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+        steps=7,
+        games_played=11,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        arena_games_total=9,
+        last_snapshot_minute=15.0,
+        elapsed_minutes=42.0,
+    )
+
+    state = load_latest_run_state(paths)
+    assert state is not None
+    restored = restore_run_state(
+        state,
+        model=model,
+        optimizer=optimizer,
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+    )
+    assert restored.arena_games_total == 9
+    assert restored.last_snapshot_minute == 15.0
+    assert restored.elapsed_minutes == 42.0
