@@ -159,3 +159,35 @@ def test_default_root_and_channel_match_server(tmp_path: Path, monkeypatch: pyte
     monkeypatch.delenv("FSG_ARTIFACT_CHANNEL")
     assert publishing.default_artifacts_root().name == "artifacts"
     assert publishing.default_channel() == "champion"
+
+
+def test_new_run_lineage_takes_over_channel_with_lower_generation(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    _publish(root, tmp_path, generation=9)  # run-abc reaches generation 9
+
+    ckpt = tmp_path / "runs" / "scratch" / "checkpoints" / "other.pt"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_bytes(PAYLOAD_V2)
+    new_id = publishing.publish_champion_manifest(
+        root,
+        ckpt,
+        tag="other-0001",
+        elo=900.0,
+        regime="scratch",
+        run_id="run-xyz",
+        model_config=MODEL_CONFIG,
+        generation=1,
+    )
+
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["model_id"] == new_id
+    assert channel["generation"] == 1
+    assert channel["run_id"] == "run-xyz"
+
+
+def test_older_same_run_publish_is_refused(tmp_path: Path):
+    root = tmp_path / "artifacts"
+    _publish(root, tmp_path, generation=9)
+    assert _publish(root, tmp_path, payload=PAYLOAD_V2, generation=3) is None
+    channel = json.loads((root / "channels" / "champion").read_text(encoding="utf-8"))
+    assert channel["generation"] == 9

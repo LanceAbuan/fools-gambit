@@ -313,3 +313,11 @@ def test_decision_is_pure_and_repeatable():
     second = decide(evidence, rating, policy)
     assert first == second
     assert evidence.games[0].result == "win"
+
+def test_sprt_bounds_asymmetric_matches_legacy():
+    assert sprt_bounds(0.05, 0.10) == legacy_sprt_bounds(0.05, 0.10)
+
+
+def test_rate_player_caps_rd_at_350():
+    updated = rate_player(Rating(), [(Rating(r=10000, rd=1), 1.0)])
+    assert updated.rd == 350.0

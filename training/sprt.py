@@ -4,7 +4,7 @@ Sequential probability ratio test (Wald 1945) as used by the engine-testing
 community (CPW SPRT methodology; cutechess-cli): accumulate the log-likelihood
 ratio of the observed W/D/L counts under H1 ("candidate is `elo1` stronger")
 vs H0 ("candidate is `elo0` stronger"), with bounds
-lower = ln(beta/(1-alpha)) (accept H0) and upper = ln((1-alpha)/beta)
+lower = ln(beta/(1-alpha)) (accept H0) and upper = ln((1-beta)/alpha)
 (accept H1).
 
 Model choice — the TRINOMIAL (win/draw/loss) LLR with the draw rate fixed at
@@ -74,7 +74,10 @@ def sprt_bounds(alpha: float = DEFAULT_ALPHA, beta: float = DEFAULT_BETA) -> tup
     """(lower, upper) LLR bounds: H0 accepted at/below lower, H1 at/above upper."""
     if not 0.0 < alpha < 1.0 or not 0.0 < beta < 1.0:
         raise ValueError("alpha and beta must be in (0, 1)")
-    return math.log(beta / (1.0 - alpha)), math.log((1.0 - alpha) / beta)
+    # Wald bounds: A = (1-beta)/alpha (accept H1), B = beta/(1-alpha)
+    # (accept H0). The H1 bound previously used (1-alpha)/beta, which is
+    # only correct when alpha == beta.
+    return math.log(beta / (1.0 - alpha)), math.log((1.0 - beta) / alpha)
 
 
 def trinomial_llr(

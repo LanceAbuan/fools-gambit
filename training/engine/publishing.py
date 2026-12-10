@@ -54,6 +54,7 @@ def _channel_payload(
     generation: int | None,
     tag: str,
     elo: float,
+    run_id: str,
 ) -> dict[str, Any]:
     """Versioned channel document (plan §9 target shape).
 
@@ -67,22 +68,36 @@ def _channel_payload(
         "generation": generation,
         "tag": tag,
         "elo": elo,
+        "run_id": run_id,
         "manifest_sha256": manifest.artifact_id,
         "promoted_at": time.time(),
     }
 
 
-def _read_channel_generation(path: Path) -> int | None:
+def _read_channel_payload(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else None
+
+
+def _read_channel_generation(path: Path) -> int | None:
+    payload = _read_channel_payload(path)
+    if payload is None:
         return None
     generation = payload.get("generation")
     if isinstance(generation, bool) or not isinstance(generation, int):
         return None
     return generation
+
+
+def _read_channel_run_id(path: Path) -> str | None:
+    payload = _read_channel_payload(path)
+    if payload is None:
+        return None
+    run_id = payload.get("run_id")
+    return run_id if isinstance(run_id, str) else None
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -113,16 +128,19 @@ def publish_champion_manifest(
     generation: int | None = None,
     channel: str = DEFAULT_CHANNEL,
     clock: Callable[[], float] | None = None,
-) -> str:
+) -> str | None:
     """Publish one champion checkpoint as an immutable manifest bundle.
 
     Writes the checkpoint bytes into the content-addressed store (identical
     content deduplicates to the same artifact id), then atomically advances
-    the channel with a versioned JSON pointer. Monotonic: an older
-    ``generation`` never overwrites a newer channel. ``clock`` injects the
-    manifest timestamp (deterministic tests).
+    the channel with a versioned JSON pointer. Monotonic within a run: an
+    older ``generation`` from the same ``run_id`` never overwrites a newer
+    channel. A different run starts a new lineage and takes over the
+    channel (its generation restarts at 0). ``clock`` injects the manifest
+    timestamp (deterministic tests).
 
-    Returns the published ``model_id``.
+    Returns the published ``model_id``, or ``None`` when an older
+    same-run generation was refused.
     """
 
     checkpoint = Path(checkpoint_path)
@@ -154,22 +172,34 @@ def publish_champion_manifest(
 
     channel_path = store.channel_path(channel)
     existing = _read_channel_generation(channel_path)
+    existing_run = _read_channel_run_id(channel_path)
     if (
         generation is not None
         and existing is not None
         and generation < existing
+        and (existing_run is None or existing_run == run_id)
     ):
+        # Same lineage, older generation: a delayed writer must not move
+        # the channel backward. A different run is a new lineage (its
+        # generation restarts at 0) and must be allowed to take over.
         log.info(
-            "channel %s stays at generation %s (refusing older %s)",
+            "channel %s stays at generation %s (refusing older %s from run %s)",
             channel,
             existing,
             generation,
+            run_id,
         )
-        return manifest.artifact_id
+        return None
 
     _atomic_write_json(
         channel_path,
-        _channel_payload(manifest, generation=generation, tag=tag, elo=elo),
+        _channel_payload(
+            manifest,
+            generation=generation,
+            tag=tag,
+            elo=elo,
+            run_id=run_id,
+        ),
     )
     log.info(
         "published manifest %s to channel %s (generation %s)",

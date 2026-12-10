@@ -166,7 +166,7 @@ def rate_player(
     mu_prime = mu + phi_prime * phi_prime * delta_sum
     return GlickoRating(
         r=DEFAULT_RATING + GLICKO2_SCALE * mu_prime,
-        rd=GLICKO2_SCALE * phi_prime,
+        rd=min(GLICKO2_SCALE * phi_prime, _MAX_RD),
         sigma=sigma_prime,
     )
 

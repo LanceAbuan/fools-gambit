@@ -534,3 +534,16 @@ class TestConfigKnobs:
         assert expected_score(GlickoRating(r=1620.0), GlickoRating()) == pytest.approx(
             0.6135, abs=0.002
         )
+
+
+def test_sprt_bounds_asymmetric_uses_wald_bound():
+    import math
+
+    lower, upper = sprt_bounds(0.05, 0.10)
+    assert lower == pytest.approx(math.log(0.10 / 0.95))
+    assert upper == pytest.approx(math.log(0.90 / 0.05))
+
+
+def test_rate_player_caps_rd_at_350():
+    updated = rate_player(GlickoRating(), [(GlickoRating(r=10000, rd=1), 1.0)])
+    assert updated.rd == 350.0

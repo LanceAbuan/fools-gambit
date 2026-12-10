@@ -427,7 +427,8 @@ def expected_score_for(elo_delta: float) -> float:
 
 def sprt_bounds(alpha: float = 0.05, beta: float = 0.05) -> tuple[float, float]:
     _require(0.0 < alpha < 1.0 and 0.0 < beta < 1.0, "alpha and beta must be in (0, 1)")
-    return math.log(beta / (1.0 - alpha)), math.log((1.0 - alpha) / beta)
+    # Wald bounds: A = (1-beta)/alpha (accept H1), B = beta/(1-alpha).
+    return math.log(beta / (1.0 - alpha)), math.log((1.0 - beta) / alpha)
 
 
 def trinomial_llr(
@@ -555,7 +556,7 @@ def rate_player(
     mu_prime = mu + phi_prime * phi_prime * delta_sum
     return Rating(
         r=DEFAULT_RATING + GLICKO2_SCALE * mu_prime,
-        rd=GLICKO2_SCALE * phi_prime,
+        rd=min(GLICKO2_SCALE * phi_prime, _MAX_RD),
         sigma=sigma_prime,
     )
 

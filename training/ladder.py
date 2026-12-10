@@ -378,6 +378,18 @@ def finalize_promotion(
     draws = screen.draws + confirm.draws
     combined_score = (wins + 0.5 * draws) / games if games else 0.0
     lb = wilson_lower_bound(combined_score, games)
+    # The hard sample floors apply to EVERY promotion path, including the
+    # confirmation override. Without this recheck, an explicitly
+    # under-sampled screen (decision.reason == "insufficient_games") could
+    # still be promoted on the pooled score.
+    decisive = (screen.wins + screen.losses) + (confirm.wins + confirm.losses)
+    if games < config.min_games or decisive < config.min_decisive_games:
+        return TwoStageOutcome(
+            decision=decision,
+            promote=False,
+            combined_score=combined_score,
+            wilson_lb=lb,
+        )
     promote = (
         combined_score >= config.promote_win_rate
         and lb > config.confirm_lower_bound
