@@ -1388,12 +1388,19 @@ def run_training(
             # the ladder silently never ran (arena.jsonl frozen for days while
             # the trainer advanced 30k games). Iteration numbers are persisted,
             # so this survives restarts.
-            due = due_snapshot_minutes(profile.ladder, elapsed_minutes, last_snapshot_minute)
-            if (
+            due_markers = due_snapshot_minutes(
+                profile.ladder, elapsed_minutes, last_snapshot_minute
+            )
+            iteration_gate_due = (
                 profile.gate_every_iterations > 0
                 and (iteration + 1) % profile.gate_every_iterations == 0
-            ):
-                due = True
+            )
+            # `due` is a flag; keep the marker list separate. Assigning a
+            # bool here crashed the gate path at `max([elapsed, *due])`
+            # (TypeError) before the checkpoint/gate - and because resume
+            # replays the same iteration, the run could never advance past
+            # the first cadence gate (NIGHT_V2 uses gate_every_iterations=20).
+            due = bool(due_markers) or iteration_gate_due
             final_iteration = iteration == profile.iterations - 1
             if not due and not final_iteration and not profile.snapshot_every_iteration:
                 # Durability checkpoint: no gate, no ledger entry - just the
@@ -1451,7 +1458,7 @@ def run_training(
                         every,
                     )
                 continue
-            last_snapshot_minute = max([elapsed_minutes, *due])
+            last_snapshot_minute = max([elapsed_minutes, *due_markers])
 
             tag = f"ckpt-{summary.steps:06d}-{summary.games_played:04d}"
             ckpt_path = paths.checkpoints / f"{tag}.pt"
