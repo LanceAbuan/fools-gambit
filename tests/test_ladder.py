@@ -216,3 +216,34 @@ def test_confirmation_stage_replay_from_ledger(tmp_path, monkeypatch):
     assert outcome.promote is True
     assert bool(row["promoted"]) is True
     assert bool(row["promoted"]) == outcome.promote
+
+
+def test_confirmation_cannot_bypass_sample_floors():
+    """Pooled confirmation must not promote an under-sampled screen."""
+    from training.ladder import (
+        LadderConfig,
+        MatchResult,
+        decide_promotion,
+        finalize_promotion,
+    )
+
+    config = LadderConfig(
+        min_games=10,
+        min_decisive_games=0,
+        promote_win_rate=0.55,
+        confirm_lower_bound=0.5,
+    )
+    screen = MatchResult(
+        candidate="cand", champion="champ", games=4, wins=3, draws=1, losses=0
+    )
+    confirm = MatchResult(
+        candidate="cand", champion="champ", games=4, wins=3, draws=1, losses=0
+    )
+    decision = decide_promotion(screen, GlickoRating(), config)
+    assert decision.reason == "insufficient_games"
+
+    outcome = finalize_promotion(screen, confirm, decision, config)
+    # Pooled score (0.875) and Wilson LB clear the bars, but the combined
+    # 8 games are still below the hard 10-game floor.
+    assert outcome.combined_score == pytest.approx(0.875)
+    assert outcome.promote is False
