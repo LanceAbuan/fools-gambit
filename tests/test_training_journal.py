@@ -360,3 +360,25 @@ class TestConcurrentAppendIntegrity:
         assert [e for e in events if e["kind"] == "live"]  # type: ignore[comparison-overlap]
         assert not [e for e in events if e["kind"] == "iteration"]
 
+
+
+def test_gate_journal_guard_detects_existing_arena_event(tmp_path):
+    from training.journal import TrainingJournal
+    from training.pipeline import _journal_has_gate_event
+
+    path = tmp_path / "journal.jsonl"
+    journal = TrainingJournal(path)
+    assert not _journal_has_gate_event(
+        journal, run_id="r", checkpoint="c", opponent="o"
+    )
+    journal.append({"kind": "arena", "run_id": "r", "checkpoint": "c", "opponent": "o"})
+    journal.close()
+
+    reopened = TrainingJournal(path)
+    assert _journal_has_gate_event(
+        reopened, run_id="r", checkpoint="c", opponent="o"
+    )
+    assert not _journal_has_gate_event(
+        reopened, run_id="r", checkpoint="c", opponent="other"
+    )
+    reopened.close()

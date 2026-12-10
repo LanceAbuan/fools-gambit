@@ -82,8 +82,36 @@ class ArenaLedger:
         self.path = Path(path)
 
     def append(self, entry: LedgerEntry) -> None:
-        """Append one match line (parent dirs created as needed)."""
+        """Append one match line unless an identical row is already present.
+
+        A crash after the gate but before the resumable state save makes
+        the run replay the same iteration. Without this guard the ledger
+        gains a duplicate/conflicting row and Elo/Glicko recomputation
+        double-counts the match.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = (
+            entry.run_id,
+            entry.checkpoint,
+            entry.opponent,
+            entry.games,
+            entry.wins,
+            entry.draws,
+            entry.losses,
+            entry.promoted,
+        )
+        for row in self.read():
+            if (
+                row.get("run_id"),
+                row.get("checkpoint"),
+                row.get("opponent"),
+                row.get("games"),
+                row.get("wins"),
+                row.get("draws"),
+                row.get("losses"),
+                row.get("promoted"),
+            ) == key:
+                return
         line = json.dumps(entry.to_dict(), sort_keys=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")

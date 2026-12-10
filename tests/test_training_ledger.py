@@ -150,3 +150,31 @@ class TestMetricsWriter:
         data = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
         assert data["checkpoints"] == elo_map
         assert data["champion"] == "ck2"
+
+
+def test_append_skips_identical_duplicate_rows(tmp_path):
+    from dataclasses import replace
+
+    from training.ledger import ArenaLedger, LedgerEntry
+
+    ledger = ArenaLedger(tmp_path / "arena.jsonl")
+    entry = LedgerEntry(
+        run_id="run-1",
+        regime="scratch",
+        checkpoint="ckpt-1",
+        opponent="champ",
+        games=10,
+        wins=6,
+        draws=2,
+        losses=2,
+        elo=800.0,
+        promoted=True,
+    )
+    ledger.append(entry)
+    ledger.append(entry)  # crash-replay duplicate: same match identity
+    assert len(ledger.read()) == 1
+
+    # A genuinely different result for the same checkpoint is still a
+    # distinct row (the guard must not swallow real matches).
+    ledger.append(replace(entry, wins=5, draws=2, losses=3))
+    assert len(ledger.read()) == 2
