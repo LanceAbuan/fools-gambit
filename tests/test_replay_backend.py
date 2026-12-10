@@ -1,4 +1,4 @@
-"""Opt-in engine replay backend parity tests (Phase F, F-2).
+﻿"""Opt-in engine replay backend parity tests (Phase F, F-2).
 
 The engine-backed buffer must present the legacy TrainingBuffer surface:
 add/len/clear, oldest-to-newest buffer view, adaptive sampling, 4-tuple
@@ -112,3 +112,71 @@ def test_zero_capacity_discards():
     backend.add([make_example(1.0)])
     assert len(backend) == 0
     assert backend.sample(4) is None
+
+def test_policy_storage_is_compact_float32():
+    import numpy as np
+
+    backend = EngineReplayBackend(max_size=8)
+    backend.add([make_example(0.0, policy_size=6)])
+    stored = backend.buffer[0]["policy"]
+    # Compact storage: one float32 array per row, not 6 Python floats.
+    assert isinstance(stored, np.ndarray)
+    assert stored.dtype == np.float32
+    assert stored.shape == (6,)
+    assert np.allclose(stored, [1.0 / 6.0] * 6)
+
+
+def test_sample_with_indices_matches_seeded_stream():
+    backend = EngineReplayBackend(max_size=8, seed=3)
+    backend.add([make_example(float(i)) for i in range(6)])
+    batch = backend.sample_with_indices(4)
+    assert batch is not None
+    *_, indices = batch
+    assert len(indices) == 4
+    assert len(set(indices)) == 4
+    assert all(0 <= index < 6 for index in indices)
+    plain = backend.sample(4)
+    assert plain is not None and len(plain) == 4
+
+
+def test_add_rejects_invalid_policy_rows():
+    import pytest
+
+    backend = EngineReplayBackend(max_size=4)
+    bad = make_example(0.0)
+    bad["policy"] = [float("nan")] * 6
+    with pytest.raises(ValueError, match="finite"):
+        backend.add([bad])
+    empty = make_example(0.0)
+    empty["policy"] = []
+    with pytest.raises(ValueError, match="non-empty"):
+        backend.add([empty])
+    assert len(backend) == 0
+
+
+def test_sampling_matches_engine_replay_buffer_sequence():
+    from training.engine.learner import LearnerExample, ReplayBuffer
+
+    examples = [make_example(float(i), policy_size=6) for i in range(10)]
+    engine = ReplayBuffer(16, seed=5)
+    engine.add(
+        [
+            LearnerExample(
+                state=example["board_tensor"],
+                policy=tuple(example["policy"]),
+                value=example["value"],
+            )
+            for example in examples
+        ]
+    )
+    backend = EngineReplayBackend(max_size=16, seed=5)
+    backend.add(examples)
+
+    for _ in range(5):
+        expected = engine.sample(4)
+        actual = backend.sample_with_indices(4)
+        assert expected is not None and actual is not None
+        # Same seeded draw: indices, values, and masks line up exactly.
+        assert tuple(expected.indices) == actual[4]
+        assert list(expected.values) == actual[2].tolist()
+        assert list(expected.policy_masks) == actual[3].tolist()

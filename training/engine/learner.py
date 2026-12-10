@@ -62,14 +62,17 @@ class ReplayBatch[StateT]:
     """A sampled batch with source indices for provenance."""
 
     states: tuple[StateT, ...]
-    policies: tuple[tuple[float, ...], ...]
+    policies: tuple[object, ...]
     values: tuple[float, ...]
     policy_masks: tuple[float, ...]
     indices: tuple[int, ...]
 
     def __post_init__(self) -> None:
         states = tuple(self.states)
-        policies = tuple(tuple(policy) for policy in self.policies)
+        # Preserve policy row objects (tensor views / arrays / tuples).
+        # Re-tupling every row materialized one 0-d tensor per action:
+        # B=512 x A=4672 = 2.4M scalar tensors per optimize step.
+        policies = tuple(self.policies)
         values = tuple(self.values)
         masks = tuple(self.policy_masks)
         indices = tuple(self.indices)

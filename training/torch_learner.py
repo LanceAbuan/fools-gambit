@@ -16,9 +16,10 @@ pipeline's inline math (``tests/test_torch_learner.py``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 from torch import optim
 
@@ -26,6 +27,26 @@ from training.engine.learner import Learner, ReplayBatch
 from training.value_targets import wdl_soft_cross_entropy
 
 __all__ = ["TorchLearner"]
+
+
+def _stack_rows(rows: Sequence[object], *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Stack a batch of rows without per-element tensor materialization.
+
+    Tensor rows stack directly; numpy rows go through ``np.stack`` +
+    ``from_numpy`` (zero-copy); plain sequences become one tensor. The
+    previous contract re-tupled every row, which turned a (512, 4672)
+    policy batch into 2.4M 0-d tensors before the learner saw it.
+    """
+
+    rows = list(rows)
+    if not rows:
+        return torch.empty(0, dtype=dtype)
+    first = rows[0]
+    if isinstance(first, torch.Tensor):
+        return torch.stack(rows).to(dtype)
+    if isinstance(first, np.ndarray):
+        return torch.from_numpy(np.stack(rows)).to(dtype)
+    return torch.tensor(list(rows), dtype=dtype)
 
 
 class TorchLearner:
@@ -60,18 +81,13 @@ class TorchLearner:
             raise ValueError("train_step requires a non-empty batch")
 
         # Pipeline shapes: stacked float32 planes (B, C, 8, 8), policy rows
-        # (B, A), scalar values (B,), masks (B,). Bulk stacking is numerically
-        # identical to the pipeline's per-row torch.FloatTensor construction.
-        tensors = torch.stack([torch.as_tensor(state) for state in batch.states]).float()
-        policies = torch.stack(
-            [torch.as_tensor(policy, dtype=torch.float32) for policy in batch.policies]
-        )
-        values = torch.tensor(list(batch.values), dtype=torch.float32)
-        masks = torch.tensor(list(batch.policy_masks), dtype=torch.float32)
-        tensors = self._to_device(tensors)
-        policies = self._to_device(policies)
-        values = self._to_device(values)
-        masks = self._to_device(masks)
+        # (B, A), scalar values (B,), masks (B,). Rows arrive as tensor views
+        # or compact arrays; _stack_rows avoids materializing one 0-d tensor
+        # per action (the old contract's 2.4M scalar tensors per step).
+        tensors = self._to_device(_stack_rows(batch.states))
+        policies = self._to_device(_stack_rows(batch.policies))
+        values = self._to_device(_stack_rows(batch.values))
+        masks = self._to_device(_stack_rows(batch.policy_masks))
 
         self.model.train()
         self.optimizer.zero_grad()
@@ -86,7 +102,12 @@ class TorchLearner:
             # mover's perspective; exact terminals stay one-hot.
             value_loss = wdl_soft_cross_entropy(pred_value, values)
         else:
-            value_loss = torch.nn.functional.mse_loss(pred_value, values)
+            # Reshape both sides: an un-squeezed (B,1) head against (B,)
+            # targets broadcasts to a (B,B) loss matrix instead of per-row
+            # MSE (and only warns).
+            value_loss = torch.nn.functional.mse_loss(
+                pred_value.reshape(-1), values.reshape(-1)
+            )
         loss = policy_loss + value_loss
         loss.backward()
         if self.grad_clip > 0:
@@ -94,21 +115,38 @@ class TorchLearner:
         self.optimizer.step()
         if self.ema is not None:
             self.ema.update(self.model)
+        # One host sync for all three metrics (three .item() calls each
+        # synchronize the device).
+        loss_value, policy_value, value_value = (
+            torch.stack(
+                [loss.detach(), policy_loss.detach(), value_loss.detach()]
+            )
+            .cpu()
+            .tolist()
+        )
         return {
-            "loss": float(loss.item()),
-            "policy_loss": float(policy_loss.item()),
-            "value_loss": float(value_loss.item()),
+            "loss": float(loss_value),
+            "policy_loss": float(policy_value),
+            "value_loss": float(value_value),
         }
 
     def state_dict(self) -> Mapping[str, object]:
-        return {
+        state: dict[str, object] = {
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
         }
+        # EMA is part of the learner: a protocol-level resume that dropped
+        # it would silently continue from construction-time shadow weights.
+        if self.ema is not None:
+            state["ema"] = self.ema.state_dict()
+        return state
 
     def load_state_dict(self, state: Mapping[str, object]) -> None:
         self.model.load_state_dict(state["model"])  # type: ignore[arg-type]
         self.optimizer.load_state_dict(state["optimizer"])  # type: ignore[arg-type]
+        ema_state = state.get("ema") if hasattr(state, "get") else None
+        if self.ema is not None and ema_state is not None:
+            self.ema.load_state_dict(ema_state)  # type: ignore[arg-type]
 
 
 def implements_protocol(learner: TorchLearner) -> bool:
@@ -122,13 +160,15 @@ def replay_batch_from_legacy(
     policies: torch.Tensor,
     values: torch.Tensor,
     masks: torch.Tensor,
+    indices: Sequence[int] | None = None,
 ) -> ReplayBatch[Any]:
-    """Adapt one legacy ``TrainingBuffer.sample()`` tuple into a ReplayBatch.
+    """Adapt one ``TrainingBuffer.sample()`` tuple into a ReplayBatch.
 
-    The pipeline's buffer returns stacked CPU tensors (float32); the engine
-    contract wants per-row states and python floats. The roundtrip is exact:
-    ``unbind`` is a view, and float32 → python float → float32 conversion is
-    lossless. Proven bit-exact by ``tests/test_torch_learner.py``.
+    The pipeline's buffers return stacked CPU tensors (float32); rows cross
+    the boundary as ``unbind`` views (no copy) and are stacked back in
+    bulk by the learner. ``indices`` carries the engine backend's true
+    sampled positions; the legacy backend has no provenance so it defaults
+    to the batch range.
     """
 
     if tensors.ndim < 1:
@@ -138,5 +178,9 @@ def replay_batch_from_legacy(
         policies=tuple(policies.unbind(0)),
         values=tuple(values.tolist()),
         policy_masks=tuple(masks.tolist()),
-        indices=tuple(range(tensors.shape[0])),
+        indices=(
+            tuple(range(tensors.shape[0]))
+            if indices is None
+            else tuple(int(index) for index in indices)
+        ),
     )

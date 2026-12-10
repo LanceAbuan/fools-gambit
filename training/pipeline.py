@@ -1198,8 +1198,12 @@ def run_training(
                 )
                 last_iteration_lr = iteration_lr
             model.train()
+            sample_with_indices = getattr(buffer, "sample_with_indices", None)
             for _step in range(profile.train_steps):
-                batch = buffer.sample(profile.batch_size)
+                if sample_with_indices is not None:
+                    batch = sample_with_indices(profile.batch_size)
+                else:
+                    batch = buffer.sample(profile.batch_size)
                 if batch is None or len(batch[0]) < profile.min_examples:
                     log.info("[TRAIN] buffer too small (%s), skipping step", len(buffer))
                     break
@@ -1210,7 +1214,14 @@ def run_training(
                 # NOTE: named step_metrics — `metrics` is the MetricsWriter
                 # instance for data/metrics.json; shadowing it here would make
                 # the per-iteration dashboard writes hit a throwaway dict.
-                step_metrics = learner.train_step(replay_batch_from_legacy(*batch))
+                if len(batch) == 5:
+                    states, policies, values, masks, indices = batch
+                    step_batch = replay_batch_from_legacy(
+                        states, policies, values, masks, indices=indices
+                    )
+                else:
+                    step_batch = replay_batch_from_legacy(*batch)
+                step_metrics = learner.train_step(step_batch)
                 summary.steps += 1
                 last_loss = step_metrics["loss"]
                 last_policy_loss = step_metrics["policy_loss"]
