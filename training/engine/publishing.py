@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ log = logging.getLogger(__name__)
 
 CHANNEL_SCHEMA_VERSION = 1
 DEFAULT_CHANNEL = "champion"
+_WRITE_LOCK = threading.Lock()
 CHECKPOINT_NAME = "model.pt"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -113,14 +115,21 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Sibling temp file, flush+fsync, ``os.replace`` — the pipeline protocol."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # pid + thread id: two threads in one process must not share a temp
+    # file (truncate/interleave each other's channel JSON).
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(dict(payload), sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        fsync_directory(path.parent)
+        # Windows refuses concurrent os.replace onto one target even with
+        # distinct temp files; serialize same-process writers.
+        with _WRITE_LOCK:
+            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(dict(payload), sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            fsync_directory(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 

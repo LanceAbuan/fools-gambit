@@ -212,3 +212,30 @@ def test_store_bare_channel_round_trip(tmp_path: Path):
     store.publish("latest", manifest)
 
     assert store.resolve("latest").artifact_id == manifest.artifact_id
+
+
+def test_atomic_write_json_is_thread_safe(tmp_path: Path, monkeypatch):
+    import threading
+
+    from training.engine import publishing
+
+    # Force the same pid so only the thread id can keep temp files apart.
+    monkeypatch.setattr(publishing.os, "getpid", lambda: 12345)
+    path = tmp_path / "channel"
+    errors = []
+
+    def writer(tag):
+        try:
+            for _ in range(25):
+                publishing._atomic_write_json(path, {"writer": tag})
+        except Exception as exc:  # noqa: BLE001 - collected for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert json.loads(path.read_text(encoding="utf-8"))["writer"] in range(4)

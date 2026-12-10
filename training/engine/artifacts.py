@@ -128,8 +128,14 @@ class ArtifactManifest:
         _require(isinstance(artifact_id, str), "artifact_id must be a string")
         _require(not artifact_id or _SHA256_RE.fullmatch(artifact_id) is not None,
                  f"invalid artifact id: {artifact_id!r}")
-        _require(parent_id is None or (isinstance(parent_id, str) and bool(parent_id)),
-                 "parent_id must be a non-empty string or None")
+        _require(
+            parent_id is None
+            or (
+                isinstance(parent_id, str)
+                and _SHA256_RE.fullmatch(parent_id) is not None
+            ),
+            "parent_id must be a 64-char hex artifact id or None",
+        )
         _require(files is None or isinstance(files, Mapping), "files must be a mapping")
         _require(metadata is None or isinstance(metadata, Mapping), "metadata must be a mapping")
         normalized_files: dict[str, dict[str, Any]] = {}
