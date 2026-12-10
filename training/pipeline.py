@@ -789,6 +789,16 @@ def run_training(
     # --- FS-5 resume: exact rebuild from persisted state -------------------
     state = load_latest_run_state(paths) if is_resume else None
     if state is not None:
+        saved_backend = state.get("replay_backend")
+        if saved_backend is None and state.get("replay_rng_state") is not None:
+            # Pre-binding state written by the engine backend.
+            saved_backend = "engine"
+        if saved_backend is not None and saved_backend != replay_backend:
+            raise ValueError(
+                f"cannot resume run {resolved_run_id!r}: replay_backend "
+                f"{saved_backend!r} wrote the state, but resume requested "
+                f"{replay_backend!r}; the replay stream would change"
+            )
         if init_checkpoint is not None:
             log.warning("[INIT] --init-checkpoint ignored on a resumed run (state rebuild wins)")
         saved_signature = state.get("profile_signature")
@@ -1440,6 +1450,7 @@ def run_training(
                         replay_rng_state=(
                             buffer.rng_state() if replay_backend == "engine" else None
                         ),
+                        replay_backend=replay_backend,
                     )
                     _moved, failed_claims = ack_spool_claims_status(
                         spool_dir, pending_claims
@@ -1751,6 +1762,7 @@ def run_training(
                 replay_rng_state=(
                     buffer.rng_state() if replay_backend == "engine" else None
                 ),
+                replay_backend=replay_backend,
             )
             _moved, failed_claims = ack_spool_claims_status(
                 spool_dir, pending_claims

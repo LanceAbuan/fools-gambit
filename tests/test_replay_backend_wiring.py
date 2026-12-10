@@ -1,4 +1,4 @@
-"""Phase F slice F-3: replay backend selection + run-state RNG persistence."""
+﻿"""Phase F slice F-3: replay backend selection + run-state RNG persistence."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -139,3 +139,31 @@ def test_legacy_backend_remains_default(tmp_path):
     paths = create_run(get_regime("scratch"), "legacy-default", base_dir=tmp_path / "runs")
     state = load_latest_run_state(paths)
     assert state.get("replay_rng_state") is None
+
+def test_resume_refuses_replay_backend_switch(tmp_path):
+    """A run's replay stream is bound to its backend.
+
+    Restoring an engine state into the legacy backend (or vice versa)
+    silently drops or replaces the RNG stream; resume must refuse.
+    """
+    from dataclasses import replace
+
+    from training.pipeline import SMOKE_PROFILE, run_training
+
+    profile = replace(SMOKE_PROFILE, iterations=1)
+    run_training(
+        profile,
+        run_id="backend-bind",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+        replay_backend="legacy",
+    )
+    with pytest.raises(ValueError, match="replay_backend"):
+        run_training(
+            profile,
+            run_id="backend-bind",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            resume=True,
+            replay_backend="engine",
+        )

@@ -103,6 +103,15 @@ def profile_signature(profile: object) -> dict[str, object]:
         "buffer_size": profile.buffer_size,
         "parallel_games": profile.parallel_games,
         "use_fastpath": profile.use_fastpath,
+        # Optimization dynamics: changing these mid-run must at least warn
+        # (resume used to silently load optimizer state into a different
+        # optimizer class or change clipping/EMA behavior).
+        "optimizer_kind": profile.optimizer_kind,
+        "weight_decay": profile.weight_decay,
+        "grad_clip": profile.grad_clip,
+        "ema_decay": profile.ema_decay,
+        "ema_min_iteration": profile.ema_min_iteration,
+        "seed": profile.seed,
         # WP-A: the LR schedule rides in the signature as a NON-strict key —
         # a changed schedule warns (it changes optimization dynamics) but old
         # state files without the key resume silently (additive key).
@@ -306,6 +315,7 @@ def save_run_state(
     ema_state: dict[str, torch.Tensor] | None = None,
     spool_claims: list[str] | tuple[str, ...] | None = None,
     replay_rng_state: object | None = None,
+    replay_backend: str = "legacy",
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -362,6 +372,10 @@ def save_run_state(
         # all other claims are re-queued.
         "spool_claims": list(spool_claims or ()),
         "profile_signature": profile_signature(profile),
+        # Which replay stream replay_rng_state belongs to. Resume refuses
+        # to silently drop an engine stream by restoring into the legacy
+        # backend (or vice versa).
+        "replay_backend": replay_backend,
         "regime": paths.regime,
         "run_id": paths.run_id,
         "ts": time.time(),
