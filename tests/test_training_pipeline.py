@@ -1,4 +1,4 @@
-"""End-to-end smoke: tiny profile produces checkpoint + ledger + metrics (<2 min CPU)."""
+﻿"""End-to-end smoke: tiny profile produces checkpoint + ledger + metrics (<2 min CPU)."""
 import os
 import sys
 
@@ -52,7 +52,7 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
     assert data["run_id"] == "smoke-test"
     assert "model_state" in data and "config" in data
 
-    # 2. run metadata with regime provenance (§5.2)
+    # 2. run metadata with regime provenance (Â§5.2)
     meta = json.loads((run_root / "run.json").read_text(encoding="utf-8"))
     assert meta["regime"] == "scratch"
     assert meta["run_id"] == "smoke-test"
@@ -63,13 +63,13 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
     assert len(rows) >= 2
     assert rows[0]["checkpoint"] == summary.checkpoints[0]
     assert rows[0]["opponent"] == "none"  # first checkpoint = baseline champion
-    assert rows[0]["kind"] == "baseline"  # §5.1: seed row, no games
+    assert rows[0]["kind"] == "baseline"  # Â§5.1: seed row, no games
     arena_row = rows[-1]
     for key in ("run_id", "regime", "checkpoint", "opponent", "games", "wins", "draws", "elo"):
         assert key in arena_row
     assert arena_row["games"] > 0
     assert arena_row["checkpoint"] == summary.checkpoints[-1]
-    assert arena_row["kind"] == "arena"  # §5.1: kind='arena' on match rows
+    assert arena_row["kind"] == "arena"  # Â§5.1: kind='arena' on match rows
 
     # 4. metrics feed carries the contract keys
     metrics = json.loads((tmp_path / "data" / "metrics.json").read_text(encoding="utf-8"))
@@ -192,7 +192,7 @@ class TestWPAThroughputKnobs:
         assert NIGHT_PROFILE.ladder.arena.games == 16
 
     def test_night_v2_parallel_games_at_regime_cap(self):
-        """32 sits exactly at MAX_PARALLEL_GAMES — no regime change needed."""
+        """32 sits exactly at MAX_PARALLEL_GAMES â€” no regime change needed."""
         from training.pipeline import NIGHT_V2_PROFILE
         from training.regimes import MAX_PARALLEL_GAMES
 
@@ -367,7 +367,7 @@ class TestWPBEncoderStamping:
 
 
 class TestWPCValueHead:
-    """WP-C: value_head config flag — checkpoint stamping + loader branching."""
+    """WP-C: value_head config flag â€” checkpoint stamping + loader branching."""
 
     WDL_TINY = ModelConfig(num_blocks=2, filters=32, value_head="wdl")
 
@@ -540,3 +540,39 @@ class TestTRN007AtomicCheckpoint:
         )
         assert json.loads(pointer.read_text(encoding="utf-8"))["tag"] == ckpt.stem
         assert not pointer.with_name(pointer.name + ".tmp").exists()
+
+
+def test_iteration_cadence_gate_does_not_crash(tmp_path):
+    """gate_every_iterations must reach the gate without crashing.
+
+    The cadence gate assigned `due = True` over the marker list, then the
+    snapshot path evaluated `max([elapsed_minutes, *due])` -> TypeError.
+    NIGHT_V2_PROFILE sets gate_every_iterations=20, so the first cadence
+    gate (iteration 20) crashed before the gate checkpoint, and resume
+    replayed the same iteration forever.
+    """
+    from dataclasses import replace
+
+    profile = replace(
+        SMOKE_PROFILE,
+        gate_every_iterations=1,
+        snapshot_every_iteration=False,
+        ladder=replace(
+            SMOKE_PROFILE.ladder,
+            markers_minutes=(10_000.0,),
+            repeat_every_minutes=10_000.0,
+        ),
+    )
+    summary = run_training(
+        profile,
+        run_id="iter-gate",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+    )
+    # The gate path (checkpoint + arena + ledger row) executed: the old
+    # crash happened before any of it, and resume looped on it forever.
+    # Assert via the summary, not a hardcoded run path - other tests in
+    # the suite may redirect the runs/data dirs.
+    assert summary.iterations_completed == profile.iterations
+    assert summary.checkpoints, "gate checkpoint recorded"
+    assert summary.arena_games > 0, "gate arena ran"
