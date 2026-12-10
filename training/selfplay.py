@@ -106,16 +106,26 @@ class BatchEvaluator:
     def _process_batch(self, batch, results):
         """Process a batch, retrying with half-size splits on OOM."""
         try:
-            input_tensor = torch.stack([torch.as_tensor(b, device=self.device) for b in batch])
+            # One host->device copy for the whole batch. Stacking 512
+            # individual GPU tensors cost 512 small H2D transfers per batch.
+            input_tensor = torch.from_numpy(
+                np.stack([np.asarray(b) for b in batch])
+            ).to(self.device)
             with torch.inference_mode():
                 policy_logits, values = self.model(input_tensor)
             # WP-C: a wdl head returns (B, 3) logits; derive the scalar the
             # search consumes (p_win - p_loss). Scalar heads pass through.
             scalar_values = value_head_scalar(values)
 
+            # One device->host copy for the whole batch. Per-item .cpu() /
+            # .item() issued one synchronizing D2H transfer per position
+            # (512 per batch) and stalled the worker thread on each.
+            policy_cpu = policy_logits.detach().cpu().numpy()
+            values_cpu = scalar_values.detach().cpu().numpy().reshape(-1)
+
             for i, res_container in enumerate(results):
-                res_container['policy'] = policy_logits[i].detach().cpu().numpy()
-                res_container['value'] = scalar_values[i].detach().item()
+                res_container['policy'] = policy_cpu[i]
+                res_container['value'] = float(values_cpu[i])
                 res_container['event'].set()
 
         except RuntimeError as e:
@@ -187,21 +197,26 @@ class MCTS:
         root = self._build_root(board, legal_moves)
         nn_value = root.get('nn_value', 0.0)
         t1 = time.time()
-        log.info(f'  [MCTS] Root built in {t1-t0:.3f}s, children={len(root["children"])}')
+        # Per-move search tracing is DEBUG: at INFO it wrote ~24k lines per
+        # 64-game iteration through the logging lock from 32 game threads.
+        log.debug(f'  [MCTS] Root built in {t1-t0:.3f}s, children={len(root["children"])}')
 
-        # Parallel MCTS: split simulations across NUM_MCTS_THREADS threads
-        sims_per_thread = max(1, num_simulations // NUM_MCTS_THREADS)
+        # Parallel MCTS: split simulations across NUM_MCTS_THREADS threads.
+        # divmod distributes the remainder so the configured budget is
+        # exact; the old floor-plus-tail formula silently dropped up to
+        # NUM_MCTS_THREADS-1 sims (sims=100 ran 96).
+        base, extra = divmod(num_simulations, NUM_MCTS_THREADS)
 
         def _worker(sims):
             for _ in range(sims):
                 self._simulate(root, board.copy(), max_depth=15)
 
         with ThreadPoolExecutor(max_workers=NUM_MCTS_THREADS) as executor:
-            futures = []
-            for i in range(NUM_MCTS_THREADS):
-                n = sims_per_thread if i < num_simulations // sims_per_thread else max(0, num_simulations - len(futures) * sims_per_thread)
-                if n > 0:
-                    futures.append(executor.submit(_worker, n))
+            futures = [
+                executor.submit(_worker, base + (1 if i < extra else 0))
+                for i in range(NUM_MCTS_THREADS)
+                if base + (1 if i < extra else 0) > 0
+            ]
             for f in futures:
                 f.result()
 
@@ -212,7 +227,7 @@ class MCTS:
 
         t2 = time.time()
         avg_sim_time = (t2 - t1) / num_simulations
-        log.info(f'  [MCTS] {num_simulations} sims in {t2-t1:.3f}s (avg={avg_sim_time:.4f}s/sim), threads={NUM_MCTS_THREADS}, visits={visit_counts.sum():.0f}')
+        log.debug(f'  [MCTS] {num_simulations} sims in {t2-t1:.3f}s (avg={avg_sim_time:.4f}s/sim), threads={NUM_MCTS_THREADS}, visits={visit_counts.sum():.0f}')
         return visit_counts, nn_value
 
     def _build_root(self, board, legal_moves):
@@ -285,13 +300,17 @@ class MCTS:
     def _select_child(self, node):
         best = None
         best_score = -float('inf')
+        # sqrt(parent visits) is loop-invariant; hoisting it (and using
+        # math.sqrt on the scalar) avoids a numpy scalar op per child per
+        # simulation, the hottest loop in the search.
+        sqrt_parent = math.sqrt(node['visit_count'])
 
         for child in node['children']:
             if child['visit_count'] == 0:
                 return child
 
             exploit = child['value']
-            explore = self.cpuct * child['prior'] * np.sqrt(node['visit_count']) / (1 + child['visit_count'])
+            explore = self.cpuct * child['prior'] * sqrt_parent / (1 + child['visit_count'])
             score = exploit + explore
 
             if score > best_score:
@@ -375,7 +394,12 @@ class MCTS:
         return nn_value
 
     def _nn_evaluate(self, board):
-        fen = board.board_fen()
+        # Values are side-to-move-relative, so the cache key must include
+        # turn, castling rights and en-passant. board_fen() omits all three:
+        # a king/rook that moved and returned (rights lost, placement equal)
+        # or a tempo-flipped transposition returned a cached value for a
+        # different position, silently poisoning leaf evals.
+        fen = board.fen()
         with self._cache_lock:
             if fen in self._eval_cache:
                 return self._eval_cache[fen]
@@ -425,7 +449,7 @@ class SelfPlayGame:
         log.info(f'[GAME] Starting self-play, sims={self.num_mcts_simulations}')
         try:
             for i in range(self.max_moves):
-                log.info(f'[GAME] Move {i+1}, turn={"W" if board.turn else "B"}')
+                log.debug(f'[GAME] Move {i+1}, turn={"W" if board.turn else "B"}')
 
                 # Check for game-over conditions (checkmate, stalemate, draw, insufficient material)
                 if board.is_game_over():
@@ -434,7 +458,7 @@ class SelfPlayGame:
 
                 t_move = time.time()
                 visit_counts, nn_value = self.mcts.search(board, self.num_mcts_simulations)
-                log.info(f'[GAME] Search done in {time.time()-t_move:.1f}s, visits={visit_counts.sum():.0f}')
+                log.debug(f'[GAME] Search done in {time.time()-t_move:.1f}s, visits={visit_counts.sum():.0f}')
 
                 total_visits = visit_counts.sum()
                 policy = visit_counts / total_visits if total_visits > 0 else visit_counts
@@ -471,7 +495,7 @@ class SelfPlayGame:
                     'turn': board.turn,
                     'san': san_move,
                 })
-                log.info(f'[GAME] Played {san_move}')
+                log.debug(f'[GAME] Played {san_move}')
                 board.push(move)
                 move_sans.append(san_move)
                 if on_move:
