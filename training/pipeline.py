@@ -1112,7 +1112,11 @@ def run_training(
                 run_id=resolved_run_id,
                 regime=regime.name,
                 enabled=effective_stream,
-                game_offset=iteration * profile.games_per_iteration,
+                # Use lifetime self-play games, not iteration *
+                # games_per_iteration: the latter reuses journal game-slot
+                # ids when the per-iteration count is tuned across a
+                # resume (e.g. 4 -> 2), corrupting live/game_end identity.
+                game_offset=summary.games_played,
             )
             games_this_iter: list[SelfPlayResult]
             if rust_backend:

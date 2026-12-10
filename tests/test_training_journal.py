@@ -382,3 +382,43 @@ def test_gate_journal_guard_detects_existing_arena_event(tmp_path):
         reopened, run_id="r", checkpoint="c", opponent="other"
     )
     reopened.close()
+
+
+def test_resume_game_ids_do_not_reuse_slots_when_games_per_iteration_changes(tmp_path):
+    """Journal game slots must stay unique across a games_per_iteration change."""
+    import json
+    from dataclasses import replace
+
+    from training.pipeline import SMOKE_PROFILE, run_training
+
+    base = tmp_path / "runs"
+    data = tmp_path / "data"
+    first = replace(
+        SMOKE_PROFILE,
+        iterations=1,
+        games_per_iteration=2,
+        stream_games=True,
+    )
+    run_training(first, run_id="slot-ids", base_dir=base, data_dir=data)
+
+    resumed = replace(
+        SMOKE_PROFILE,
+        iterations=2,
+        games_per_iteration=1,
+        stream_games=True,
+    )
+    run_training(
+        resumed,
+        run_id="slot-ids",
+        base_dir=base,
+        data_dir=data,
+        resume=True,
+    )
+
+    journal = data / "train_log.jsonl"
+    game_ids = [
+        json.loads(line)["game"]
+        for line in journal.read_text(encoding="utf-8").splitlines()
+        if '"game_end"' in line
+    ]
+    assert sorted(game_ids) == [0, 1, 2]
