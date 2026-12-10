@@ -136,3 +136,21 @@ def test_non_canonical_paths_are_rejected(tmp_path):
 
     manifest = store.write({"a/b": b"x", "w": b"y"}, kind="model")
     assert set(manifest.files) == {"a/b", "w"}
+
+
+def test_manifest_is_deeply_immutable(tmp_path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    manifest = store.write(
+        {"model.pt": b"x"},
+        kind="model",
+        metadata={"nested": {"values": [1, 2]}},
+    )
+
+    with pytest.raises(TypeError):
+        manifest.files["model.pt"]["size"] = 999
+    with pytest.raises(TypeError):
+        manifest.metadata["nested"]["values"] = [3]
+
+    # to_dict still returns plain JSON-native copies.
+    assert manifest.to_dict()["metadata"]["nested"]["values"] == [1, 2]
+    assert store.verify(manifest) is True
