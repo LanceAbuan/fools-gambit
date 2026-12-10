@@ -614,3 +614,35 @@ def test_ema_eval_copy_is_built_lazily(tmp_path, monkeypatch):
     # Only the final iteration takes the snapshot/gate path; earlier
     # iterations have no checkpoint/export/gate to consume the copy.
     assert calls["apply_to"] == 1
+
+
+def test_ema_decay_is_validated():
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="ema_decay"):
+        replace(SMOKE_PROFILE, ema_decay=1.0)
+    with pytest.raises(ValueError, match="ema_decay"):
+        replace(SMOKE_PROFILE, ema_decay=-0.1)
+    with pytest.raises(ValueError, match="ema_min_iteration"):
+        replace(SMOKE_PROFILE, ema_min_iteration=-1)
+    assert replace(SMOKE_PROFILE, ema_decay=0.999).ema_decay == 0.999
+
+
+def test_run_training_disables_fastpath_for_python_profile(tmp_path):
+    pytest.importorskip("gambit_core")
+    from dataclasses import replace
+
+    from training.fastpath import disable_fastpath, enable_fastpath, fastpath_enabled
+
+    enable_fastpath()
+    try:
+        profile = replace(SMOKE_PROFILE, use_fastpath=False, iterations=1)
+        run_training(
+            profile,
+            run_id="no-fastpath",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+        )
+        assert fastpath_enabled() is False
+    finally:
+        disable_fastpath()

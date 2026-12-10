@@ -251,6 +251,14 @@ class TrainingProfile:
                 "censored_value_policy must be 'draw' or 'root', "
                 f"got {self.censored_value_policy!r}"
             )
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError(
+                f"ema_decay must be in [0, 1), got {self.ema_decay!r}"
+            )
+        if self.ema_min_iteration < 0:
+            raise ValueError(
+                f"ema_min_iteration must be >= 0, got {self.ema_min_iteration!r}"
+            )
 
 
 SMOKE_PROFILE = TrainingProfile(
@@ -980,6 +988,12 @@ def run_training(
         from .fastpath import enable_fastpath
 
         enable_fastpath()
+    else:
+        # The fastpath is process-global: a previous run in this process
+        # must not leak Rust semantics into a Python-requested profile.
+        from .fastpath import disable_fastpath
+
+        disable_fastpath()
     rust_backend = profile.selfplay_backend == "rust_workers"
     onnx_dir = paths.root / "onnx"
     spool_dir = Path(profile.spool_dir) if profile.spool_dir else paths.root / "spool"
