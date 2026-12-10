@@ -1,4 +1,4 @@
-﻿"""Phase F slice F-3: replay backend selection + run-state RNG persistence."""
+"""Phase F slice F-3: replay backend selection + run-state RNG persistence."""
 from __future__ import annotations
 
 from dataclasses import replace
