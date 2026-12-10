@@ -521,6 +521,34 @@ def _save_checkpoint(
     log.info("[CKPT] saved %s", resolved)
 
 
+def _journal_has_gate_event(
+    journal: object,
+    *,
+    run_id: str,
+    checkpoint: str,
+    opponent: str,
+) -> bool:
+    """True when this gate's arena event is already journaled.
+
+    A crash after the journal append but before the resumable state save
+    replays the same gate; without this guard the feed shows the arena
+    twice. Only the tail is scanned because a replay happens immediately.
+    """
+
+    read = getattr(journal, "read", None)
+    if read is None:
+        return False
+    for event in read(limit=5000):
+        if (
+            event.get("kind") == "arena"
+            and event.get("run_id") == run_id
+            and event.get("checkpoint") == checkpoint
+            and event.get("opponent") == opponent
+        ):
+            return True
+    return False
+
+
 def _load_champion(
     checkpoint_path: Path, device: torch.device
 ) -> tuple[GambitNet, str, float] | None:
@@ -1729,32 +1757,38 @@ def run_training(
                 if last_match is not None
                 else None
             )
-            journal.append(
-                build_gate_journal_event(
-                    GateEventInputs(
-                        iteration=iteration,
-                        checkpoint_tag=tag,
-                        opponent=opponent_for_event,
-                        match=last_match,
-                        promote=promote,
-                        decision=last_decision,
-                        candidate_glicko=candidate_glicko_after,
-                        champion_glicko=champion_glicko_after,
-                        honesty=honesty,
-                        sprt_elo0=profile.ladder.sprt_elo0,
-                        sprt_elo1=profile.ladder.sprt_elo1,
-                        sprt_alpha=profile.ladder.sprt_alpha,
-                        sprt_beta=profile.ladder.sprt_beta,
-                        champion_elo=champion_elo,
-                        loss=last_loss,
-                        policy_loss=last_policy_loss,
-                        value_loss=last_value_loss,
-                        encoder_version=encoder_version,
-                        regime=regime.name,
-                        run_id=resolved_run_id,
+            if not _journal_has_gate_event(
+                journal,
+                run_id=resolved_run_id,
+                checkpoint=tag,
+                opponent=opponent_for_event,
+            ):
+                journal.append(
+                    build_gate_journal_event(
+                        GateEventInputs(
+                            iteration=iteration,
+                            checkpoint_tag=tag,
+                            opponent=opponent_for_event,
+                            match=last_match,
+                            promote=promote,
+                            decision=last_decision,
+                            candidate_glicko=candidate_glicko_after,
+                            champion_glicko=champion_glicko_after,
+                            honesty=honesty,
+                            sprt_elo0=profile.ladder.sprt_elo0,
+                            sprt_elo1=profile.ladder.sprt_elo1,
+                            sprt_alpha=profile.ladder.sprt_alpha,
+                            sprt_beta=profile.ladder.sprt_beta,
+                            champion_elo=champion_elo,
+                            loss=last_loss,
+                            policy_loss=last_policy_loss,
+                            value_loss=last_value_loss,
+                            encoder_version=encoder_version,
+                            regime=regime.name,
+                            run_id=resolved_run_id,
+                        )
                     )
                 )
-            )
 
             # --- FS-5: persist resumable state at every checkpoint ------------
             save_run_state(
