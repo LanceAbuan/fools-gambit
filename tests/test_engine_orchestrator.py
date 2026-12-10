@@ -269,3 +269,37 @@ def test_invalid_events_and_state_are_rejected():
         TransitionKey("run", -1, 0, RunPhase.COLLECT)
     with pytest.raises(OrchestratorError):
         TransitionKey("run", 0, 0, "not-a-phase")
+
+def test_replay_matches_repeated_apply_over_long_chain():
+    machine = RunStateMachine(max_iterations=25)
+    phases = (
+        RunPhase.COLLECT,
+        RunPhase.COMMIT_DATA,
+        RunPhase.OPTIMIZE,
+        RunPhase.PUBLISH,
+        RunPhase.EVALUATE,
+        RunPhase.COMMIT_STATE,
+    )
+    events = []
+    for iteration in range(25):
+        for phase in phases:
+            publish = phase is RunPhase.PUBLISH
+            events.append(
+                event(
+                    phase,
+                    iteration=iteration,
+                    payload={"artifact_name": f"art-{iteration}"} if publish else None,
+                    artifact_id=f"{iteration:064x}" if publish else None,
+                )
+            )
+    # Duplicate delivery of the last event must be an idempotent no-op.
+    events.append(events[-1])
+
+    state = machine.initial("run-1")
+    for item in events:
+        state = machine.apply(state, item)
+    replayed = machine.replay("run-1", events)
+
+    assert replayed.to_dict() == state.to_dict()
+    assert len(replayed.history) == 150
+    assert replayed.artifact_for("art-24") == f"{24:064x}"

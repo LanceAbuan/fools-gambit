@@ -431,22 +431,9 @@ class RunStateMachine:
         )
 
         from_phase = state.phase
-        iteration = state.iteration
-        attempt = state.attempt
-        if event.action == "retry":
-            to_phase = from_phase
-            attempt += 1
-        elif event.action == "fail":
-            to_phase = RunPhase.FAILED
-        elif from_phase is RunPhase.COMMIT_STATE:
-            if self.max_iterations is not None and iteration + 1 >= self.max_iterations:
-                to_phase = RunPhase.COMPLETED
-            else:
-                to_phase = RunPhase.COLLECT
-                iteration += 1
-                attempt = 0
-        else:
-            to_phase = _NEXT_PHASE[from_phase]
+        to_phase, iteration, attempt = self._advance(
+            from_phase, state.iteration, state.attempt, event.action
+        )
 
         record = TransitionRecord(
             key=event.key,
@@ -479,21 +466,112 @@ class RunStateMachine:
             schema_version=state.schema_version,
         )
 
+    def _advance(
+        self,
+        phase: RunPhase,
+        iteration: int,
+        attempt: int,
+        action: str,
+    ) -> tuple[RunPhase, int, int]:
+        """Pure phase/iteration/attempt transition (shared by apply/replay)."""
+
+        if action == "retry":
+            return phase, iteration, attempt + 1
+        if action == "fail":
+            return RunPhase.FAILED, iteration, attempt
+        if phase is RunPhase.COMMIT_STATE:
+            if self.max_iterations is not None and iteration + 1 >= self.max_iterations:
+                return RunPhase.COMPLETED, iteration, attempt
+            return RunPhase.COLLECT, iteration + 1, 0
+        return _NEXT_PHASE[phase], iteration, attempt
+
     def transition(self, state: RunState, event: RunEvent) -> RunState:
         """Alias for :meth:`apply`, for callers that prefer transition language."""
 
         return self.apply(state, event)
 
     def replay(self, run_id: str, events: Iterable[RunEvent | EventRecord] | None) -> RunState:
+        """Replay events to the final state.
+
+        Uses a mutable accumulator instead of constructing (and fully
+        re-validating) a RunState per event, which made replay quadratic in
+        the event count. The returned state is identical to repeated
+        :meth:`apply` calls; a single RunState validation runs at the end.
+        """
+
         state = self.initial(run_id)
         if events is None:
             return state
         _require(isinstance(events, Iterable), "events must be iterable")
+
+        phase = state.phase
+        iteration = state.iteration
+        attempt = state.attempt
+        applied: dict[TransitionKey, str] = {}
+        applied_order: list[AppliedTransition] = []
+        artifacts: list[ArtifactBinding] = list(state.artifacts)
+        history: list[TransitionRecord] = []
+
         for event in events:
             if isinstance(event, EventRecord):
                 event = RunEvent.from_event_record(event)
-            state = self.apply(state, event)
-        return state
+            _require(isinstance(event, RunEvent), "event must be a RunEvent")
+            _require(event.key.run_id == run_id, "event belongs to a different run")
+
+            known = applied.get(event.key)
+            if known is not None:
+                if known == event.fingerprint:
+                    continue
+                raise IdempotencyError("transition key reused with different content")
+
+            _require(phase not in _TERMINAL, f"run is already {phase.value}", TransitionError)
+            _require(
+                event.key.iteration == iteration
+                and event.key.attempt == attempt
+                and event.key.phase == phase,
+                "event is not valid for the current phase/iteration/attempt",
+                TransitionError,
+            )
+
+            from_phase = phase
+            phase, iteration, attempt = self._advance(
+                phase, iteration, attempt, event.action
+            )
+            history.append(
+                TransitionRecord(
+                    key=event.key,
+                    action=event.action,
+                    event_id=event.event_id,
+                    from_phase=from_phase,
+                    to_phase=phase,
+                    payload=event.payload,
+                    artifact_id=event.artifact_id,
+                )
+            )
+            applied[event.key] = event.fingerprint
+            applied_order.append(AppliedTransition(event.key, event.fingerprint))
+
+            if event.artifact_id is not None:
+                if "artifact_name" in event.payload:
+                    name = event.payload["artifact_name"]
+                    _text("artifact_name", name)
+                else:
+                    name = f"{event.key.iteration}:{event.key.phase.value}"
+                artifacts = [binding for binding in artifacts if binding.name != name]
+                artifacts.append(
+                    ArtifactBinding(name=name, artifact_id=event.artifact_id)
+                )
+
+        return RunState(
+            run_id=run_id,
+            iteration=iteration,
+            attempt=attempt,
+            phase=phase,
+            applied=tuple(applied_order),
+            artifacts=tuple(artifacts),
+            history=tuple(history),
+            schema_version=state.schema_version,
+        )
 
 
 def replay_event_records(
