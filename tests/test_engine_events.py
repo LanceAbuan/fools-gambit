@@ -132,3 +132,50 @@ def test_event_record_rejects_non_finite_timestamp():
     with pytest.raises(EventValidationError, match="finite"):
         make_record(ts=float("nan")
 )
+
+def test_payload_is_json_normalized_on_append(tmp_path):
+    path = tmp_path / "events.jsonl"
+    payload = {"tuple": (1, 2), 3: "int-key", "items": [1]}
+    with EventLog(path, "run-1") as log:
+        record = log.append("x", payload)
+
+    # In-memory record equals the persisted representation and is detached
+    # from caller mutation.
+    assert record.payload == {"tuple": [1, 2], "3": "int-key", "items": [1]}
+    assert list(read_events(path)) == [record]
+    payload["items"].append(2)
+    assert record.payload["items"] == [1]
+
+
+def test_reopen_rejects_foreign_run_id(tmp_path):
+    path = tmp_path / "events.jsonl"
+    with EventLog(path, "run-A") as log:
+        log.append("x", {})
+
+    with pytest.raises(EventValidationError, match="run-A"):
+        EventLog(path, "run-B")
+
+
+def test_reopen_truncates_torn_tail(tmp_path):
+    path = tmp_path / "events.jsonl"
+    with EventLog(path, "run-1") as log:
+        log.append("one", {"a": 1})
+    with path.open("ab") as handle:
+        handle.write(b'{"schema_version": "1", "run_id": "run-1", "seq": 2')
+
+    with EventLog(path, "run-1") as log:
+        record = log.append("two", {})
+
+    assert record.seq == 2
+    assert [event.kind for event in read_events(path)] == ["one", "two"]
+
+
+def test_reopen_keeps_malformed_complete_line_for_read_events_to_reject(tmp_path):
+    path = tmp_path / "events.jsonl"
+    good = json.dumps(make_record().to_dict())
+    path.write_text(f"{good}\n{{not valid json}}\n", encoding="utf-8")
+
+    # The bad line ends with a newline, so it is real corruption, not a
+    # torn tail: EventLog must not silently drop it.
+    with pytest.raises(EventLogError):
+        EventLog(path, "run-test")
