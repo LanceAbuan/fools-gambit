@@ -1,8 +1,9 @@
-"""Small, stdlib-only, append-only JSONL event contracts for training runs."""
+﻿"""Small, stdlib-only, append-only JSONL event contracts for training runs."""
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Self
 
 EVENT_SCHEMA_VERSION = "1"
+log = logging.getLogger(__name__)
 _FIELD_NAMES = ("schema_version", "run_id", "seq", "kind", "ts", "payload")
 _FIELDS = frozenset(_FIELD_NAMES)
 
@@ -62,9 +64,16 @@ class EventRecord:
         if not valid_ts:
             raise EventValidationError("ts must be a finite number")
         try:
-            json.dumps(self.payload, allow_nan=False, separators=(",", ":"))
+            serialized = json.dumps(
+                self.payload, allow_nan=False, separators=(",", ":")
+            )
         except (TypeError, ValueError, OverflowError, RecursionError) as exc:
             raise EventValidationError(f"payload is not JSON-serializable: {exc}") from exc
+        # Store the JSON-normalized payload: the in-memory record must equal
+        # what a reader gets back (tuples become lists, int keys become
+        # strings), and it must be detached from caller mutation so replay
+        # cannot diverge from crash recovery.
+        object.__setattr__(self, "payload", json.loads(serialized))
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-object representation of this record."""
@@ -132,11 +141,45 @@ class EventLog:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists() and self.path.stat().st_size:
-            self._next_seq = max((event.seq for event in read_events(self.path)), default=0) + 1
+            self._recover_partial_tail()
+            existing = list(read_events(self.path))
+            foreign = next(
+                (event for event in existing if event.run_id != self.run_id), None
+            )
+            if foreign is not None:
+                raise EventValidationError(
+                    f"event log {self.path} belongs to run {foreign.run_id!r}, "
+                    f"not {self.run_id!r}"
+                )
+            self._next_seq = max((event.seq for event in existing), default=0) + 1
             with self.path.open("rb") as handle:
                 handle.seek(-1, os.SEEK_END)
                 self._needs_newline = handle.read(1) != b"\n"
         self._file = self.path.open("ab", buffering=0)
+
+    def _recover_partial_tail(self) -> None:
+        """Truncate a torn final record left by a crash mid-append.
+
+        Complete records always end with a newline, so a non-newline tail
+        is an incomplete write. Truncating to the last newline restores a
+        readable log; a malformed line that *does* end with a newline is
+        real corruption and is left for ``read_events`` to reject.
+        """
+
+        with self.path.open("rb") as handle:
+            data = handle.read()
+        if data.endswith(b"\n"):
+            return
+        keep = data.rfind(b"\n") + 1
+        log.warning(
+            "truncating torn event tail in %s (%d bytes)",
+            self.path,
+            len(data) - keep,
+        )
+        with self.path.open("r+b") as handle:
+            handle.truncate(keep)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def _write_durable(self, data: bytes) -> None:
         self._file.seek(0, os.SEEK_END)
