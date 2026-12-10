@@ -1,17 +1,17 @@
-"""WP-C training pipeline v2 — the self-play -> optimize -> gate loop.
+"""WP-C training pipeline v2 â€” the self-play -> optimize -> gate loop.
 
 Orchestrates (all CPU-safe; CUDA used when available):
-  1. regime config + lineage (`runs/<regime>/<run-id>/`, §5.2)
-  2. data collection via the regime's provider (FS-3) — parallel games feed the
+  1. regime config + lineage (`runs/<regime>/<run-id>/`, Â§5.2)
+  2. data collection via the regime's provider (FS-3) â€” parallel games feed the
      queued evaluator (`training.evaluator`, FS-4) when parallel_games > 1
   3. replay-buffer sampling + optimization (reuses legacy `TrainingBuffer`)
-  4. wall-clock checkpoint ladder + arena gating (§5.1, `ladder.py`)
+  4. wall-clock checkpoint ladder + arena gating (Â§5.1, `ladder.py`)
   5. arena ledger JSONL + metrics feed (`ledger.py`)
   6. resumable state at every checkpoint (FS-5, `resume.py`) + per-regime HF
      upload (`hf.py`) + the FS-6 training journal (`journal.py`)
 
 `scripts/train.py` is a thin CLI over `run_training`; tests import it directly.
-Profiles are dataclasses — `smoke` finishes in well under two minutes on CPU,
+Profiles are dataclasses â€” `smoke` finishes in well under two minutes on CPU,
 `night` is the real run the orchestrator starts.
 """
 from __future__ import annotations
@@ -110,8 +110,8 @@ class LRStepSchedule:
     """Step learning-rate decay on ABSOLUTE iteration milestones (WP-A).
 
     The LR for iteration `i` is ``base_lr * gamma ** (#milestones <= i)``.
-    Because the rung depends only on the absolute iteration number — never on
-    steps-since-start — the schedule is stable under `--resume` from any
+    Because the rung depends only on the absolute iteration number â€” never on
+    steps-since-start â€” the schedule is stable under `--resume` from any
     iteration: a run resumed at iteration 350 lands on exactly the rung it
     would have been on had it never stopped.
 
@@ -252,6 +252,14 @@ class TrainingProfile:
                 "censored_value_policy must be 'draw' or 'root', "
                 f"got {self.censored_value_policy!r}"
             )
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError(
+                f"ema_decay must be in [0, 1), got {self.ema_decay!r}"
+            )
+        if self.ema_min_iteration < 0:
+            raise ValueError(
+                f"ema_min_iteration must be >= 0, got {self.ema_min_iteration!r}"
+            )
 
 
 SMOKE_PROFILE = TrainingProfile(
@@ -286,14 +294,14 @@ NIGHT_PROFILE = TrainingProfile(
     parallel_games=16,
 )
 
-# WP-A: throughput knobs on top of `night` — the live run's profile is NOT
+# WP-A: throughput knobs on top of `night` â€” the live run's profile is NOT
 # edited in place (its on-disk state must stay resumable byte-identically).
 # Changes: parallel_games 16->32 (exactly at MAX_PARALLEL_GAMES), sims
 # 400->600, train_steps 64->96, batch_size 256->512, min_examples 64->128,
 # plus the step-decay LR schedule (x0.5 at iterations 200/400/600/800).
 # The arena stays at the section 5.1 reduced settings (128 sims / 16 games).
 #
-# WP-D (AMENDED — B3 capacity bump DEFERRED, orchestrator decision): the v2
+# WP-D (AMENDED â€” B3 capacity bump DEFERRED, orchestrator decision): the v2
 # net stays 10 blocks x 128 filters. Residual conv shapes depend on the
 # filter count ([128,128,3,3] vs [160,160,3,3]), so a 12x160 tower could not
 # accept the v1 tower's weights and the warm-start would be impossible; at
@@ -422,7 +430,7 @@ def _utc_run_id() -> str:
 # stamp is DERIVED from model.config.in_channels (never hardcoded per run) so
 # the current 29-plane runs stamp encoder_version=1 honestly and a future v2
 # profile stamps 2 automatically. NUM_PLANES_V2 (=104) and ENCODER_VERSION
-# (=2) are re-exported here from training.encoder — the plan's constants.
+# (=2) are re-exported here from training.encoder â€” the plan's constants.
 _ENCODER_VERSION_BY_PLANES: dict[int, int] = {NUM_PLANES: 1, NUM_PLANES_V2: ENCODER_VERSION}
 
 
@@ -554,7 +562,7 @@ def _load_champion(
 ) -> tuple[GambitNet, str, float] | None:
     """Load a champion checkpoint file; None when absent or incompatible.
 
-    WP-C: the head layout branches on the checkpoint's config — a `wdl`
+    WP-C: the head layout branches on the checkpoint's config â€” a `wdl`
     checkpoint rebuilds with 3 value logits, a pre-WP-C `scalar` checkpoint
     (whose config dict lacks the `value_head` key) loads exactly as before
     via the `ModelConfig.value_head` default.
@@ -653,7 +661,7 @@ def _apply_init_checkpoint(model: GambitNet, path: Path) -> None:
 
     Raises on an unreadable, architecture-incompatible or config-mismatched
     file: an explicit seed that silently degraded to random init would restart
-    training from scratch without anyone noticing — the opposite of what the
+    training from scratch without anyone noticing â€” the opposite of what the
     warm-start exists for. The optimizer is intentionally untouched (fresh
     Adam); v1 checkpoints carry no optimizer state and the restart starts a
     new Adam on the transferred weights (noted in the artifact metadata).
@@ -668,7 +676,7 @@ def _apply_init_checkpoint(model: GambitNet, path: Path) -> None:
         if saved_in != model.config.in_channels:
             raise ValueError(
                 f"init checkpoint {path} is {saved_in}-plane; this run needs "
-                f"{model.config.in_channels} — build the matching artifact "
+                f"{model.config.in_channels} â€” build the matching artifact "
                 "with scripts/warmstart_v2.py"
             )
     model.load_state_dict(state)
@@ -691,7 +699,7 @@ def _apply_lr_schedule(
     With a schedule, the LR is a pure function of the ABSOLUTE iteration
     number (`LRStepSchedule.lr_at`), so `--resume` from any iteration lands on
     the correct rung. With no schedule (every pre-existing profile) the
-    optimizer is left exactly as constructed — constant regime LR, untouched.
+    optimizer is left exactly as constructed â€” constant regime LR, untouched.
     """
     if schedule is None:
         if not optimizer.param_groups:
@@ -858,10 +866,10 @@ def run_training(
         iteration_start = 0
         if is_resume:
             log.warning(
-                "[RESUME] no persisted state for run %s — starting from iteration 0", resolved_run_id
+                "[RESUME] no persisted state for run %s â€” starting from iteration 0", resolved_run_id
             )
         if init_checkpoint is not None:
-            # WP-D: the explicit seed wins over any regime warm-start spec —
+            # WP-D: the explicit seed wins over any regime warm-start spec â€”
             # a named artifact is the more specific instruction.
             _apply_init_checkpoint(model, Path(init_checkpoint))
         else:
@@ -882,14 +890,14 @@ def run_training(
                 "rebuilding the shadow from restored weights"
             )
 
-    # --- reigning champion (regime-level pointer, §5.1) ---------------------
+    # --- reigning champion (regime-level pointer, Â§5.1) ---------------------
     # A resumed run first tries ITS OWN checkpoint for the restored champion
     # tag (exact rebuild), then falls back to the regime pointer.
     champion_model: GambitNet | None = None
     # FB-2: the champion's tag and its checkpoint path are resolved TOGETHER
     # (one checkpoint object) and carried as a pair everywhere, so the
     # champion.json writer can never pair one checkpoint's tag with another's
-    # path — the observed corruption (`runs/scratch/champion.json` exhibited
+    # path â€” the observed corruption (`runs/scratch/champion.json` exhibited
     # tag ckpt-001536-0768 with a path pointing at a different file).
     champion_ckpt_path: Path | None = None
     pointer = _load_champion_pointer(champion_file)
@@ -997,7 +1005,7 @@ def run_training(
     effective_stream = (
         profile.stream_games if profile.stream_games is not None else regime.stream_moves
     )
-    # FS-6b: game ids are unique across the WHOLE run — iteration i owns the
+    # FS-6b: game ids are unique across the WHOLE run â€” iteration i owns the
     # slot block [i*N, (i+1)*N), built fresh per loop pass below, so journal
     # events from different iterations (and across a resume) never interleave
     # in one slot on the client's board grid.
@@ -1010,6 +1018,12 @@ def run_training(
         from .fastpath import enable_fastpath
 
         enable_fastpath()
+    else:
+        # The fastpath is process-global: a previous run in this process
+        # must not leak Rust semantics into a Python-requested profile.
+        from .fastpath import disable_fastpath
+
+        disable_fastpath()
     rust_backend = profile.selfplay_backend == "rust_workers"
     onnx_dir = paths.root / "onnx"
     spool_dir = Path(profile.spool_dir) if profile.spool_dir else paths.root / "spool"
@@ -1048,7 +1062,7 @@ def run_training(
             log.info("[SELFPLAY] parallel_games=%d via the queued evaluator", effective_parallel)
 
         # Phase C: the optimize step runs through the engine Learner boundary
-        # (TorchLearner) — proven bit-exact against the former inline math by
+        # (TorchLearner) â€” proven bit-exact against the former inline math by
         # tests/test_torch_learner.py. Loss values, gradients, grad-clip,
         # optimizer steps, and EMA updates are behavior-identical.
         learner = TorchLearner(
@@ -1061,7 +1075,7 @@ def run_training(
         )
 
         for iteration in range(iteration_start, profile.iterations):
-            # --- collect (provider-driven, §5.2) ----------------------------
+            # --- collect (provider-driven, Â§5.2) ----------------------------
             _beat("collect", iteration=iteration)
             model.eval()
             if rust_backend:
@@ -1086,7 +1100,7 @@ def run_training(
                 playout_cap_full_prob=regime.playout_cap_full_prob,
                 playout_cap_fast_fraction=regime.playout_cap_fast_fraction,
                 playout_cap_start_ply=regime.playout_cap_start_ply,
-                # WP-D: recorded example planes match the model's encoder —
+                # WP-D: recorded example planes match the model's encoder â€”
                 # 104-plane v2 models train on move-stack-history encodings.
                 encoder_version=encoder_version,
             )
@@ -1248,10 +1262,10 @@ def run_training(
                     log.info("[TRAIN] buffer too small (%s), skipping step", len(buffer))
                     break
                 # Phase C: the optimize step lives behind the engine Learner
-                # boundary (bit-exact with the former inline math — see
+                # boundary (bit-exact with the former inline math â€” see
                 # tests/test_torch_learner.py). Device movement, WP2 masking,
                 # TRN-001 W/D/L targets, grad-clip, and EMA are all inside.
-                # NOTE: named step_metrics — `metrics` is the MetricsWriter
+                # NOTE: named step_metrics â€” `metrics` is the MetricsWriter
                 # instance for data/metrics.json; shadowing it here would make
                 # the per-iteration dashboard writes hit a throwaway dict.
                 if len(batch) == 5:
@@ -1350,14 +1364,35 @@ def run_training(
                 except Exception:
                     log.exception("[EVAL] scoring failed; continuing without it")
 
-            # WP4: one EMA eval copy per iteration - the export, the
-            # checkpoint and the gate candidate all use it once the EMA
-            # warmup window has passed (None -> live weights).
-            eval_model = None
-            if ema is not None and iteration >= profile.ema_min_iteration:
-                eval_model = copy.deepcopy(model)
-                ema.apply_to(eval_model)
-                eval_model.eval()
+            # WP4: build the EMA eval copy lazily. Only iterations that
+            # actually export, checkpoint, or gate need it; a full
+            # deepcopy + shadow apply on every other iteration is waste.
+            # Loop-varying values are bound as defaults so the helpers are
+            # not late-binding closures (B023).
+            eval_holder: dict[str, object] = {"built": False, "model": None}
+
+            def resolve_eval_model(
+                holder: dict[str, object] = eval_holder,
+                base_model: torch.nn.Module = model,
+                ema_weights: object = ema,
+                ready: bool = ema is not None
+                and iteration >= profile.ema_min_iteration,
+            ) -> torch.nn.Module | None:
+                if not holder["built"]:
+                    holder["built"] = True
+                    if ready and ema_weights is not None:
+                        candidate = copy.deepcopy(base_model)
+                        ema_weights.apply_to(candidate)
+                        candidate.eval()
+                        holder["model"] = candidate
+                return holder["model"]  # type: ignore[return-value]
+
+            def export_weights(
+                resolve: object = resolve_eval_model,
+                base_model: torch.nn.Module = model,
+            ) -> torch.nn.Module:
+                resolved = resolve()
+                return base_model if resolved is None else resolved
 
             if rust_backend:
                 # WP-H H4: publish the current weights to the worker fleet
@@ -1367,7 +1402,7 @@ def run_training(
                 try:
                     prev_weight_version = current_weight_version
                     pointer = export_model_to_onnx(
-                        eval_model if eval_model is not None else model,
+                        export_weights(),
                         onnx_dir,
                         weight_version=max(summary.steps, current_weight_version + 1),
                     )
@@ -1415,7 +1450,7 @@ def run_training(
                 }
             )
 
-            # --- ladder + arena gate (§5.1) ---------------------------------
+            # --- ladder + arena gate (Â§5.1) ---------------------------------
             model.eval()
             # Dashboard freshness: metrics.json used to be written ONLY inside
             # the gate branch, so between gates the site showed Elo/games from
@@ -1462,7 +1497,7 @@ def run_training(
                     tag = f"ckpt-{summary.steps:06d}-{summary.games_played:04d}"
                     ckpt_path = paths.checkpoints / f"{tag}.pt"
                     _save_checkpoint(
-                        eval_model if eval_model is not None else model,
+                        export_weights(),
                         ckpt_path,
                         tag,
                         regime.name,
@@ -1515,7 +1550,7 @@ def run_training(
             tag = f"ckpt-{summary.steps:06d}-{summary.games_played:04d}"
             ckpt_path = paths.checkpoints / f"{tag}.pt"
             _save_checkpoint(
-                eval_model if eval_model is not None else model,
+                export_weights(),
                 ckpt_path, tag, regime.name, resolved_run_id, summary.steps, summary.games_played,
             )
             summary.checkpoints.append(tag)
@@ -1568,10 +1603,10 @@ def run_training(
             else:
                 # U9: LadderConfig is the single source of truth for the SPRT
                 # knobs; they are copied onto the match config so `Arena.match`
-                # can stop sequentially (gate economics — decisive matches
+                # can stop sequentially (gate economics â€” decisive matches
                 # cost fewer games; at 16-game gates this is a provable no-op).
                 # FB-1: every gate event seeds a FRESH opening set from
-                # f(run_seed, gate_index) — gate_index is the ABSOLUTE
+                # f(run_seed, gate_index) â€” gate_index is the ABSOLUTE
                 # iteration number, so a resumed run reproduces the opening
                 # set of the gate it stopped at. Openings are mirrored across
                 # color pairs and logged in the gate record below.
@@ -1606,7 +1641,7 @@ def run_training(
 
                 _beat("gate", iteration=iteration)
                 match: MatchResult = _arena_match(
-                    eval_model if eval_model is not None else model,
+                    export_weights(),
                     champion_model, device, arena_config, tag, champion_tag or "unknown",
                     on_progress=_gate_progress,
                 )
@@ -1624,7 +1659,7 @@ def run_training(
                         opening_seed=gate_seed + 10_000_000,
                     )
                     confirm_match = _arena_match(
-                        eval_model if eval_model is not None else model,
+                        export_weights(),
                         champion_model, device, confirm_config, tag,
                         champion_tag or "unknown",
                         on_progress=_gate_progress,
@@ -1640,7 +1675,7 @@ def run_training(
                 _, champion_elo = update_elo(
                     provisional_elo, champion_elo, match, profile.ladder.k_factor
                 )
-                # U9: both parties take a Glicko-2 update from the same games —
+                # U9: both parties take a Glicko-2 update from the same games â€”
                 # the candidate keeps its own record even when it does not
                 # promote (previously candidates had no rating record at all).
                 candidate_glicko = GlickoRating()
@@ -1706,7 +1741,7 @@ def run_training(
             # FB-2: tag and path come from the SAME resolved checkpoint object
             # (`champion_ckpt_path` moves with `champion_tag` at every
             # baseline/promote/hold), and the writer asserts
-            # `tag == Path(path).stem` before touching champion.json — a
+            # `tag == Path(path).stem` before touching champion.json â€” a
             # champion that HOLDS keeps its own checkpoint's pointer, never
             # the losing candidate's path under the champion's tag (the
             # observed corruption).
@@ -1875,7 +1910,7 @@ def _arena_match(
     *,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> MatchResult:
-    """Candidate vs champion, both colors, reduced sims (§5.1)."""
+    """Candidate vs champion, both colors, reduced sims (Â§5.1)."""
     arena = Arena(
         BatchNNEvaluator(candidate, device),
         BatchNNEvaluator(champion, device),
@@ -1901,7 +1936,7 @@ def _save_champion(
     series; older pointers without the key are read fine.
 
     FB-2: `tag` and `checkpoint_path` must be one resolved checkpoint object.
-    The writer asserts ``tag == Path(checkpoint_path).stem`` BEFORE writing —
+    The writer asserts ``tag == Path(checkpoint_path).stem`` BEFORE writing â€”
     a divergent pair (champion's tag under a different checkpoint's path, the
     corruption observed on runs/scratch/champion.json) raises instead of
     poisoning every downstream reader (resume champion load, warm start,
@@ -1911,7 +1946,7 @@ def _save_champion(
     if tag != resolved.stem:
         raise ValueError(
             "champion pointer integrity (FB-2): refusing to write "
-            f"{champion_file} — tag {tag!r} does not match checkpoint "
+            f"{champion_file} â€” tag {tag!r} does not match checkpoint "
             f"filename {resolved.name!r}; tag and path must come from the "
             "same resolved checkpoint object"
         )
@@ -1931,7 +1966,7 @@ def _save_champion(
     # replace the last valid pointer (and its Elo lineage) on disk.
     _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))
 
-    # Plan §9 step 1 (additive): also publish the same checkpoint as an
+    # Plan Â§9 step 1 (additive): also publish the same checkpoint as an
     # immutable, verified manifest bundle + channel pointer. Today's files
     # remain authoritative; manifest serving is preferred once present.
     # Best-effort: a manifest failure must never break the training run.
