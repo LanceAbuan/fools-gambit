@@ -127,3 +127,12 @@ def test_manifest_tampering_is_detected_on_read(tmp_path):
         store.read_manifest(manifest.artifact_id)
     with pytest.raises(ArtifactError, match="artifact_id"):
         store.verify(manifest)
+
+def test_non_canonical_paths_are_rejected(tmp_path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    for name in ("./w", "a//b", "a/./b"):
+        with pytest.raises(ArtifactError, match="non-canonical"):
+            store.write({name: b"x"}, kind="model")
+
+    manifest = store.write({"a/b": b"x", "w": b"y"}, kind="model")
+    assert set(manifest.files) == {"a/b", "w"}
