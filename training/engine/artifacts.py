@@ -48,6 +48,13 @@ def _validate_relative_name(name: str) -> PurePosixPath:
     path = PurePosixPath(name)
     _require(not path.is_absolute() and bool(path.parts) and ".." not in path.parts
              and not name.endswith("/") and not PureWindowsPath(name).drive, f"unsafe path: {name!r}")
+    # Reject aliases: PurePosixPath collapses "./w" and "a//b" to "w" and
+    # "a/b", but callers used the original spelling as the manifest key,
+    # so two aliases wrote the same file twice and verification failed.
+    _require(
+        path.as_posix() == name,
+        f"non-canonical artifact path: {name!r}",
+    )
     return path
 
 def _safe_join(base: Path, name: str) -> Path:
