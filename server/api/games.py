@@ -40,7 +40,7 @@ async def game_pgn(gid: str, request: Request) -> PlainTextResponse:
     authenticated session.
     """
     try:
-        session = engine.get_session(gid)
+        session = await engine.aget_session(gid)
     except engine.NotFound:
         raise HTTPException(status_code=404, detail=f"game {gid} not found") from None
     require_play_token(session, request)
