@@ -96,12 +96,27 @@ export function Board({
   };
 
   if (readOnly) {
+    const turn = fen.trim().split(/\s+/)[1];
+    const turnLabel =
+      turn === 'b' ? 'black to move' : turn === 'w' ? 'white to move' : 'side unknown';
+    const piecesLabel =
+      squares
+        .filter((entry) => entry.piece)
+        .map(
+          (entry) =>
+            `${entry.piece?.color === 'w' ? 'white' : 'black'} ${
+              PIECE_NAMES[entry.piece?.type ?? 'p']
+            } ${entry.square}`,
+        )
+        .join(', ') || 'none';
+    const moveLabel = lastMove ? `, last move ${lastMove.from}${lastMove.to}` : '';
+    const checkLabel = checkSquare ? `, ${checkSquare} in check` : '';
     return (
       <div className="board-scroll">
         <div
           className="board board--readonly"
           role="img"
-          aria-label={`Chess position. ${fen}`}
+          aria-label={`Chess position, ${turnLabel}${moveLabel}${checkLabel}. Pieces: ${piecesLabel}`}
           data-interactive={false}
         >
           {squares.map((entry, index) => {

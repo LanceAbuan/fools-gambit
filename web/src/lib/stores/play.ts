@@ -11,8 +11,10 @@ export interface PlayState {
   game: GameState | null;
   status: PlayStatus;
   error: string | null;
+  errorSeq: number;
   newGame: (input: NewGameRequest) => Promise<GameState | null>;
   loadGame: (gameId: string) => Promise<GameState | null>;
+  syncGame: (gameId: string) => Promise<boolean>;
   move: (input: MoveRequest) => Promise<boolean>;
   undo: () => Promise<boolean>;
   resign: () => Promise<boolean>;
@@ -35,6 +37,7 @@ const initial = {
   game: null,
   status: 'idle' as PlayStatus,
   error: null,
+  errorSeq: 0,
 };
 
 function errorMessage(error: unknown): string {
@@ -62,6 +65,12 @@ export function createPlayStore(client: ApiClient = api) {
         const created = await client.newGame(input);
         if (gen !== generation) return null;
         const token = created.play_token ?? null;
+        const game = await client.getGameState(created.game_id, token);
+        if (gen !== generation) return null;
+        // Publish game state first, then the matching session capability, so
+        // useLiveGame never sees a mismatched (session, game) pair and issues a
+        // duplicate load on a fresh game.
+        set({ gameId: created.game_id, game, status: 'playing', error: null });
         sessionStore.getState().setSession({
           gameId: created.game_id,
           playToken: token,
@@ -69,13 +78,14 @@ export function createPlayStore(client: ApiClient = api) {
           opponent: input.opponent,
           strength: input.strength,
         });
-        const game = await client.getGameState(created.game_id, token);
-        if (gen !== generation) return null;
-        set({ gameId: created.game_id, game, status: 'playing', error: null });
         return game;
       } catch (error) {
         if (gen !== generation) return null;
-        set({ status: 'error', error: errorMessage(error) });
+        set((state) => ({
+          status: 'error',
+          error: errorMessage(error),
+          errorSeq: state.errorSeq + 1,
+        }));
         return null;
       }
     },
@@ -90,8 +100,36 @@ export function createPlayStore(client: ApiClient = api) {
         return game;
       } catch (error) {
         if (gen !== generation) return null;
-        set({ status: 'error', error: errorMessage(error) });
+        set((state) => ({
+          status: 'error',
+          error: errorMessage(error),
+          errorSeq: state.errorSeq + 1,
+        }));
         return null;
+      }
+    },
+    syncGame: async (gameId) => {
+      if (get().gameId !== gameId) return false;
+      const gen = generation;
+      const op = operationSeq;
+      try {
+        const game = await client.getGameState(gameId, tokenFor(gameId));
+        const current = get();
+        if (gen !== generation || op !== operationSeq || current.gameId !== gameId) {
+          return false;
+        }
+        set({
+          game,
+          status:
+            current.status === 'loading' || current.status === 'submitting'
+              ? current.status
+              : 'playing',
+          error: null,
+        });
+        return true;
+      } catch {
+        // Position-frame refresh is best-effort; keep the current board.
+        return false;
       }
     },
     move: async (input) => {
@@ -108,7 +146,11 @@ export function createPlayStore(client: ApiClient = api) {
         return true;
       } catch (error) {
         if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
-        set({ status: 'error', error: errorMessage(error) });
+        set((state) => ({
+          status: 'error',
+          error: errorMessage(error),
+          errorSeq: state.errorSeq + 1,
+        }));
         return false;
       }
     },
@@ -126,7 +168,11 @@ export function createPlayStore(client: ApiClient = api) {
         return true;
       } catch (error) {
         if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
-        set({ status: 'error', error: errorMessage(error) });
+        set((state) => ({
+          status: 'error',
+          error: errorMessage(error),
+          errorSeq: state.errorSeq + 1,
+        }));
         return false;
       }
     },
@@ -144,7 +190,11 @@ export function createPlayStore(client: ApiClient = api) {
         return true;
       } catch (error) {
         if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
-        set({ status: 'error', error: errorMessage(error) });
+        set((state) => ({
+          status: 'error',
+          error: errorMessage(error),
+          errorSeq: state.errorSeq + 1,
+        }));
         return false;
       }
     },
@@ -177,6 +227,7 @@ export function createPlayStore(client: ApiClient = api) {
     reportError: (message) => {
       set((state) => ({
         error: message,
+        errorSeq: message ? state.errorSeq + 1 : state.errorSeq,
         status: message && state.status === 'loading' ? 'error' : state.status,
       }));
     },

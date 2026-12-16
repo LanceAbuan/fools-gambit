@@ -58,6 +58,15 @@ export function AppShell() {
     }
   }, [location.pathname]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
+
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main">
@@ -65,7 +74,12 @@ export function AppShell() {
       </a>
       <header className="app-header">
         <div className="app-header__inner container">
-          <NavLink to="/" className="app-brand" aria-label="The Fool's Gambit home">
+          <NavLink
+            to="/"
+            className="app-brand"
+            aria-label="The Fool's Gambit home"
+            onClick={() => setMenuOpen(false)}
+          >
             <span className="app-brand__mark" aria-hidden="true">
               ♞
             </span>
@@ -94,6 +108,7 @@ export function AppShell() {
                 className={({ isActive }) =>
                   `app-nav__link${isActive ? ' app-nav__link--active' : ''}`
                 }
+                onClick={() => setMenuOpen(false)}
               >
                 {item.label}
               </NavLink>

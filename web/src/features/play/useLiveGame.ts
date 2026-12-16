@@ -15,11 +15,13 @@ export interface LiveGameApi {
   gameId: string | null;
   status: PlayStatus;
   error: string | null;
+  errorSeq: number;
   orientation: ReturnType<typeof sessionStore.getState>['orientation'];
   playToken: string | null;
   socketState: ReturnType<typeof sessionStore.getState>['socketState'];
   newGame: (input: NewGameRequest) => Promise<unknown>;
   loadGame: (gameId: string) => Promise<unknown>;
+  syncGame: (gameId: string) => Promise<boolean>;
   move: (input: MoveRequest) => Promise<boolean>;
   undo: () => Promise<boolean>;
   resign: () => Promise<boolean>;
@@ -32,8 +34,10 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
   const gameId = usePlayStore((state) => state.gameId);
   const status = usePlayStore((state) => state.status);
   const error = usePlayStore((state) => state.error);
+  const errorSeq = usePlayStore((state) => state.errorSeq);
   const newGame = usePlayStore((state) => state.newGame);
   const loadGame = usePlayStore((state) => state.loadGame);
+  const syncGame = usePlayStore((state) => state.syncGame);
   const move = usePlayStore((state) => state.move);
   const undo = usePlayStore((state) => state.undo);
   const resign = usePlayStore((state) => state.resign);
@@ -48,7 +52,7 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
   }, [error, onError]);
 
   useEffect(() => {
-    if (!enabled || !sessionGameId || game) return;
+    if (!enabled || !sessionGameId || game?.game_id === sessionGameId) return;
     void loadGame(sessionGameId);
   }, [enabled, sessionGameId, game, loadGame]);
 
@@ -62,10 +66,13 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
     if (!enabled || !gameId) return;
     let previous = socket.state;
     return socket.onStatus((state) => {
-      if (state === 'open' && previous !== 'open') void loadGame(gameId);
+      if (state === 'open' && previous !== 'open') {
+        if (playStore.getState().game) void syncGame(gameId);
+        else void loadGame(gameId);
+      }
       previous = state;
     });
-  }, [enabled, gameId, loadGame]);
+  }, [enabled, gameId, loadGame, syncGame]);
 
   // Position frames omit SAN history. The binding applies the position
   // immediately; fetch the authoritative snapshot so the move list, check,
@@ -76,13 +83,15 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
     const off = socket.onMessage((message) => {
       if (message.topic !== `game:${gameId}` || message.type !== 'position') return;
       if (timer !== undefined) window.clearTimeout(timer);
-      timer = window.setTimeout(() => void loadGame(gameId), 60);
+      // Silent refresh: do not flip the board to a loading skeleton or bump
+      // the generation while a move/undo response may still be in flight.
+      timer = window.setTimeout(() => void syncGame(gameId), 60);
     });
     return () => {
       off();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [enabled, gameId, loadGame]);
+  }, [enabled, gameId, syncGame]);
 
   const load = useCallback((id: string) => loadGame(id), [loadGame]);
 
@@ -91,11 +100,13 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
     gameId,
     status,
     error,
+    errorSeq,
     orientation,
     playToken,
     socketState,
     newGame,
     loadGame: load,
+    syncGame,
     move,
     undo,
     resign,
