@@ -12,8 +12,8 @@ Record shape mirrors the trainer's own live stream exactly:
 
 Usage:
   .venv/Scripts/python.exe scripts/replay_latest_game.py \
-      --processed runs/scratch/second-light-v2/spool/inbox/processed \
-      --journal data/train_log.jsonl --run-id second-light-v2 --pacing 2
+      --processed runs/scratch/night-v2-2026-12-09d/spool/inbox/processed \
+      --journal data/train_log.jsonl --run-id night-v2-2026-12-09d --pacing 2
   --once  replay the newest finished game once and exit (smoke test)
 """
 from __future__ import annotations
@@ -69,9 +69,9 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Replay newest rust self-play game onto the journal")
-    parser.add_argument("--processed", default="runs/scratch/second-light-v2/spool/inbox/processed")
+    parser.add_argument("--processed", default="runs/scratch/night-v2-2026-12-09d/spool/inbox/processed")
     parser.add_argument("--journal", default="data/train_log.jsonl")
-    parser.add_argument("--run-id", default="second-light-v2")
+    parser.add_argument("--run-id", default="night-v2-2026-12-09d")
     parser.add_argument("--pacing", type=float, default=2.0, help="seconds per ply")
     parser.add_argument("--poll", type=float, default=5.0, help="seconds between spool checks")
     parser.add_argument("--once", action="store_true", help="replay newest finished game once, then exit")

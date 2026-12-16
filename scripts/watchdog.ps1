@@ -96,7 +96,9 @@ $webCmd     = Join-Path $Root 'scripts\launch_web.cmd'
 $feederCmd  = Join-Path $Root 'scripts\launch_feeder.cmd'
 
 # --- 1/2. trainer ------------------------------------------------------------
-$trainer = Get-Procs '*train.py*'
+# The current launcher runs scripts/launch_night.py; keep matching the legacy
+# scripts/train.py entrypoint too so either can be supervised.
+$trainer = @(Get-Procs '*launch_night.py*') + @(Get-Procs '*train.py*')
 if ($trainer.Count -eq 0) {
     $lastHeartbeat = Read-JsonFile $HeartbeatPath
     if ($lastHeartbeat -and $lastHeartbeat.stage -eq "done") {

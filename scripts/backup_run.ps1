@@ -4,15 +4,16 @@
 
 .DESCRIPTION
     Everything that matters lives on D:. This copies the champion pointers, the
-    newest resume states and the arena ledger to a second drive, verifies the
-    copies, and writes a manifest. A missing destination, copy failure, or hash
-    mismatch is a hard failure (non-zero exit), never a false success.
+    newest resume states, a rolling window of checkpoints, the arena ledger, and
+    a consistent SQLite snapshot of data/gambit.db to a second drive, verifies
+    the copies, and writes a manifest. A missing destination, copy failure, or
+    hash mismatch is a hard failure (non-zero exit), never a false success.
 
     Registered as the scheduled task ``FoolsGambitBackup`` (daily). Read-only
     with respect to the run: it never deletes or moves anything under runs/.
 #>
 param(
-    [string]$RunId = 'second-light-v2',
+    [string]$RunId = 'night-v2-2026-12-09d',
     [string]$Destination = 'E:\foolsgambit-backup',
     [switch]$DryRun
 )
@@ -86,7 +87,7 @@ try {
     if ($destinationRoot -and -not (Test-Path ($destinationRoot + '\'))) {
         throw ("backup destination {0} is not available" -f $destinationRoot)
     }
-    foreach ($dir in @($Dest, (Join-Path $Dest 'state'), (Join-Path $Dest 'data'))) {
+    foreach ($dir in @($Dest, (Join-Path $Dest 'state'), (Join-Path $Dest 'data'), (Join-Path $Dest 'checkpoints'))) {
         if (-not (Test-Path $dir)) {
             if ($DryRun) {
                 Write-Log ("DRYRUN create directory {0}" -f $dir)
@@ -125,6 +126,63 @@ try {
         }
     }
 
+    # Checkpoints: copy the newest window plus whatever champion.json points at.
+    $checkpointFiles = @{}
+    $runCheckpoints = Join-Path $Run 'checkpoints'
+    if (Test-Path $runCheckpoints) {
+        Get-ChildItem $runCheckpoints -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue |
+            Sort-Object Name | Select-Object -Last 8 |
+            ForEach-Object { $checkpointFiles[$_.FullName] = $_ }
+    }
+    if (Test-Path $runChampion) {
+        try {
+            $pointer = Get-Content $runChampion -Raw -ErrorAction Stop | ConvertFrom-Json
+            $raw = [string]$pointer.checkpoint_path
+            if ($raw) {
+                $champPath = if ([System.IO.Path]::IsPathRooted($raw)) { $raw } else { Join-Path $Root $raw }
+                if (Test-Path $champPath) {
+                    $champItem = Get-Item $champPath
+                    $checkpointFiles[$champItem.FullName] = $champItem
+                }
+            }
+        }
+        catch {
+            Write-Log ("NOTE could not resolve champion checkpoint from {0}: {1}" -f $runChampion, $_.Exception.Message)
+        }
+    }
+    foreach ($ckpt in $checkpointFiles.Values) {
+        $entry = Copy-Verified $ckpt.FullName (Join-Path $Dest ("checkpoints\{0}" -f $ckpt.Name))
+        if ($entry) { $manifest.files += $entry }
+    }
+
+    # SQLite archive: use SQLite's online backup API so WAL state is consistent.
+    $dbSource = Join-Path $Root 'data\gambit.db'
+    if (Test-Path $dbSource) {
+        if ($DryRun) {
+            Write-Log ("DRYRUN sqlite backup {0} -> {1}" -f $dbSource, (Join-Path $Dest 'data\gambit.db'))
+        }
+        else {
+            $python = Join-Path $Root '.venv\Scripts\python.exe'
+            if (-not (Test-Path $python)) {
+                throw "python environment missing; cannot back up gambit.db consistently"
+            }
+            $dbTarget = Join-Path $Dest 'data\gambit.db'
+            $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
+            try {
+                & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close()" $dbSource $dbTemp
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dbTemp)) {
+                    throw "sqlite backup failed for $dbSource"
+                }
+                Move-Atomic $dbTemp $dbTarget
+            }
+            finally {
+                if (Test-Path $dbTemp) { Remove-Item $dbTemp -Force -ErrorAction SilentlyContinue }
+            }
+            $dbDst = Get-Item $dbTarget
+            $manifest.files += @{ name = 'gambit.db'; bytes = $dbDst.Length; sha256 = (Get-Sha256 $dbTarget) }
+        }
+    }
+
     # Newest resume states (~0.7 GB each) - enough to resume from.
     $states = Get-ChildItem (Join-Path $Run 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
         Sort-Object Name | Select-Object -Last 2
@@ -147,6 +205,17 @@ try {
         else {
             Remove-Item $old.FullName -Force -ErrorAction Stop
             Write-Log ("pruned old backup state {0}" -f $old.Name)
+        }
+    }
+    $oldCheckpoints = Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue |
+        Sort-Object Name | Select-Object -SkipLast 12
+    foreach ($old in $oldCheckpoints) {
+        if ($DryRun) {
+            Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.FullName)
+        }
+        else {
+            Remove-Item $old.FullName -Force -ErrorAction Stop
+            Write-Log ("pruned old backup checkpoint {0}" -f $old.Name)
         }
     }
 

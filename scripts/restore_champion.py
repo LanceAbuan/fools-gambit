@@ -6,7 +6,7 @@ been lost), so the play server had nothing to serve. This writes it back in the
 exact format `pipeline._save_champion` produces.
 
     python scripts/restore_champion.py \
-        --checkpoint runs/scratch/second-light-v2/checkpoints/ckpt-002016-0642.pt
+        --checkpoint runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def main() -> int:
     parser.add_argument("--elo", type=float, default=808.8)
     parser.add_argument("--glicko-r", type=float, default=1524.0)
     parser.add_argument("--glicko-rd", type=float, default=36.5)
-    parser.add_argument("--run-id", default="second-light-v2")
+    parser.add_argument("--run-id", default="night-v2-2026-12-09d")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 

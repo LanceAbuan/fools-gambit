@@ -111,9 +111,11 @@ uv run python scripts/serve.py
 ```
 
 On Windows, `scripts\launch_web.cmd` provides the same single-origin launcher.
-It binds `127.0.0.1` unless `--lan` is passed explicitly. The trainer, fleet,
-and feeder launchers are tied to `runs\scratch\second-light-v2`; they create
-`data/` and `runs/`, check their required paths, and write logs under `data/`.
+It binds `127.0.0.1` unless `--lan` is passed explicitly. `scripts\launch_trainer.cmd`
+launches the current `night-v2` Python self-play run through `scripts\launch_night.py`
+(override the run id with `FSG_RUN_ID`). The optional fleet and feeder launchers use
+the same `FSG_RUN_ID`; they create `data/` and `runs/`, check their required paths,
+and write logs under `data/`.
 
 ```bash
 # Training (example profile; see scripts/train.py --help)

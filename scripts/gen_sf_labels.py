@@ -16,7 +16,7 @@ horizon treats them as current.
 
 Usage:
     python scripts/gen_sf_labels.py --games 40 --depth 8 --skill 8 \
-        --spool-dir runs/scratch/second-light-v2/spool
+        --spool-dir runs/scratch/night-v2-2026-12-09d/spool
 
 Mix guidance: aim for SF rows at ~25% of new positions per iteration. At 600
 games/hr self-play and ~60 usable rows/game, 40 SF games (~2400 rows) is a
@@ -188,7 +188,7 @@ def main() -> int:
     parser.add_argument("--max-plies", type=int, default=120)
     parser.add_argument("--opening-plies", type=int, default=6)
     parser.add_argument("--seed", type=int, default=20261127)
-    parser.add_argument("--spool-dir", default="runs/scratch/second-light-v2/spool")
+    parser.add_argument("--spool-dir", default="runs/scratch/night-v2-2026-12-09d/spool")
     parser.add_argument("--weight-version", type=int, default=None,
                         help="default: the published latest.json version")
     args = parser.parse_args()
