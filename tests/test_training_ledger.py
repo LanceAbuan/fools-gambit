@@ -106,6 +106,12 @@ class TestRecomputeElos:
     def test_empty_ledger_gives_empty_map(self):
         assert recompute_elos([]) == {}
 
+    def test_self_match_row_is_net_zero(self):
+        """Pre-F-1 self-play rows carry no head-to-head information."""
+        rows = [{"checkpoint": "ck1", "opponent": "ck1", "games": 10, "wins": 10, "draws": 0}]
+        elos = recompute_elos(rows, base_elo=800.0, k_factor=32.0)
+        assert elos["ck1"] == 800.0
+
 
 class TestMetricsWriter:
     def test_write_required_contract_keys(self, tmp_path):
