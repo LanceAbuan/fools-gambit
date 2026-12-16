@@ -26,8 +26,12 @@ Usage (build once per run, then it is scored automatically each iteration):
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import pathlib
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -35,8 +39,34 @@ import numpy as np
 from .value_targets import wdl_distributions
 
 EVAL_SET_FILENAME = "eval_set.npz"
+EVAL_SET_MANIFEST_SUFFIX = ".manifest.json"
+EVAL_SET_MANIFEST_VERSION = 1
 PLANES_SHAPE = (104, 8, 8)
 POLICY_SIZE = 4672
+
+
+def eval_set_manifest_path(path: pathlib.Path | str) -> pathlib.Path:
+    """Sidecar provenance manifest path for an eval-set npz."""
+    out = pathlib.Path(path)
+    return out.with_name(out.name + EVAL_SET_MANIFEST_SUFFIX)
+
+
+def _file_sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def load_eval_set_manifest(path: pathlib.Path | str) -> dict[str, Any] | None:
+    """Read the sidecar provenance manifest, or None when absent/unreadable."""
+    manifest_path = eval_set_manifest_path(path)
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _example_to_arrays(
@@ -44,8 +74,10 @@ def _example_to_arrays(
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     planes = np.asarray(example["board_tensor"], dtype=np.float16)
     policy = np.asarray(example["policy"], dtype=np.float16)
-    if planes.shape != PLANES_SHAPE:
-        raise ValueError(f"plane shape {planes.shape} != {PLANES_SHAPE}")
+    if planes.ndim != 3 or planes.shape[1:] != (8, 8):
+        raise ValueError(f"plane shape {planes.shape} is not (channels, 8, 8)")
+    if planes.shape[0] not in (29, 104):
+        raise ValueError(f"unsupported encoder plane count {planes.shape[0]}")
     if policy.shape != (POLICY_SIZE,):
         raise ValueError(f"policy shape {policy.shape} != ({POLICY_SIZE},)")
     # PCR fast rows carry an all-zero policy and mask 0.0: they must not
@@ -59,8 +91,15 @@ def build_eval_set(
     out_path: pathlib.Path | str,
     count: int = 2048,
     seed: int = 0,
+    *,
+    metadata: Mapping[str, object] | None = None,
 ) -> pathlib.Path:
-    """Freeze up to ``count`` examples (evenly strided, seeded) into an npz."""
+    """Freeze up to ``count`` examples (evenly strided, seeded) into an npz.
+
+    A sidecar ``<file>.manifest.json`` records the content hash, sample
+    shape/class balance, seed, and caller provenance so a frozen set can be
+    audited and its identity compared across runs.
+    """
     pool = list(examples)
     if not pool:
         raise ValueError("cannot build an eval set from zero examples")
@@ -88,6 +127,37 @@ def build_eval_set(
         values=values,
         policy_masks=policy_masks,
     )
+    manifest: dict[str, Any] = {
+        "schema_version": EVAL_SET_MANIFEST_VERSION,
+        "file": out.name,
+        "sha256": _file_sha256(out),
+        "created_at": time.time(),
+        "seed": int(seed),
+        "requested_count": int(count),
+        "count": int(values.shape[0]),
+        "planes_shape": [int(dim) for dim in planes.shape],
+        "policy_size": int(policies.shape[1]),
+        "policy_masked_rows": int((policy_masks == 0.0).sum()),
+        "value_min": float(values.min()),
+        "value_max": float(values.max()),
+        "value_class_counts": {
+            "win": int((values > 0.0).sum()),
+            "draw": int((values == 0.0).sum()),
+            "loss": int((values < 0.0).sum()),
+        },
+    }
+    if metadata:
+        manifest["provenance"] = dict(metadata)
+    manifest_path = eval_set_manifest_path(out)
+    tmp_path = manifest_path.with_name(manifest_path.name + ".tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, default=str) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, manifest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return out
 
 
@@ -214,7 +284,17 @@ def build_from_run(
     from .resume import _examples_from_npz
 
     examples = _examples_from_npz(bytes(blob))
-    return build_eval_set(examples, root / EVAL_SET_FILENAME, count=count, seed=seed)
+    return build_eval_set(
+        examples,
+        root / EVAL_SET_FILENAME,
+        count=count,
+        seed=seed,
+        metadata={
+            "source": "run_state",
+            "run_root": str(root),
+            "state_file": states[-1].name,
+        },
+    )
 
 
 def build_from_spool(
@@ -258,7 +338,17 @@ def build_from_spool(
         if len(examples) >= count * 4:
             break
     out = pathlib.Path(out_path) if out_path else inbox.parent / EVAL_SET_FILENAME
-    return build_eval_set(examples, out, count=count, seed=seed)
+    return build_eval_set(
+        examples,
+        out,
+        count=count,
+        seed=seed,
+        metadata={
+            "source": "spool",
+            "spool_dir": str(spool_dir),
+            "worker_prefix": worker_prefix,
+        },
+    )
 
 
 def main() -> int:

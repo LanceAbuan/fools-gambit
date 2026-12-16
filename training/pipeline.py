@@ -26,7 +26,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -40,7 +40,7 @@ from .durability import fsync_directory
 from .ema import EmaWeights
 from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
 from .eval_scoring import load_cached_eval_set, resolve_eval_set_path
-from .eval_set import score
+from .eval_set import build_eval_set, load_eval_set_manifest, score
 from .evaluator import QueuedNNEvaluator
 from .gate_events import GateEventInputs, build_gate_journal_event
 from .glicko import GlickoRating, match_honesty
@@ -62,7 +62,15 @@ from .ladder import (
 from .ledger import ArenaLedger, LedgerEntry, MetricsWriter, recompute_elos, recompute_glickos
 from .model import GambitNet, ModelConfig
 from .openings import gate_opening_seed
-from .regimes import RegimeConfig, RunPaths, build_data_provider, create_run, get_regime
+from .regimes import (
+    MAX_PARALLEL_GAMES,
+    MIN_PARALLEL_GAMES,
+    RegimeConfig,
+    RunPaths,
+    build_data_provider,
+    create_run,
+    get_regime,
+)
 from .replay_backend import EngineReplayBackend
 from .resume import (
     load_latest_run_state,
@@ -268,6 +276,13 @@ class TrainingProfile:
         if self.ema_min_iteration < 0:
             raise ValueError(
                 f"ema_min_iteration must be >= 0, got {self.ema_min_iteration!r}"
+            )
+        if self.parallel_games is not None and not (
+            MIN_PARALLEL_GAMES <= self.parallel_games <= MAX_PARALLEL_GAMES
+        ):
+            raise ValueError(
+                f"parallel_games must be in [{MIN_PARALLEL_GAMES}, {MAX_PARALLEL_GAMES}], "
+                f"got {self.parallel_games}"
             )
 
 
@@ -740,6 +755,76 @@ def _iteration_lr(
     return base
 
 
+def _effective_profile_metadata(
+    profile: TrainingProfile,
+    *,
+    regime: RegimeConfig,
+    replay_backend: str,
+    effective_parallel: int,
+    effective_stream: bool,
+    eval_set_path: Path,
+) -> dict[str, object]:
+    """Full effective profile + runtime overrides stamped into run.json."""
+    # Round-trip through JSON so tuples/other containers compare equal to the
+    # parsed run.json on resume (avoids rewriting metadata on every start).
+    data: dict[str, object] = json.loads(json.dumps(asdict(profile)))
+    data.update(
+        {
+            "effective_parallel_games": int(effective_parallel),
+            "effective_stream_games": bool(effective_stream),
+            "search_kind": regime.search_kind,
+            "gumbel_candidates": regime.gumbel_candidates,
+            "playout_randomization": regime.playout_randomization,
+            "playout_cap_full_prob": regime.playout_cap_full_prob,
+            "playout_cap_fast_fraction": regime.playout_cap_fast_fraction,
+            "playout_cap_start_ply": regime.playout_cap_start_ply,
+            "replay_backend": replay_backend,
+            "encoder_version": encoder_version_for(profile.model.in_channels),
+            "eval_set_path": str(eval_set_path),
+        }
+    )
+    return data
+
+
+def _bootstrap_eval_set(
+    path: Path,
+    buffer: object,
+    profile: TrainingProfile,
+    *,
+    iteration: int,
+    run_id: str,
+    source: str = "replay_buffer",
+) -> bool:
+    """Freeze a missing eval set from the current replay buffer (once)."""
+    if path.is_file():
+        return True
+    examples = list(getattr(buffer, "buffer"))
+    if not examples:
+        return False
+    build_eval_set(
+        examples,
+        path,
+        count=2048,
+        seed=int(profile.seed or 0),
+        metadata={
+            "source": source,
+            "run_id": run_id,
+            "profile": profile.name,
+            "iteration": int(iteration),
+            "value_head": profile.model.value_head,
+            "encoder_version": encoder_version_for(profile.model.in_channels),
+            "encoder_planes": int(profile.model.in_channels),
+        },
+    )
+    log.info(
+        "[EVAL] froze eval set %s from %d replay examples (seed=%s)",
+        path,
+        len(examples),
+        int(profile.seed or 0),
+    )
+    return True
+
+
 def run_training(
     profile: TrainingProfile,
     run_id: str | None = None,
@@ -787,7 +872,30 @@ def run_training(
     is_resume = bool(resume)
     resume_id = resume if isinstance(resume, str) else None
     resolved_run_id = resume_id or run_id or _utc_run_id()
-    paths: RunPaths = create_run(regime, resolved_run_id, base_dir)
+    run_root_preview = Path(base_dir) / regime.name / resolved_run_id
+    effective_parallel = (
+        profile.parallel_games if profile.parallel_games is not None else regime.parallel_games
+    )
+    effective_stream = (
+        profile.stream_games if profile.stream_games is not None else regime.stream_moves
+    )
+    eval_set_file = resolve_eval_set_path(profile.eval_set_path, run_root_preview)
+    paths: RunPaths = create_run(
+        regime,
+        resolved_run_id,
+        base_dir,
+        extra_meta={
+            "effective_profile": _effective_profile_metadata(
+                profile,
+                regime=regime,
+                replay_backend=replay_backend,
+                effective_parallel=effective_parallel,
+                effective_stream=effective_stream,
+                eval_set_path=eval_set_file,
+            ),
+            "profile_signature": profile_signature(profile),
+        },
+    )
     ledger = ArenaLedger(Path(data_dir) / "arena.jsonl")
     metrics = MetricsWriter(Path(data_dir) / "metrics.json")
     journal = TrainingJournal(Path(data_dir) / "train_log.jsonl")
@@ -1012,12 +1120,6 @@ def run_training(
     collect_seconds_total = 0.0
     session_games = 0  # games collected in THIS invocation (resume-aware g/h)
 
-    effective_parallel = (
-        profile.parallel_games if profile.parallel_games is not None else regime.parallel_games
-    )
-    effective_stream = (
-        profile.stream_games if profile.stream_games is not None else regime.stream_moves
-    )
     # FS-6b: game ids are unique across the WHOLE run â€” iteration i owns the
     # slot block [i*N, (i+1)*N), built fresh per loop pass below, so journal
     # events from different iterations (and across a resume) never interleave
@@ -1068,6 +1170,21 @@ def run_training(
             target=_heartbeat_worker, name="trainer-heartbeat", daemon=True
         )
         heartbeat_thread.start()
+        if profile.eval_every > 0 and not eval_set_file.is_file():
+            try:
+                _bootstrap_eval_set(
+                    eval_set_file,
+                    buffer,
+                    profile,
+                    iteration=iteration_start,
+                    run_id=resolved_run_id,
+                    source="replay_buffer",
+                )
+            except Exception:
+                log.exception(
+                    "[EVAL] could not bootstrap frozen eval set at startup; "
+                    "will retry at the eval cadence"
+                )
         if rust_backend:
             pass  # collection needs no in-process NN evaluator (workers run ort)
         elif effective_parallel > 1:
@@ -1360,6 +1477,15 @@ def run_training(
             if profile.eval_every > 0 and (iteration + 1) % profile.eval_every == 0:
                 try:
                     evalset_path = resolve_eval_set_path(profile.eval_set_path, paths.root)
+                    if not evalset_path.is_file():
+                        _bootstrap_eval_set(
+                            evalset_path,
+                            buffer,
+                            profile,
+                            iteration=iteration,
+                            run_id=resolved_run_id,
+                            source="replay_buffer",
+                        )
                     if evalset_path.is_file():
                         eval_data = load_cached_eval_set(evalset_path, _eval_cache)
                         scores = score(
@@ -1368,7 +1494,20 @@ def run_training(
                             device,
                             value_head=profile.model.value_head,
                         )
-                        journal.append({"kind": "eval", "iteration": iteration, **scores})
+                        manifest = load_eval_set_manifest(evalset_path)
+                        journal.append(
+                            {
+                                "kind": "eval",
+                                "iteration": iteration,
+                                "eval_set_path": str(evalset_path),
+                                "eval_set_sha256": (
+                                    manifest.get("sha256")
+                                    if isinstance(manifest, dict)
+                                    else None
+                                ),
+                                **scores,
+                            }
+                        )
                         log.info(
                             "[EVAL] iter %d: policy_ce %.3f top1 %.3f value_ce %.3f "
                             "brier %.3f mean_p_true %.3f score_mae %.3f (n=%d)",

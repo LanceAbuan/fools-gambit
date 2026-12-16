@@ -56,6 +56,13 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
     meta = json.loads((run_root / "run.json").read_text(encoding="utf-8"))
     assert meta["regime"] == "scratch"
     assert meta["run_id"] == "smoke-test"
+    effective = meta["effective_profile"]
+    assert effective["name"] == profile.name
+    assert effective["sims"] == profile.sims
+    assert effective["effective_parallel_games"] == 1
+    assert effective["replay_backend"] == "legacy"
+    assert effective["encoder_version"] == 1
+    assert meta["profile_signature"]["batch_size"] == profile.batch_size
 
     # 3. ledger has a baseline line + an arena line
     ledger = ArenaLedger(tmp_path / "data" / "arena.jsonl")
@@ -164,6 +171,49 @@ def test_temperature_plies_is_a_bounded_profile_field():
     assert min(SMOKE_PROFILE.temperature_plies, SMOKE_PROFILE.max_plies) == SMOKE_PROFILE.max_plies
     with pytest.raises(ValueError, match="temperature_plies"):
         TrainingProfile(name="bad", model=SMOKE_PROFILE.model, temperature_plies=-1)
+
+
+def test_parallel_games_profile_override_is_bounded():
+    from training.pipeline import TrainingProfile
+    from training.regimes import MAX_PARALLEL_GAMES
+
+    for bad in (0, MAX_PARALLEL_GAMES + 1):
+        with pytest.raises(ValueError, match="parallel_games"):
+            TrainingProfile(name="bad-par", model=MODEL_TINY, parallel_games=bad)
+    ok = TrainingProfile(name="ok-par", model=MODEL_TINY, parallel_games=MAX_PARALLEL_GAMES)
+    assert ok.parallel_games == MAX_PARALLEL_GAMES
+
+
+def test_trainer_bootstraps_missing_frozen_eval_set(tmp_path):
+    """Night-v2 enables eval_every but a fresh run has no eval_set.npz yet:
+    the pipeline must freeze one from the replay buffer and journal its hash."""
+    from dataclasses import replace
+
+    profile = replace(
+        SMOKE_PROFILE,
+        name="eval-bootstrap",
+        eval_every=1,
+        eval_set_path=None,
+    )
+    run_training(
+        profile,
+        run_id="eval-bootstrap",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+    )
+    run_root = tmp_path / "runs" / "scratch" / "eval-bootstrap"
+    evalset = run_root / "eval_set.npz"
+    manifest_path = run_root / "eval_set.npz.manifest.json"
+    assert evalset.is_file()
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["provenance"]["source"] == "replay_buffer"
+    assert manifest["provenance"]["run_id"] == "eval-bootstrap"
+    assert manifest["count"] >= 1
+    events = TrainingJournal(tmp_path / "data" / "train_log.jsonl").read()
+    evals = [event for event in events if event["kind"] == "eval"]
+    assert evals, "eval cadence must journal frozen eval-set scores"
+    assert evals[0]["eval_set_sha256"] == manifest["sha256"]
 
 
 class TestWPAThroughputKnobs:
