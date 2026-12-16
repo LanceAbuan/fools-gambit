@@ -50,7 +50,9 @@ function Move-Atomic([string]$Source, [string]$Target) {
 }
 
 function Copy-Verified([string]$Source, [string]$Target) {
-    if (-not (Test-Path $Source)) { return $null }
+    if (-not (Test-Path $Source)) {
+        throw ("selected backup source disappeared before copy: {0}" -f $Source)
+    }
     if ($DryRun) {
         Write-Log ("DRYRUN copy {0} -> {1}" -f $Source, $Target)
         return @{ name = Split-Path $Target -Leaf; source = $Source; dry_run = $true }

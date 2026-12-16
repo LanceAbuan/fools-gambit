@@ -261,6 +261,19 @@ class TrainingProfile:
                 f"selfplay_backend must be 'python' or 'rust_workers', "
                 f"got {self.selfplay_backend!r}"
             )
+        if self.model.in_channels == NUM_PLANES_V2:
+            # The Rust search bridge passes leaf FENs without move history, so
+            # a v2 (104-plane) evaluator would see zeroed history planes.
+            if self.search_backend == "rust":
+                raise ValueError(
+                    "search_backend='rust' does not support the 104-plane v2 encoder "
+                    "yet (leaf history is dropped by the FEN bridge)"
+                )
+            if self.ladder.arena.search_backend == "rust":
+                raise ValueError(
+                    "ladder.arena.search_backend='rust' does not support the "
+                    "104-plane v2 encoder yet"
+                )
         if self.temperature_plies < 0:
             raise ValueError(
                 f"temperature_plies must be >= 0, got {self.temperature_plies!r}"
