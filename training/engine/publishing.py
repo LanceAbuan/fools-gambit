@@ -279,8 +279,11 @@ def read_onnx_pointer(models_dir: str | Path) -> OnnxPointer | None:
         if not isinstance(data, dict):
             raise TypeError("pointer must be a JSON object")
         weight_version = int(data["weight_version"])
+        root = Path(models_dir).resolve()
         raw_path = Path(str(data["path"]))
-        model_path = raw_path if raw_path.is_absolute() else Path(models_dir) / raw_path
+        candidate = (raw_path if raw_path.is_absolute() else root / raw_path).resolve()
+        candidate.relative_to(root)  # reject absolute/.. path escape
+        model_path = candidate
         return OnnxPointer(
             weight_version=weight_version,
             path=model_path,

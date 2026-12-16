@@ -97,11 +97,10 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    # Another process (training worker, arena job) may hold SQLite's write
-    # lock; without a busy timeout our writes would fail instantly with
-    # "database is locked" instead of waiting their turn.
+    # Set busy_timeout FIRST: a concurrent writer may hold the lock when the
+    # journal_mode pragma runs, and the timeout applies to later pragmas too.
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
     # WAL's documented pairing: corruption-safe, and it drops the per-commit
     # fsync that would otherwise stall every writer queued behind the timeout.
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -289,8 +288,8 @@ def persist_snapshot_to(path: str | Path, snapshot: PersistenceSnapshot) -> None
     conn = sqlite3.connect(target, check_same_thread=False)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(_SCHEMA)
@@ -312,6 +311,9 @@ def list_games(kind: str | None, limit: int) -> list[dict[str, Any]]:
         sql = (
             "SELECT g.id, g.id AS game_id, g.kind, g.created_at, g.updated_at,"
             " g.orientation, g.opponent, g.status, g.winner, g.reason,"
+            " g.reason AS termination, g.model_id,"
+            " CASE g.winner WHEN 'white' THEN '1-0' WHEN 'black' THEN '0-1'"
+            " WHEN 'draw' THEN '1/2-1/2' ELSE NULL END AS result,"
             " (SELECT COUNT(*) FROM moves m WHERE m.game_id = g.id) AS plies"
             " FROM games g"
         )
@@ -519,16 +521,24 @@ def _migrate_arena_nullability(conn: sqlite3.Connection) -> None:
     has_glicko = "glicko_r" in info and "glicko_rd" in info
     if elo_nullable and has_glicko:
         return
-    conn.execute(_ARENA_V3_DDL.format(name="arena_games_v3"))
     carried = "id, run_id, regime, ckpt, opponent, games, wins, draws, elo, ts"
     if has_glicko:  # legacy rebuild never hits this; keeps the copy total anyway
         carried = "id, run_id, regime, ckpt, opponent, games, wins, draws, elo, glicko_r, glicko_rd, ts"
-    conn.execute(f"INSERT INTO arena_games_v3 ({carried}) SELECT {carried} FROM arena_games")
-    conn.execute("DROP TABLE arena_games")
-    conn.execute("ALTER TABLE arena_games_v3 RENAME TO arena_games")
-    # DROP TABLE took the old dedupe index with it; restore it under its
-    # canonical name (connect()'s IF NOT EXISTS then stays a no-op).
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts)")
+    conn.execute("SAVEPOINT arena_nullability")
+    try:
+        conn.execute("DROP TABLE IF EXISTS arena_games_v3")
+        conn.execute(_ARENA_V3_DDL.format(name="arena_games_v3"))
+        conn.execute(f"INSERT INTO arena_games_v3 ({carried}) SELECT {carried} FROM arena_games")
+        conn.execute("DROP TABLE arena_games")
+        conn.execute("ALTER TABLE arena_games_v3 RENAME TO arena_games")
+        # DROP TABLE took the old dedupe index with it; restore it under its
+        # canonical name (connect()'s IF NOT EXISTS then stays a no-op).
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts)")
+        conn.execute("RELEASE arena_nullability")
+    except Exception:
+        conn.execute("ROLLBACK TO arena_nullability")
+        conn.execute("RELEASE arena_nullability")
+        raise
     log.info(
         "db migration: arena_games rebuilt with nullable elo + glicko_r/glicko_rd"
         " (%d row(s) preserved)", conn.execute("SELECT COUNT(*) FROM arena_games").fetchone()[0],
@@ -560,18 +570,26 @@ def downgrade_arena() -> None:
         info = {str(row["name"]) for row in conn.execute("PRAGMA table_info(arena_games)")}
         if not info:
             return
-        conn.execute(old_ddl.format(name="arena_games_v2down"))
-        conn.execute(
-            "INSERT INTO arena_games_v2down (id, run_id, regime, ckpt, opponent,"
-            " games, wins, draws, elo, ts)"
-            " SELECT id, run_id, regime, ckpt, opponent, games, wins, draws,"
-            " COALESCE(elo, 800.0), ts FROM arena_games"
-        )
-        conn.execute("DROP TABLE arena_games")
-        conn.execute("ALTER TABLE arena_games_v2down RENAME TO arena_games")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts)"
-        )
+        conn.execute("SAVEPOINT arena_downgrade")
+        try:
+            conn.execute("DROP TABLE IF EXISTS arena_games_v2down")
+            conn.execute(old_ddl.format(name="arena_games_v2down"))
+            conn.execute(
+                "INSERT INTO arena_games_v2down (id, run_id, regime, ckpt, opponent,"
+                " games, wins, draws, elo, ts)"
+                " SELECT id, run_id, regime, ckpt, opponent, games, wins, draws,"
+                " COALESCE(elo, 800.0), ts FROM arena_games"
+            )
+            conn.execute("DROP TABLE arena_games")
+            conn.execute("ALTER TABLE arena_games_v2down RENAME TO arena_games")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts)"
+            )
+            conn.execute("RELEASE arena_downgrade")
+        except Exception:
+            conn.execute("ROLLBACK TO arena_downgrade")
+            conn.execute("RELEASE arena_downgrade")
+            raise
         log.info("db downgrade: arena_games restored to NOT NULL elo (NULLs -> 800.0 base)")
 
     tx(_op)
@@ -683,8 +701,13 @@ def backfill_arena(path: Path | None = None) -> int:
     source = path or config.ARENA_LEDGER_PATH
     if not source.is_file():
         return 0
+    try:
+        ledger_text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("arena backfill: cannot read %s: %s", source, exc)
+        return 0
     rows: list[tuple[str, str, str, str, int, int, int, float | None, float | None, float | None, float]] = []
-    for line in source.read_text(encoding="utf-8").splitlines():
+    for line in ledger_text.splitlines():
         line = line.strip()
         if not line:
             continue

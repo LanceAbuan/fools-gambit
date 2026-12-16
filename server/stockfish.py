@@ -170,13 +170,19 @@ def drop(session: Session) -> None:
     session.sf = None
 
 
+def _pop_process(session_id: str) -> chess.engine.SimpleEngine | None:
+    with _process_lock:
+        return _processes.pop(session_id, None)
+
+
 async def stop(session: Session) -> bool:
     """Gracefully quit the session's engine, hard-killing on refusal. Idempotent.
 
     Returns True when a registered process was stopped.
     """
-    with _process_lock:
-        proc = _processes.pop(session.id, None)
+    # Pop on a worker thread: ensure() holds _process_lock across spawn/configure
+    # (seconds); waiting for it must not block the event loop.
+    proc = await asyncio.to_thread(_pop_process, session.id)
     if proc is None:
         return False
 
@@ -188,9 +194,17 @@ async def stop(session: Session) -> bool:
     except TimeoutError:
         log.warning("stockfish quit timed out for game %s; killing", session.id)
         await asyncio.to_thread(_kill_hard, proc)
+        try:
+            await asyncio.to_thread(proc.close)
+        except Exception:
+            log.debug("stockfish transport close after timeout failed", exc_info=True)
     except Exception:
         log.exception("stockfish quit failed for game %s; killing", session.id)
         await asyncio.to_thread(_kill_hard, proc)
+        try:
+            await asyncio.to_thread(proc.close)
+        except Exception:
+            log.debug("stockfish transport close after failure failed", exc_info=True)
     session.sf = None
     return True
 

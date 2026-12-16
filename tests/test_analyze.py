@@ -320,7 +320,9 @@ def test_cache_key_includes_champion_identity(client: TestClient, monkeypatch: p
     calls = {"n": 0}
     current = {"champion": type("Champ", (), {"tag": "a", "mtime": 1.0})()}
 
-    async def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+    async def fake_fool(
+        board: chess.Board, visits: int, multipv: int, champion: Any = None
+    ) -> dict[str, Any]:
         calls["n"] += 1
         return {"available": True, "elapsed_ms": None}
 
@@ -364,7 +366,9 @@ def test_fool_entry_fails_fast_when_admission_is_full(monkeypatch: pytest.Monkey
     analyze.reset_for_tests()
     called = False
 
-    def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+    def fake_fool(
+        board: chess.Board, visits: int, multipv: int, champion: Any = None
+    ) -> dict[str, Any]:
         nonlocal called
         called = True
         return {"available": True}
@@ -427,7 +431,9 @@ def test_engine_entries_use_dedicated_executor(monkeypatch: pytest.MonkeyPatch):
     analyze.reset_for_tests()
     thread_names: dict[str, str] = {}
 
-    def fake_fool(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+    def fake_fool(
+        board: chess.Board, visits: int, multipv: int, champion: Any = None
+    ) -> dict[str, Any]:
         thread_names["fool"] = threading.current_thread().name
         return {
             "available": True,

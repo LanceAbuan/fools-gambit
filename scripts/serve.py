@@ -13,6 +13,8 @@ if str(ROOT) not in sys.path:
 
 import uvicorn
 
+from server import config
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run The Fool's Gambit API")
@@ -20,7 +22,13 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--reload", action="store_true")
     args = parser.parse_args()
-    uvicorn.run("server.main:app", host=args.host, port=args.port, reload=args.reload)
+    uvicorn.run(
+        "server.main:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        ws_max_size=config.WS_MAX_FRAME_BYTES,
+    )
 
 
 if __name__ == "__main__":

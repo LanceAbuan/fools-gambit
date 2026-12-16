@@ -135,6 +135,7 @@ async def game_state(gid: str, request: Request) -> dict:
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
+        require_play_token(session, request)
         return session.snapshot()
 
 
@@ -154,6 +155,9 @@ async def rotate_token(
     require_rotation_auth(session, request, x_admin_token)
     async with session.mutation_lock:
         _ensure_current(session)
+        # Re-check under the mutation lock so an in-flight rotate cannot race
+        # another rotate with the old token.
+        require_rotation_auth(session, request, x_admin_token)
         async with session.lock:
             token = engine.new_play_token()
             session.play_token = token
@@ -161,6 +165,9 @@ async def rotate_token(
             persisted = session.persistence_snapshot()
         await _persist_or_discard(session, persisted)
         _set_play_cookie(response, session, request)
+        # Existing WS subscriptions authenticated with the old capability must
+        # not keep receiving private state.
+        await hub.revoke_topic(f"game:{gid}")
     return {"game_id": session.id, "play_token": token}
 
 
@@ -170,6 +177,7 @@ async def move(gid: str, body: MoveIn, request: Request) -> dict:
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
+        require_play_token(session, request)
         try:
             persisted = await engine.player_move_snapshot(
                 session, body.from_sq, body.to_sq, body.promotion
@@ -192,6 +200,7 @@ async def move(gid: str, body: MoveIn, request: Request) -> dict:
         )
         if persisted.status == "finished":
             await hub.send(f"game:{gid}", "state", snap)
+            await hub.send("lobby", "lobby", {"active_games": lobby_state()})
         return snap
 
 
@@ -201,6 +210,7 @@ async def undo(gid: str, request: Request) -> dict:
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
+        require_play_token(session, request)
         was_finished = session.status != "active"  # take-back resumes it -> lobby changes
         try:
             persisted = await engine.undo_snapshot(session)
@@ -223,6 +233,7 @@ async def resign(gid: str, request: Request) -> dict:
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
+        require_play_token(session, request)
         try:
             persisted = await engine.resign_snapshot(session)
         except engine.GameError as exc:

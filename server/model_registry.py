@@ -435,6 +435,11 @@ def resolve_onnx_export(
     pointer = read_onnx_pointer(models_dir)
     if pointer is None:
         return None
+    try:
+        pointer.path.resolve().relative_to(Path(models_dir).resolve())
+    except (OSError, ValueError):
+        log.warning("onnx pointer path escapes models dir: %s", pointer.path)
+        return None
     ref = OnnxExportRef(
         weight_version=pointer.weight_version,
         path=pointer.path,
