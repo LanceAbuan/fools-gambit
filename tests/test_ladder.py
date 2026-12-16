@@ -208,14 +208,37 @@ def test_confirmation_stage_replay_from_ledger(tmp_path, monkeypatch):
     assert len(arena_rows) == 1
     row = arena_rows[0]
     assert (int(row["games"]), int(row["wins"]), int(row["draws"]), int(row["losses"])) == (2, 1, 0, 1)
+    assert (
+        int(row["confirm_games"]),
+        int(row["confirm_wins"]),
+        int(row["confirm_draws"]),
+        int(row["confirm_losses"]),
+    ) == (2, 2, 0, 0)
 
+    # Reconstruct both stages from the ledger row itself: the promotion
+    # verdict must replay without access to the in-memory confirmation match.
     screen_row = _match(int(row["wins"]), int(row["draws"]), int(row["losses"]))
+    confirm_row = _match(
+        int(row["confirm_wins"]),
+        int(row["confirm_draws"]),
+        int(row["confirm_losses"]),
+    )
     rating = GlickoRating(r=float(row["glicko_r"]), rd=float(row["glicko_rd"]))
     decision = decide_promotion(screen_row, rating, ladder)
-    outcome = finalize_promotion(screen_row, confirm, decision, ladder)
+    outcome = finalize_promotion(screen_row, confirm_row, decision, ladder)
     assert outcome.promote is True
     assert bool(row["promoted"]) is True
     assert bool(row["promoted"]) == outcome.promote
+
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "data" / "train_log.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    arena_event = next(event for event in events if event.get("kind") == "arena")
+    assert arena_event["confirmation"]["games"] == 2
+    assert arena_event["confirmation"]["wins"] == 2
+    assert arena_event["confirmation"]["losses"] == 0
 
 
 def test_confirmation_cannot_bypass_sample_floors():

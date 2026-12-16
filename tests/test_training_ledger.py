@@ -178,3 +178,45 @@ def test_append_skips_identical_duplicate_rows(tmp_path):
     # distinct row (the guard must not swallow real matches).
     ledger.append(replace(entry, wins=5, draws=2, losses=3))
     assert len(ledger.read()) == 2
+
+
+def test_ledger_records_confirmation_stage_stats(tmp_path):
+    ledger = ArenaLedger(tmp_path / "arena.jsonl")
+    entry = LedgerEntry(
+        run_id="run-1",
+        regime="scratch",
+        checkpoint="ckpt-2",
+        opponent="ckpt-1",
+        games=16,
+        wins=9,
+        draws=3,
+        losses=4,
+        elo=None,
+        promoted=True,
+        confirm_games=8,
+        confirm_wins=6,
+        confirm_draws=1,
+        confirm_losses=1,
+    )
+    ledger.append(entry)
+    row = ledger.read()[0]
+    assert (
+        row["confirm_games"],
+        row["confirm_wins"],
+        row["confirm_draws"],
+        row["confirm_losses"],
+    ) == (8, 6, 1, 1)
+    # Legacy rows without confirmation fields are still valid.
+    legacy = ArenaLedger(tmp_path / "legacy.jsonl")
+    legacy.path.write_text(
+        json.dumps({
+            "run_id": "r", "regime": "scratch", "checkpoint": "ck", "opponent": "x",
+            "games": 2, "wins": 1, "draws": 0, "losses": 1, "promoted": False,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    legacy.append(LedgerEntry(
+        run_id="r", regime="scratch", checkpoint="ck", opponent="x",
+        games=2, wins=1, draws=0, losses=1, elo=None, promoted=False,
+    ))
+    assert len(legacy.read()) == 1

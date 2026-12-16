@@ -16,6 +16,9 @@ policy_loss, value_loss, elo, arena_result, ts):
 
     {"kind": "arena", "iteration": int, "checkpoint": str, "opponent": str,
      "games": int, "wins": int, "draws": int, "losses": int,
+     "gate_index": int, "openings": [str],
+     "confirmation": {"games": int, "wins": int, "draws": int, "losses": int,
+                      "win_rate": float, "openings": [str]}|null,
      "arena_result": {"win_rate": float, "promoted": bool},
      "elo": float|null, "regime": str, "run_id": str, "ts": float}
 """

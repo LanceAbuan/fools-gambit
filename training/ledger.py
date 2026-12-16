@@ -69,6 +69,14 @@ class LedgerEntry:
     kind: str = "arena"
     losses: int = 0
     promoted: bool = False
+    # WP6 additive fields: the confirmation stage's own W/D/L when it ran.
+    # The main games/wins/draws/losses fields remain the screen match so
+    # existing readers/rating replays are unchanged; these fields let a
+    # promotion be replayed from the ledger with finalize_promotion().
+    confirm_games: int = 0
+    confirm_wins: int = 0
+    confirm_draws: int = 0
+    confirm_losses: int = 0
     ts: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, object]:
@@ -99,6 +107,10 @@ class ArenaLedger:
             entry.draws,
             entry.losses,
             entry.promoted,
+            entry.confirm_games,
+            entry.confirm_wins,
+            entry.confirm_draws,
+            entry.confirm_losses,
         )
         for row in self.read():
             if (
@@ -110,6 +122,10 @@ class ArenaLedger:
                 row.get("draws"),
                 row.get("losses"),
                 row.get("promoted"),
+                row.get("confirm_games", 0),
+                row.get("confirm_wins", 0),
+                row.get("confirm_draws", 0),
+                row.get("confirm_losses", 0),
             ) == key:
                 return
         line = json.dumps(entry.to_dict(), sort_keys=True)
