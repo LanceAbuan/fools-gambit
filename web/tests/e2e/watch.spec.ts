@@ -89,6 +89,33 @@ test('training renders REST metrics, checkpoints, arena, and journal', async ({ 
   await expect(page.getByText('dedupe-marker')).toHaveCount(1);
 });
 
+test('archive replays public champion games', async ({ page }) => {
+  await page.route('**/api/games?**', (route) => route.fulfill({
+    json: {
+      games: [{
+        game_id: 'champ-1', kind: 'champion', model_id: 'candidate', opponent: 'champion',
+        winner: 'black', result: '0-1', reason: 'game-over', plies: 1,
+      }],
+    },
+  }));
+  await page.route('**/api/games/champ-1/replay', (route) => route.fulfill({
+    json: {
+      game_id: 'champ-1', kind: 'champion', orientation: 'white', opponent: 'champion',
+      model_id: 'candidate', winner: 'black', result: '0-1', termination: 'game-over',
+      initial_fen: START_FEN,
+      moves: [{ ply: 1, san: 'e4', uci: 'e2e4', fen_after: AFTER_E4 }],
+    },
+  }));
+
+  await page.goto('/archive');
+  await page.getByRole('button', { name: 'Replay' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByText('0-1').first()).toBeVisible();
+  await expect(page.getByText('0 / 1')).toBeVisible();
+  await page.getByRole('button', { name: 'Next move' }).click();
+  await expect(page.getByText('1 / 1')).toBeVisible();
+});
+
 test('archive lists real rows and retries PGN with a capability', async ({ page }) => {
   await page.route('**/api/games?**', (route) => route.fulfill({
     json: { games: [{ id: 'gameabc', game_id: 'gameabc', kind: 'play', opponent: 'fool', winner: 'white', reason: 'checkmate', plies: 42, created_at: '2026-01-02T03:04:05Z' }] },

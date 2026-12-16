@@ -34,6 +34,8 @@ from typing import BinaryIO, Literal
 import numpy as np
 import torch
 
+from server.persistence import DEFAULT_INITIAL_FEN
+
 from .durability import fsync_directory
 from .ema import EmaWeights
 from .encoder import ENCODER_VERSION, NUM_PLANES, NUM_PLANES_V2
@@ -48,6 +50,7 @@ from .journal import TrainingJournal
 from .ladder import (
     Arena,
     LadderConfig,
+    MatchGameRecord,
     MatchResult,
     PromotionDecision,
     decide_promotion,
@@ -231,6 +234,12 @@ class TrainingProfile:
     # WP8: directory with Syzygy 3-4-5 WDL tables. When set, <=5-man rows
     # get perfect tablebase value targets. None = disabled.
     tb_path: str | None = None
+    # Public training-game archive (self-play + champion gate games). Off by
+    # default so smoke/tests stay isolated; the night launcher enables it.
+    archive_games: bool = False
+    archive_selfplay: bool = True
+    archive_decisive_only: bool = True
+    archive_db_path: str | None = None
 
     def __post_init__(self) -> None:
         """WP-H H5: validate the backend selector at construction time."""
@@ -1221,6 +1230,13 @@ def run_training(
                 )
             collect_seconds = time.monotonic() - collect_started
             collect_seconds_total += collect_seconds
+            _archive_selfplay_games(
+                profile,
+                data_dir=data_dir,
+                run_id=resolved_run_id,
+                games=games_this_iter,
+                game_offset=summary.games_played,
+            )
             for result in games_this_iter:
                 buffer.add(
                     {
@@ -1659,6 +1675,16 @@ def run_training(
                     export_weights(),
                     champion_model, device, arena_config, tag, champion_tag or "unknown",
                     on_progress=_gate_progress,
+                    on_game=lambda record, _iteration=iteration, _tag=tag, _champion=champion_tag: _archive_gate_game(
+                        profile,
+                        data_dir=data_dir,
+                        run_id=resolved_run_id,
+                        iteration=_iteration,
+                        record=record,
+                        candidate_tag=_tag,
+                        champion_tag=_champion or "unknown",
+                        stage="screen",
+                    ),
                 )
                 # WP6 stage 2: confirmation on FRESH openings (a different
                 # seed namespace) once the screen clears its threshold.
@@ -1678,6 +1704,16 @@ def run_training(
                         champion_model, device, confirm_config, tag,
                         champion_tag or "unknown",
                         on_progress=_gate_progress,
+                        on_game=lambda record, _iteration=iteration, _tag=tag, _champion=champion_tag: _archive_gate_game(
+                            profile,
+                            data_dir=data_dir,
+                            run_id=resolved_run_id,
+                            iteration=_iteration,
+                            record=record,
+                            candidate_tag=_tag,
+                            champion_tag=_champion or "unknown",
+                            stage="confirm",
+                        ),
                     )
                     arena_games_total += confirm_match.games
                     log.info(
@@ -1918,6 +1954,88 @@ def run_training(
     return summary
 
 
+def _archive_game_safe(**kwargs: object) -> None:
+    """Best-effort archive write; a DB problem must never stop training."""
+    try:
+        from .archive import archive_game
+
+        archive_game(**kwargs)  # type: ignore[arg-type]
+    except Exception:
+        log.exception("[ARCHIVE] failed to persist training game")
+
+
+def _archive_selfplay_games(
+    profile: TrainingProfile,
+    *,
+    data_dir: str | Path,
+    run_id: str,
+    games: list[object],
+    game_offset: int,
+) -> None:
+    if not profile.archive_games or not profile.archive_selfplay:
+        return
+    from .archive import archive_game_id
+
+    db_path = Path(profile.archive_db_path) if profile.archive_db_path else Path(data_dir) / "gambit.db"
+    for index, game in enumerate(games):
+        result = str(getattr(game, "result", "*"))
+        if profile.archive_decisive_only and result == "1/2-1/2":
+            continue
+        game_number = game_offset + index + 1
+        ply_count = int(getattr(game, "ply_count", 0))
+        _archive_game_safe(
+            db_path=db_path,
+            game_id=archive_game_id(run_id, "selfplay", game_number),
+            kind="selfplay",
+            sans=list(getattr(game, "moves", ())),
+            result=result,
+            termination="max-plies" if ply_count >= profile.max_plies else "game-over",
+            white=f"{run_id} self-play",
+            black=f"{run_id} self-play",
+            opponent="self",
+            strength="self-play",
+            model_id=run_id,
+            event=f"{run_id} self-play",
+        )
+
+
+def _archive_gate_game(
+    profile: TrainingProfile,
+    *,
+    data_dir: str | Path,
+    run_id: str,
+    iteration: int,
+    record: MatchGameRecord,
+    candidate_tag: str,
+    champion_tag: str,
+    stage: str = "gate",
+) -> None:
+    if not profile.archive_games:
+        return
+    from .archive import archive_game_id
+
+    white = candidate_tag if record.candidate_color == "white" else champion_tag
+    black = champion_tag if record.candidate_color == "white" else candidate_tag
+    db_path = Path(profile.archive_db_path) if profile.archive_db_path else Path(data_dir) / "gambit.db"
+    _archive_game_safe(
+        db_path=db_path,
+        game_id=archive_game_id(
+            run_id, "champion", f"i{iteration}", stage, f"g{record.game_index}"
+        ),
+        kind="champion",
+        sans=list(record.sans),
+        result=record.result,
+        termination=record.termination,
+        white=white,
+        black=black,
+        opponent=champion_tag,
+        strength="champion-gate",
+        model_id=candidate_tag,
+        event=f"{run_id} champion {stage}",
+        initial_fen=record.opening_fen or DEFAULT_INITIAL_FEN,
+    )
+
+
 def _arena_match(
     candidate: GambitNet,
     champion: GambitNet,
@@ -1927,12 +2045,14 @@ def _arena_match(
     champion_tag: str,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    on_game: Callable[[MatchGameRecord], None] | None = None,
 ) -> MatchResult:
     """Candidate vs champion, both colors, reduced sims (Â§5.1)."""
     arena = Arena(
         BatchNNEvaluator(candidate, device),
         BatchNNEvaluator(champion, device),
         arena_config,
+        on_game=on_game,
     )
     return arena.match(candidate_tag, champion_tag, on_progress=on_progress)
 

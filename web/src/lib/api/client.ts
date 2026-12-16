@@ -2,6 +2,7 @@ import { createHttpClient, type HttpClientOptions, type RequestOptions } from '.
 import {
   archiveResponseSchema,
   checkpointsSchema,
+  gameReplaySchema,
   gameStateSchema,
   healthSchema,
   metricsSchema,
@@ -9,6 +10,7 @@ import {
   rotateTokenResponseSchema,
   type ArchiveEntry,
   type CheckpointsResponse,
+  type GameReplay,
   type GameState,
   type Health,
   type MetricsSnapshot,
@@ -17,7 +19,7 @@ import {
   type NewGameResponse,
 } from './schemas';
 
-export type GameKind = 'play' | 'selfplay' | 'arena';
+export type GameKind = 'play' | 'selfplay' | 'arena' | 'champion';
 export type NormalizedArchiveEntry = ArchiveEntry & { game_id: string };
 
 export interface GamesQuery {
@@ -56,6 +58,7 @@ export interface ApiClient {
     options?: RequestOptions,
   ): Promise<{ games: NormalizedArchiveEntry[] }>;
   getGamePgn(gameId: string, token?: string | null, options?: RequestOptions): Promise<string>;
+  getGameReplay(gameId: string, options?: RequestOptions): Promise<GameReplay>;
   getMetrics(options?: RequestOptions): Promise<MetricsSnapshot>;
   getCheckpoints(options?: RequestOptions): Promise<CheckpointsResponse>;
   rotatePlayToken(
@@ -124,6 +127,12 @@ export function createApiClient(options: HttpClientOptions = {}): ApiClient {
     },
     getGamePgn: (gameId, token, requestOptions) =>
       http.text(`/games/${encodeURIComponent(gameId)}/pgn`, { ...requestOptions, token }),
+    getGameReplay: (gameId, requestOptions) =>
+      http.request(
+        `/games/${encodeURIComponent(gameId)}/replay`,
+        gameReplaySchema,
+        requestOptions,
+      ),
     getMetrics: (requestOptions) =>
       http.request('/metrics', metricsSchema, requestOptions),
     getCheckpoints: (requestOptions) =>

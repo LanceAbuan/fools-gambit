@@ -1,0 +1,150 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Board } from '../../components/board';
+import { Button, Dialog, DialogContent } from '../../components/ui';
+import { api, type GameReplay } from '../../lib/api';
+
+interface ReplayDialogProps {
+  gameId: string | null;
+  onOpenChange: (open: boolean) => void;
+}
+
+type Status = 'loading' | 'ready' | 'error';
+
+export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
+  const [replay, setReplay] = useState<GameReplay | null>(null);
+  const [status, setStatus] = useState<Status>('loading');
+  const [error, setError] = useState<string | null>(null);
+  const [ply, setPly] = useState(0);
+
+  useEffect(() => {
+    setPly(0);
+    setReplay(null);
+    setError(null);
+    if (!gameId) return;
+    let active = true;
+    setStatus('loading');
+    api.getGameReplay(gameId)
+      .then((record) => {
+        if (!active) return;
+        setReplay(record);
+        setStatus('ready');
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        setError(reason instanceof Error ? reason.message : 'Replay unavailable.');
+        setStatus('error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [gameId]);
+
+  const moves = useMemo(() => replay?.moves ?? [], [replay]);
+  const maxPly = moves.length;
+
+  useEffect(() => {
+    if (!gameId || status !== 'ready') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.target as HTMLElement | null)?.tagName === 'INPUT') return;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        setPly((value) => Math.max(0, value - 1));
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        setPly((value) => Math.min(maxPly, value + 1));
+      }
+      if (event.key === 'Home') {
+        event.preventDefault();
+        setPly(0);
+      }
+      if (event.key === 'End') {
+        event.preventDefault();
+        setPly(maxPly);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [gameId, maxPly, status]);
+
+  const currentFen = replay
+    ? ply === 0
+      ? replay.initial_fen
+      : moves[ply - 1]?.fen_after ?? replay.initial_fen
+    : null;
+  const orientation = replay?.orientation === 'black' ? 'black' : 'white';
+  const result = replay?.result ?? replay?.winner ?? 'Unknown result';
+
+  return (
+    <Dialog open={gameId !== null} onOpenChange={onOpenChange}>
+      {gameId ? (
+        <DialogContent
+          className="archive-replay-dialog"
+          title={`Replay · ${gameId}`}
+          description="Step through the recorded training game. Arrow keys also work."
+        >
+          {status === 'loading' ? <p className="feature-note" role="status">Loading replay…</p> : null}
+          {status === 'error' ? <div className="feature-error" role="alert">{error}</div> : null}
+          {status === 'ready' && replay && currentFen ? (
+            <div className="archive-replay">
+              <div className="archive-replay__board">
+                <Board
+                  fen={currentFen}
+                  orientation={orientation}
+                  playerColor="w"
+                  interactive={false}
+                />
+              </div>
+              <div className="archive-replay__side">
+                <p className="feature-note">
+                  <strong>{result}</strong>
+                  {replay.termination ? ` · ${replay.termination}` : ''}
+                </p>
+                <div className="archive-replay__controls" aria-label="Replay controls">
+                  <Button size="sm" variant="ghost" onClick={() => setPly(0)} disabled={ply === 0} aria-label="First move">
+                    |◀
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setPly((value) => Math.max(0, value - 1))} disabled={ply === 0} aria-label="Previous move">
+                    ◀
+                  </Button>
+                  <span className="mono" aria-live="polite">{ply} / {maxPly}</span>
+                  <Button size="sm" variant="ghost" onClick={() => setPly((value) => Math.min(maxPly, value + 1))} disabled={ply >= maxPly} aria-label="Next move">
+                    ▶
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setPly(maxPly)} disabled={ply >= maxPly} aria-label="Last move">
+                    ▶|
+                  </Button>
+                </div>
+                <label className="label" htmlFor="archive-replay-slider">Position</label>
+                <input
+                  id="archive-replay-slider"
+                  className="archive-replay__slider"
+                  type="range"
+                  min={0}
+                  max={maxPly}
+                  value={ply}
+                  onChange={(event) => setPly(Number(event.target.value))}
+                />
+                <ol className="archive-replay__moves" aria-label="Moves">
+                  {moves.map((move, index) => (
+                    <li key={move.ply}>
+                      <button
+                        type="button"
+                        className="archive-replay__move"
+                        data-active={ply === index + 1 || undefined}
+                        onClick={() => setPly(index + 1)}
+                      >
+                        <span className="mono">{index % 2 === 0 ? `${Math.floor(index / 2) + 1}.` : ''}</span>
+                        <span>{move.san}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      ) : null}
+    </Dialog>
+  );
+}

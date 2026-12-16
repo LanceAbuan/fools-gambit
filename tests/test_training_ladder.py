@@ -175,6 +175,21 @@ class TestArena:
         tiny = LadderConfig(arena=ArenaConfig(num_simulations=2))
         assert tiny.arena.num_simulations == 2
 
+    def test_arena_reports_game_records_for_archive(self):
+        seen = []
+        arena = Arena(
+            self._stub(0.0),
+            self._stub(0.0),
+            ArenaConfig(games=2, num_simulations=2, max_plies=4),
+            on_game=seen.append,
+        )
+        match = arena.match("cand", "champ")
+        assert match.games == 2
+        assert len(seen) == 2
+        assert [game.game_index for game in seen] == [0, 1]
+        assert all(game.sans for game in seen)
+        assert all(game.result in ("1-0", "0-1", "1/2-1/2") for game in seen)
+
 
 class TestPromotionFloors:
     def test_min_games_floor_holds(self):

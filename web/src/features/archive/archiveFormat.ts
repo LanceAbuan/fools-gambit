@@ -72,6 +72,11 @@ export function archivePlayers(entry: NormalizedArchiveEntry): string {
     const opponent = stringField(entry, 'opponent') ?? 'unknown';
     return `${ckpt} vs ${opponent}`;
   }
+  if (archiveKind(entry) === 'champion') {
+    const candidate = stringField(entry, 'model_id') ?? 'candidate';
+    const champion = stringField(entry, 'opponent') ?? 'champion';
+    return `${candidate} vs ${champion}`;
+  }
   const white = stringField(entry, 'white_name');
   const black = stringField(entry, 'black_name');
   if (white || black) return `${white ?? '?'} vs ${black ?? '?'}`;
@@ -84,7 +89,12 @@ export function archivePlies(entry: NormalizedArchiveEntry): number | null {
 }
 
 export function canRequestPgn(entry: NormalizedArchiveEntry): boolean {
-  return archiveKind(entry) !== 'arena' && entry.game_id.length > 0;
+  return archiveKind(entry) === 'play' && entry.game_id.length > 0;
+}
+
+export function canReplay(entry: NormalizedArchiveEntry): boolean {
+  const kind = archiveKind(entry);
+  return (kind === 'selfplay' || kind === 'champion') && entry.game_id.length > 0;
 }
 
 export { raw as archiveRaw, stringField as archiveString, numberField as archiveNumber };

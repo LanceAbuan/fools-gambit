@@ -33,11 +33,13 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal_path.write_text(SEED_LINE + "\n", encoding="utf-8")
     monkeypatch.setattr(config, "TRAIN_LOG_PATH", journal_path)
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "journal-ws.db")
     monkeypatch.setattr(telemetry, "JOURNAL_INTERVAL_SECONDS", INTERVAL)
     db.reset_for_tests()
     engine.reset_for_tests()
     with TestClient(create_app()) as c:
         yield c
+    db.reset_for_tests()
 
 
 @pytest.fixture()
@@ -47,11 +49,13 @@ def quiet_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal_path.write_text(SEED_LINE + "\n", encoding="utf-8")
     monkeypatch.setattr(config, "TRAIN_LOG_PATH", journal_path)
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "journal-ws-quiet.db")
     monkeypatch.setattr(telemetry, "JOURNAL_INTERVAL_SECONDS", 3600.0)
     db.reset_for_tests()
     engine.reset_for_tests()
     with TestClient(create_app()) as c:
         yield c
+    db.reset_for_tests()
 
 
 def _recv_until(ws: Any, predicate: Any, timeout: float = 3.0) -> dict[str, Any]:

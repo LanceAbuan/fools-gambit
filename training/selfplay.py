@@ -1757,6 +1757,7 @@ def play_match_game(
     black_config: SearchConfig | None = None,
     rng: np.random.Generator | None = None,
     opening_fen: str | None = None,
+    record_sans: list[str] | None = None,
 ) -> tuple[str, str]:
     """Play one arena game; returns (result, termination).
 
@@ -1798,6 +1799,8 @@ def play_match_game(
         assert outcome.chosen_move is not None, "search returned no move on a live position"
         if outcome.chosen_move not in legal_map.values():  # defensive: never push an illegal move
             raise AssertionError(f"search chose illegal move {outcome.chosen_move}")
+        if record_sans is not None:
+            record_sans.append(board.san(outcome.chosen_move))
         board.push(outcome.chosen_move)
     result = board.result(claim_draw=True)
     if result == "*":

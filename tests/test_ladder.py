@@ -186,7 +186,7 @@ def test_confirmation_stage_replay_from_ledger(tmp_path, monkeypatch):
     confirm = MatchResult(candidate="cand", champion="champ", games=2, wins=2, draws=0, losses=0)
     calls: list[int] = []
 
-    def fake_arena_match(candidate, champion, device, arena_config, candidate_tag, champion_tag, on_progress=None):
+    def fake_arena_match(candidate, champion, device, arena_config, candidate_tag, champion_tag, on_progress=None, on_game=None):
         calls.append(arena_config.games)
         return screen if len(calls) == 1 else confirm
 
