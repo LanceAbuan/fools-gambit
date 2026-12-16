@@ -148,8 +148,11 @@ class TestGumbelSearch:
 
     def test_single_legal_move(self):
         board = chess.Board(SINGLE_MOVE_FEN)
-        result = MCTSSearch(CountingStubEvaluator(), gumbel_config(16)).search(board)
+        result = MCTSSearch(
+            CountingStubEvaluator(value=0.25), gumbel_config(16)
+        ).search(board)
         assert result.chosen_move == chess.Move.from_uci("h8h7")
+        assert result.root_value == pytest.approx(0.25)
         assert result.improved_policy is not None
         assert abs(float(result.improved_policy.sum()) - 1.0) < 1e-6
         assert float(result.improved_policy[encode_move(board, chess.Move.from_uci("h8h7"))]) == 1.0

@@ -16,8 +16,8 @@
 //! - Negamax backup: the leaf value is credited to the leaf and sign-flipped
 //!   at every ply up to and including the root.
 //! - Forced-move shortcut: exactly one legal move → `visits[move] = sims`,
-//!   root value = `root.value_mean()` (0.0 — python never credits the root
-//!   eval; replicated as a documented quirk).
+//!   root value = the root NN evaluation (the root is never visited, so its
+//!   accumulated value mean would be 0.0).
 //! - Output: `(4672,) f32` visit counts indexed by the 73x64 policy encoding
 //!   + root value + argmax-visit move, identical shapes to `MCTSResult`.
 //!
@@ -120,8 +120,8 @@ pub struct SearchResult {
     /// Raw (unpruned) visit counts, kept for parity tests and diagnostics.
     pub visit_counts_raw: Vec<f32>,
     /// Root value from the root side-to-move's perspective
-    /// (mean of backed-up values; 0.0 in the forced-move/terminal shortcuts,
-    /// exactly like python).
+    /// (mean of backed-up values; the root NN evaluation in the forced-move
+    /// shortcut; `terminal_value` for a terminal root).
     pub root_value: f64,
     /// Most-visited root move (`None` when the root is terminal / has no
     /// legal moves — python `visited_root=False`).
@@ -459,7 +459,7 @@ fn search_impl(
     expand(&mut tree, root_idx, &legal_pairs, &logits[..POLICY_MOVES], noise.as_deref(), cfg);
 
     // Forced move: python returns early with visits[move] = sims and the
-    // (unvisited) root's value_mean — which is 0.0. Documented quirk.
+    // root NN evaluation (the root is never visited, so value_mean is 0.0).
     if plain.len() == 1 {
         let mut counts = zeros();
         counts[legal_pairs[0].0] = cfg.num_simulations as f32;
@@ -467,7 +467,7 @@ fn search_impl(
             SearchResult {
                 visit_counts: counts.clone(),
                 visit_counts_raw: counts,
-                root_value: tree.node(tree.root()).value_mean(),
+                root_value: f64::from(values[0]),
                 chosen_move: Some(plain[0]),
                 visited_root: true,
             },
@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn forced_move_shortcut() {
-        let mut ev = StubEvaluator::new(0.0);
+        let mut ev = StubEvaluator::new(0.42);
         let cfg = SearchConfig { num_simulations: 10, ..SearchConfig::default() };
         let result = search_uci(SINGLE_MOVE, &[], &cfg, &mut ev);
         assert!(result.visited_root);
@@ -967,6 +967,10 @@ mod tests {
         assert_eq!(result.visit_counts[policy_index(&root, &mv)], 10.0);
         let total: f32 = result.visit_counts.iter().sum();
         assert_eq!(total, 10.0);
+        // Forced-move root value is the root NN eval, not the unvisited
+        // root's 0.0 value_mean.
+        assert!((result.root_value - 0.42).abs() < 1e-6);
+        assert_eq!(ev.calls, 1);
     }
 
     #[test]
