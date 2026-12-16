@@ -113,6 +113,7 @@ log = logging.getLogger(__name__)
 _eval_cache: dict[str, object] = {}
 
 CHAMPION_FILENAME = "champion.json"
+GATE_PENDING_FILENAME = "gate_pending.json"
 # OPS-001: background heartbeat cadence while a stage is in progress.
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 
@@ -1118,6 +1119,41 @@ def run_training(
         games_played=0 if state is None else int(state.get("games_played", 0) or 0),
         resumed=state is not None,
     )
+    # Reconcile a gate whose resumable state was saved but whose side effects
+    # (ledger/journal/champion pointer/metrics) were interrupted. A marker
+    # whose state never advanced is discarded: no side effects were applied
+    # before the state save, so the iteration replays safely.
+    pending_gate_path = paths.root / GATE_PENDING_FILENAME
+    if pending_gate_path.is_file():
+        pending_gate: object = None
+        try:
+            pending_gate = json.loads(pending_gate_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.warning("[GATE] unreadable pending gate marker %s; discarding", pending_gate_path)
+        if isinstance(pending_gate, dict):
+            try:
+                pending_iter = int(pending_gate.get("iteration", -1))
+            except (TypeError, ValueError):
+                pending_iter = -1
+            if pending_iter >= 0 and pending_iter + 1 <= iteration_start:
+                log.info("[GATE] reconciling committed gate for iteration %d", pending_iter)
+                _apply_gate_pending(
+                    pending_gate,
+                    ledger=ledger,
+                    metrics=metrics,
+                    journal=journal,
+                    champion_file=champion_file,
+                    device=device,
+                )
+            else:
+                log.warning(
+                    "[GATE] discarding uncommitted gate marker for iteration %d (state resumes at %d)",
+                    pending_iter,
+                    iteration_start,
+                )
+        elif pending_gate is not None:
+            log.warning("[GATE] invalid pending gate marker %s; discarding", pending_gate_path)
+        pending_gate_path.unlink(missing_ok=True)
     heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
     heartbeat_state: dict[str, object] = {
         "stage": "starting",
@@ -1827,21 +1863,19 @@ def run_training(
             if champion_model is None:
                 # First checkpoint becomes champion by default; recorded as baseline.
                 first_glicko = champion_glicko or GlickoRating()
-                ledger.append(
-                    LedgerEntry(
-                        run_id=resolved_run_id,
-                        regime=regime.name,
-                        checkpoint=tag,
-                        opponent="none",
-                        games=0,
-                        wins=0,
-                        draws=0,
-                        elo=provisional_elo,
-                        glicko_r=first_glicko.r,
-                        glicko_rd=first_glicko.rd,
-                        kind="baseline",
-                        promoted=True,
-                    )
+                gate_ledger_entry = LedgerEntry(
+                    run_id=resolved_run_id,
+                    regime=regime.name,
+                    checkpoint=tag,
+                    opponent="none",
+                    games=0,
+                    wins=0,
+                    draws=0,
+                    elo=provisional_elo,
+                    glicko_r=first_glicko.r,
+                    glicko_rd=first_glicko.rd,
+                    kind="baseline",
+                    promoted=True,
                 )
                 # F-1 (audit): the champion is a FROZEN snapshot reloaded from
                 # the just-saved checkpoint. Aliasing the live model made every
@@ -1979,29 +2013,27 @@ def run_training(
                         tag, outcome.combined_score, match.games + confirm_match.games,
                         outcome.wilson_lb, "promote" if promote else "hold",
                     )
-                ledger.append(
-                    LedgerEntry(
-                        run_id=resolved_run_id,
-                        regime=regime.name,
-                        checkpoint=tag,
-                        opponent=champion_tag or "unknown",
-                        games=match.games,
-                        wins=match.wins,
-                        draws=match.draws,
-                        elo=champion_elo if promote else None,
-                        glicko_r=candidate_glicko.r,
-                        glicko_rd=candidate_glicko.rd,
-                        losses=match.losses,
-                        promoted=promote,
-                        confirm_games=confirm_match.games if confirm_match is not None else 0,
-                        confirm_wins=confirm_match.wins if confirm_match is not None else 0,
-                        confirm_draws=confirm_match.draws if confirm_match is not None else 0,
-                        confirm_losses=confirm_match.losses if confirm_match is not None else 0,
-                        openings=list(match.openings),
-                        confirm_openings=(
-                            list(confirm_match.openings) if confirm_match is not None else []
-                        ),
-                    )
+                gate_ledger_entry = LedgerEntry(
+                    run_id=resolved_run_id,
+                    regime=regime.name,
+                    checkpoint=tag,
+                    opponent=champion_tag or "unknown",
+                    games=match.games,
+                    wins=match.wins,
+                    draws=match.draws,
+                    elo=champion_elo if promote else None,
+                    glicko_r=candidate_glicko.r,
+                    glicko_rd=candidate_glicko.rd,
+                    losses=match.losses,
+                    promoted=promote,
+                    confirm_games=confirm_match.games if confirm_match is not None else 0,
+                    confirm_wins=confirm_match.wins if confirm_match is not None else 0,
+                    confirm_draws=confirm_match.draws if confirm_match is not None else 0,
+                    confirm_losses=confirm_match.losses if confirm_match is not None else 0,
+                    openings=list(match.openings),
+                    confirm_openings=(
+                        list(confirm_match.openings) if confirm_match is not None else []
+                    ),
                 )
                 if promote:
                     # F-1 (audit): freeze the promoted candidate from its
@@ -2043,36 +2075,35 @@ def run_training(
             # the losing candidate's path under the champion's tag (the
             # observed corruption).
             assert champion_ckpt_path is not None, "champion resolved without its checkpoint path"
-            _save_champion(champion_file, champion_model, champion_tag or tag, champion_elo,
-                           resolved_run_id, champion_ckpt_path, champion_glicko,
-                           generation=iteration)
-            ledger_rows = ledger.read()
+            ledger_rows = [*ledger.read(), gate_ledger_entry.to_dict()]
             elo_map = recompute_elos(ledger_rows, profile.ladder.base_elo, profile.ladder.k_factor)
             glicko_map = recompute_glickos(ledger_rows)
             summary.arena_games = arena_games_total
             summary.champion = champion_tag
             summary.elo = champion_elo
-            metrics.update(
-                elo=summary.elo,
-                win_rate=last_match.win_rate if last_match is not None else None,
-                games_played=summary.games_played + arena_games_total,
-                arena_games=arena_games_total,
-                loss=summary.final_loss,
-                champion=champion_tag,
-                regime=regime.name,
-                checkpoints={k: round(v, 1) for k, v in elo_map.items()},
+            metrics_payload: dict[str, object] = {
+                "elo": summary.elo,
+                "win_rate": last_match.win_rate if last_match is not None else None,
+                "games_played": summary.games_played + arena_games_total,
+                "arena_games": arena_games_total,
+                "loss": summary.final_loss,
+                "champion": champion_tag,
+                "regime": regime.name,
+                "checkpoints": {k: round(v, 1) for k, v in elo_map.items()},
                 # U9: per-checkpoint Glicko records + the champion's own record
                 # + the last gate's SPRT state, for the Watch/metrics feed.
-                glicko={
+                "glicko": {
                     k: {"r": round(v.r, 1), "rd": round(v.rd, 1)} for k, v in glicko_map.items()
                 },
-                champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
-                sprt=last_decision.to_dict() if last_decision is not None else None,
-                run_id=resolved_run_id,
-                source="trainer",
-                elo_estimator="per-game-v1",
-                parallel_games=effective_parallel,
-            )
+                "champion_glicko": (
+                    champion_glicko.to_dict() if champion_glicko is not None else None
+                ),
+                "sprt": last_decision.to_dict() if last_decision is not None else None,
+                "run_id": resolved_run_id,
+                "source": "trainer",
+                "elo_estimator": "per-game-v1",
+                "parallel_games": effective_parallel,
+            }
 
             # --- FS-6 journal: one event per arena gate ----------------------
             # Arena events carry the full required key set too (loss family
@@ -2093,41 +2124,67 @@ def run_training(
                 if last_match is not None
                 else None
             )
+            gate_event: dict[str, object] | None = None
             if not _journal_has_gate_event(
                 journal,
                 run_id=resolved_run_id,
                 checkpoint=tag,
                 opponent=opponent_for_event,
             ):
-                journal.append(
-                    build_gate_journal_event(
-                        GateEventInputs(
-                            iteration=iteration,
-                            checkpoint_tag=tag,
-                            opponent=opponent_for_event,
-                            match=last_match,
-                            promote=promote,
-                            decision=last_decision,
-                            candidate_glicko=candidate_glicko_after,
-                            champion_glicko=champion_glicko_after,
-                            honesty=honesty,
-                            sprt_elo0=profile.ladder.sprt_elo0,
-                            sprt_elo1=profile.ladder.sprt_elo1,
-                            sprt_alpha=profile.ladder.sprt_alpha,
-                            sprt_beta=profile.ladder.sprt_beta,
-                            champion_elo=champion_elo,
-                            loss=last_loss,
-                            policy_loss=last_policy_loss,
-                            value_loss=last_value_loss,
-                            encoder_version=encoder_version,
-                            regime=regime.name,
-                            run_id=resolved_run_id,
-                            confirm_match=last_confirm_match,
-                        )
+                gate_event = build_gate_journal_event(
+                    GateEventInputs(
+                        iteration=iteration,
+                        checkpoint_tag=tag,
+                        opponent=opponent_for_event,
+                        match=last_match,
+                        promote=promote,
+                        decision=last_decision,
+                        candidate_glicko=candidate_glicko_after,
+                        champion_glicko=champion_glicko_after,
+                        honesty=honesty,
+                        sprt_elo0=profile.ladder.sprt_elo0,
+                        sprt_elo1=profile.ladder.sprt_elo1,
+                        sprt_alpha=profile.ladder.sprt_alpha,
+                        sprt_beta=profile.ladder.sprt_beta,
+                        champion_elo=champion_elo,
+                        loss=last_loss,
+                        policy_loss=last_policy_loss,
+                        value_loss=last_value_loss,
+                        encoder_version=encoder_version,
+                        regime=regime.name,
+                        run_id=resolved_run_id,
+                        confirm_match=last_confirm_match,
                     )
                 )
 
-            # --- FS-5: persist resumable state at every checkpoint ------------
+            # --- transaction: marker -> resumable state -> durable side effects
+            # The state is saved BEFORE ledger/journal/champion/metrics writes.
+            # A crash before the state save leaves no side effects (the marker
+            # is discarded and the iteration replays); a crash after it is
+            # reconciled idempotently from the marker on startup.
+            pending_gate_payload: dict[str, object] = {
+                "iteration": iteration,
+                "run_id": resolved_run_id,
+                "ledger_entry": gate_ledger_entry.to_dict(),
+                "journal_event": gate_event,
+                "champion": {
+                    "tag": champion_tag or tag,
+                    "checkpoint_path": str(champion_ckpt_path),
+                    "elo": champion_elo,
+                    "glicko": (
+                        champion_glicko.to_dict() if champion_glicko is not None else None
+                    ),
+                    "run_id": resolved_run_id,
+                },
+                "metrics": metrics_payload,
+            }
+            pending_gate_path = paths.root / GATE_PENDING_FILENAME
+            pending_gate_bytes = json.dumps(pending_gate_payload, sort_keys=True).encode("utf-8")
+            _atomic_write_bytes(
+                pending_gate_path,
+                lambda fh, data=pending_gate_bytes: fh.write(data),
+            )
+            fsync_directory(paths.root)
             save_run_state(
                 paths,
                 iterations_completed=iteration + 1,
@@ -2151,6 +2208,16 @@ def run_training(
                 last_snapshot_minute=last_snapshot_minute,
                 elapsed_minutes=elapsed_minutes,
             )
+            _apply_gate_pending(
+                pending_gate_payload,
+                ledger=ledger,
+                metrics=metrics,
+                journal=journal,
+                champion_file=champion_file,
+                device=device,
+                champion_model=champion_model,
+            )
+            pending_gate_path.unlink(missing_ok=True)
             _moved, failed_claims = ack_spool_claims_status(
                 spool_dir, pending_claims
             )
@@ -2385,3 +2452,74 @@ def _save_champion(
         )
     except Exception:  # pragma: no cover - defensive: publication is optional
         log.warning("champion manifest publication skipped (non-fatal)", exc_info=True)
+
+
+def _apply_gate_pending(
+    pending: dict[str, object],
+    *,
+    ledger: ArenaLedger,
+    metrics: MetricsWriter,
+    journal: TrainingJournal,
+    champion_file: Path,
+    device: torch.device,
+    champion_model: GambitNet | None = None,
+) -> None:
+    """Idempotently apply a committed gate's durable side effects."""
+    entry_data = pending.get("ledger_entry")
+    if not isinstance(entry_data, dict):
+        raise TypeError("gate pending marker is missing ledger_entry")
+    ledger.append(LedgerEntry(**entry_data))
+    event = pending.get("journal_event")
+    if isinstance(event, dict):
+        run_id = str(event.get("run_id", ""))
+        checkpoint = str(event.get("checkpoint", ""))
+        opponent = str(event.get("opponent", ""))
+        if not _journal_has_gate_event(
+            journal, run_id=run_id, checkpoint=checkpoint, opponent=opponent
+        ):
+            journal.append(event)
+    champion = pending.get("champion")
+    if isinstance(champion, dict):
+        ckpt_path = Path(str(champion["checkpoint_path"]))
+        tag = str(champion["tag"])
+        elo = float(champion["elo"])
+        run_id = str(champion.get("run_id", ""))
+        glicko_data = champion.get("glicko")
+        glicko = (
+            GlickoRating.from_dict(glicko_data)
+            if isinstance(glicko_data, dict)
+            else None
+        )
+        pointer = _load_champion_pointer(champion_file)
+        glicko_payload = glicko_data if isinstance(glicko_data, dict) else None
+        already_pointer = (
+            pointer is not None
+            and Path(pointer[0]) == ckpt_path
+            and abs(pointer[1] - elo) < 1e-9
+            and pointer[2] == glicko_payload
+        )
+        if not already_pointer:
+            model = champion_model
+            if model is None:
+                loaded = _load_champion(ckpt_path, device)
+                if loaded is None:
+                    log.error(
+                        "[GATE] cannot reconcile champion pointer: %s unreadable",
+                        ckpt_path,
+                    )
+                else:
+                    model = loaded[0]
+            if model is not None:
+                _save_champion(
+                    champion_file,
+                    model,
+                    tag,
+                    elo,
+                    run_id,
+                    ckpt_path,
+                    glicko,
+                    generation=int(pending.get("iteration", 0)),
+                )
+    metrics_payload = pending.get("metrics")
+    if isinstance(metrics_payload, dict):
+        metrics.update(**metrics_payload)
