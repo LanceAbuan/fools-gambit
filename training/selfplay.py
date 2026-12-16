@@ -1720,18 +1720,26 @@ def parallel_self_play(
     failures: list[tuple[int, BaseException]] = []
 
     def _play(index: int) -> None:
+        game_stream = stream.for_game(index) if stream is not None else None
         try:
             results[index] = self_play_game(
                 evaluator,
                 config,
                 game_rngs[index],
-                stream=stream.for_game(index) if stream is not None else None,
+                stream=game_stream,
             )
             if stream is not None:
                 stream.progress()
         except Exception as exc:
             failures.append((index, exc))
             log.exception("[SELFPLAY] parallel game %d failed", index)
+            if game_stream is not None:
+                # Close the live UI slot even though the game is discarded;
+                # otherwise the client shows a board frozen mid-game forever.
+                try:
+                    game_stream.end("*", 0)
+                except Exception:
+                    log.debug("could not close failed game slot %d", index, exc_info=True)
 
     workers = min(parallel_games, num_games)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="selfplay") as pool:

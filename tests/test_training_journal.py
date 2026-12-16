@@ -286,6 +286,28 @@ class TestLiveStreaming:
         ends = [e for e in events if e["kind"] == "game_end"]
         assert len(live) == sum(e["plies"] for e in ends)
 
+    def test_failed_parallel_game_closes_its_live_slot(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        import training.selfplay as selfplay_mod
+
+        journal = TrainingJournal(tmp_path / "fail.jsonl")
+        stream = StreamContext(journal=journal, run_id="live-run", regime="scratch")
+
+        def fake_self_play(evaluator, config, rng, stream=None):
+            del evaluator, config, rng
+            if stream is not None and stream.game == 1:
+                raise RuntimeError("boom")
+            return SimpleNamespace(ply_count=0)
+
+        monkeypatch.setattr(selfplay_mod, "self_play_game", fake_self_play)
+        results = parallel_self_play(
+            tiny_model_evaluator(), 2, STREAM_CONFIG, parallel_games=2, stream=stream
+        )
+        assert len(results) == 1
+        ends = [e for e in journal.read() if e["kind"] == "game_end"]
+        assert any(e["game"] == 1 and e["result"] == "*" for e in ends)
+
     def test_streaming_disabled_emits_nothing(self, tmp_path):
         journal = TrainingJournal(tmp_path / "quiet.jsonl")
         stream = StreamContext(journal=journal, run_id="r", regime="scratch", enabled=False)
