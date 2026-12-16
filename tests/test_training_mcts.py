@@ -647,6 +647,25 @@ class TestRustBackendWrapper:
         with pytest.raises(ValueError):
             SearchConfig(search_backend="rust", search_kind="gumbel")
 
+    def test_rust_backend_rejects_v2_encoder(self):
+        class _V2Eval:
+            _encoder_version = 2
+            encoder_version = 2
+
+            def evaluate(self, boards):
+                raise AssertionError("must not run v2 eval on the rust bridge")
+
+        with pytest.raises(ValueError, match="v2 encoder"):
+            RustMCTSSearch(_V2Eval(), SearchConfig(search_backend="rust"))
+        with pytest.raises(ValueError, match="v2 encoder"):
+            self_play_game(
+                KeyedStubEvaluator(),
+                SelfPlayConfig(
+                    search=SearchConfig(search_backend="rust"),
+                    encoder_version=2,
+                ),
+            )
+
     def test_rust_backend_unavailable_raises_runtime_error(self, monkeypatch):
         import training.rust_search as rust_search_module
 

@@ -111,6 +111,16 @@ class RustMCTSSearch:
             )
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        encoder_version = getattr(
+            evaluator,
+            "encoder_version",
+            getattr(evaluator, "_encoder_version", 1),
+        )
+        if encoder_version == 2:
+            raise ValueError(
+                "search_backend='rust' does not support the 104-plane v2 encoder "
+                "yet: leaf positions cross the bridge as FENs without move history"
+            )
         self.evaluator = evaluator
         self.config = config
         self._rng = rng

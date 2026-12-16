@@ -73,10 +73,12 @@ class QueuedNNEvaluator:
             raise ValueError("collect_window_seconds must be >= 0")
         if forward_fn is not None:
             self._forward: ForwardFn = forward_fn
+            self.encoder_version = 1
         else:
             if model is None:
                 raise ValueError("either model or forward_fn is required")
             self._forward = _model_forward(model, device)
+            self.encoder_version = encoder_version_for_model(model)
         self._max_batch_size = int(max_batch_size)
         self._collect_window_seconds = float(collect_window_seconds)
         self._queue: queue.Queue[_EvalRequest] = queue.Queue()
