@@ -193,7 +193,11 @@ def main() -> int:
         # a per-launch salt a restarted worker regenerates the SAME openings and
         # move sequence as before (highly correlated duplicate games).
         seed = args.seed_base + games_done + _launch_salt
-        opening_seed = None if args.no_openings else args.opening_seed_base + games_done
+        opening_seed = (
+            None
+            if args.no_openings
+            else args.opening_seed_base + games_done + _launch_salt
+        )
         try:
             game = gambit_core.selfplay_game(
                 str(pointer.path),

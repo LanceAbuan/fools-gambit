@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -265,9 +266,16 @@ class MetricsWriter:
         merged = self._read_existing()
         merged.update(metrics)
         merged["updated_at"] = time.time()
-        tmp_path = self.path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.path)
+        # Unique temp sibling: concurrent writers must not truncate each other's
+        # temp file before the atomic replace.
+        tmp_path = self.path.with_name(
+            f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         log.info("[METRICS] %s updated: elo=%s win_rate=%s games=%s",
                  self.path, merged.get("elo"), merged.get("win_rate"), merged.get("games_played"))
         return merged

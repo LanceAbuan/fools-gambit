@@ -396,6 +396,8 @@ def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPla
         pgn=pgn,
         result=record["result"],
         ply_count=int(record["ply_count"]),
+        opening_fen=str(record["opening_fen"]),
+        termination=str(record["termination"]),
     )
 
 
