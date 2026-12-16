@@ -31,7 +31,9 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 function Write-Log([string]$Message) {
     $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Add-Content -Path $Log -Value $line -Encoding utf8
-    Write-Output $line
+    # Host stream only: Write-Output would become part of Invoke-WatchdogMain's
+    # return value and turn every informational log line into a truthy alert.
+    Write-Host $line
 }
 
 function Get-Procs([string]$Pattern) {
@@ -94,6 +96,19 @@ $trainerCmd = Join-Path $Root 'scripts\launch_trainer.cmd'
 $fleetCmd   = Join-Path $Root 'scripts\launch_fleet.cmd'
 $webCmd     = Join-Path $Root 'scripts\launch_web.cmd'
 $feederCmd  = Join-Path $Root 'scripts\launch_feeder.cmd'
+
+# Python self-play runs (the current night-v2 tuning) do not use the Rust
+# worker fleet or its spool feeder; do not restart them for that run.
+$activeHeartbeat = Read-JsonFile $HeartbeatPath
+$activeRunId = if ($activeHeartbeat -and $activeHeartbeat.run_id) { [string]$activeHeartbeat.run_id } else { '' }
+$selfplayBackend = ''
+if ($activeRunId) {
+    $activeRunMeta = Read-JsonFile (Join-Path $Root ("runs\scratch\{0}\run.json" -f $activeRunId))
+    if ($activeRunMeta -and $activeRunMeta.effective_profile -and $activeRunMeta.effective_profile.selfplay_backend) {
+        $selfplayBackend = [string]$activeRunMeta.effective_profile.selfplay_backend
+    }
+}
+$useRustFleet = ($selfplayBackend -ne 'python')
 
 # --- 1/2. trainer ------------------------------------------------------------
 # The current launcher runs scripts/launch_night.py; keep matching the legacy
@@ -223,6 +238,7 @@ else {
 }
 
 # --- 3. worker fleet ---------------------------------------------------------
+if ($useRustFleet) {
 # The expected size comes from the launcher, not a constant: after the
 # 2026-11-27 memory incident the fleet runs 4 workers (8 x 1.1 GB + a 2 GB
 # resume state did not fit in 32 GB + a 4 GB pagefile). A hardcoded 6 would
@@ -280,6 +296,7 @@ if ($fleetDegraded) {
 elseif ($degradedObservations -ne 0) {
     Save-FleetState 0
 }
+}
 
 # --- 4. web server -----------------------------------------------------------
 # Restart decisions use the process-liveness endpoint. /api/health and
@@ -300,7 +317,7 @@ if (-not $healthy) {
 }
 
 # --- 5. feeder ---------------------------------------------------------------
-if ((Get-Procs '*replay_latest_game*').Count -eq 0) {
+if ($useRustFleet -and (Get-Procs '*replay_latest_game*').Count -eq 0) {
     Write-Log 'ACTION feeder not running -> starting'
     Start-Hidden $feederCmd
 }
@@ -330,8 +347,12 @@ foreach ($drive in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyCont
             $drive.Name, $free, $spool.FullName)
         $env:PYTHONPATH = $Root
         & (Join-Path $Root '.venv\Scripts\python.exe') -c `
-            "from training.rust_workers import prune_processed_games as p; print(p(r'$($spool.FullName)', keep=2000, keep_hours=6.0))" 2>&1 |
+            "import sys; from training.rust_workers import prune_processed_games as p; print(p(sys.argv[1], keep=2000, keep_hours=6.0))" `
+            $spool.FullName 2>&1 |
             ForEach-Object { Write-Log ("  prune: {0}" -f $_) }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log ("WARN prune failed for {0}" -f $spool.FullName)
+        }
     }
 }
 
