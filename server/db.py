@@ -661,6 +661,21 @@ def restore_one(gid: str) -> RestoreSource | None:
     return tx(_op)
 
 
+def capability_for_game(gid: str) -> tuple[str, str | None] | None:
+    """Lightweight (kind, play_token_hash) lookup for auth-before-rehydrate."""
+    migrate()
+
+    def _op(conn: sqlite3.Connection) -> tuple[str, str | None] | None:
+        row = conn.execute(
+            "SELECT kind, play_token_hash FROM games WHERE id = ?", (gid,)
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["kind"] or ""), row["play_token_hash"]
+
+    return tx(_op)
+
+
 def reset_for_tests() -> None:
     global _conn
     with _lock:

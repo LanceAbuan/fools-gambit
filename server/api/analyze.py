@@ -89,10 +89,22 @@ _ANALYZE_WORKERS = 4
 _ANALYZE_ADMIT_TIMEOUT_S = 0.05
 QUEUE_FULL_ERROR = "analysis queue is full; retry shortly"
 
+ANALYSIS_TIME_LIMIT_S = 30.0
+ANALYSIS_HARD_TIMEOUT_S = 45.0
+SHUTDOWN_LOCK_TIMEOUT_S = 2.0
+
 _analyze_semaphore: asyncio.Semaphore | None = None
-_ANALYZE_EXECUTOR = ThreadPoolExecutor(
-    max_workers=_ANALYZE_WORKERS, thread_name_prefix="fsg-analyze"
-)
+_ANALYZE_EXECUTOR: ThreadPoolExecutor | None = None
+_closing = threading.Event()
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _ANALYZE_EXECUTOR
+    if _ANALYZE_EXECUTOR is None:
+        _ANALYZE_EXECUTOR = ThreadPoolExecutor(
+            max_workers=_ANALYZE_WORKERS, thread_name_prefix="fsg-analyze"
+        )
+    return _ANALYZE_EXECUTOR
 
 
 def _semaphore() -> asyncio.Semaphore:
@@ -115,7 +127,7 @@ async def _admit() -> bool:
 async def _run_analysis(func: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
     """Run one blocking engine call on the dedicated analysis executor."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_ANALYZE_EXECUTOR, func, *args)
+    return await loop.run_in_executor(_executor(), func, *args)
 
 
 # One UCI round-trip at a time on the shared warm analysis engine.
@@ -582,6 +594,8 @@ async def _fool_entry(
 def _analysis_engine_locked() -> chess.engine.SimpleEngine:
     """Return the warm analysis engine, spawning it on first use (lock held)."""
     global _sf_engine
+    if _closing.is_set():
+        raise _StockfishUnavailableError("analysis engine is shutting down")
     if _sf_engine is not None:
         return _sf_engine
     path = stockfish.resolve_binary()
@@ -632,15 +646,22 @@ def _collect_lines(
     keeps. (Flagged as an interpretation in the task report.)
     """
     lines: dict[int, dict[str, Any]] = {}
-    with engine.analysis(board, chess.engine.Limit(depth=depth), multipv=multipv) as analysis:
-        for info in analysis:
-            score = info.get("score")
-            pv = info.get("pv")
-            if score is None or not pv:
-                continue
-            index = int(info.get("multipv", 1))
-            if 1 <= index <= multipv:
-                lines[index] = info  # later (deeper) lines supersede earlier ones
+    watchdog = threading.Timer(ANALYSIS_HARD_TIMEOUT_S, _close_hard, args=(engine,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        limit = chess.engine.Limit(depth=depth, time=ANALYSIS_TIME_LIMIT_S)
+        with engine.analysis(board, limit, multipv=multipv) as analysis:
+            for info in analysis:
+                score = info.get("score")
+                pv = info.get("pv")
+                if score is None or not pv:
+                    continue
+                index = int(info.get("multipv", 1))
+                if 1 <= index <= multipv:
+                    lines[index] = info  # later (deeper) lines supersede earlier ones
+    finally:
+        watchdog.cancel()
     return lines
 
 
@@ -714,6 +735,8 @@ def _build_stockfish_payload(
 def _stockfish_analyze_sync(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
     """Blocking Stockfish analysis on the warm engine (worker thread, lock held)."""
     with _SF_LOCK:
+        if _closing.is_set():
+            raise _StockfishUnavailableError("analysis engine is shutting down")
         try:
             engine = _analysis_engine_locked()
             lines = _collect_lines(engine, board, depth, multipv)
@@ -750,17 +773,26 @@ async def _stockfish_entry(board: chess.Board, depth: int, multipv: int) -> dict
 # ---------------------------------------------------------------------------
 
 
-def _pop_engine() -> chess.engine.SimpleEngine | None:
-    """Take the warm engine out of the registry (waits for in-flight analysis)."""
+def _pop_engine(timeout: float = SHUTDOWN_LOCK_TIMEOUT_S) -> chess.engine.SimpleEngine | None:
+    """Take the warm engine out of the registry (bounded wait for in-flight analysis)."""
     global _sf_engine
-    with _SF_LOCK:
+    acquired = _SF_LOCK.acquire(timeout=timeout)
+    try:
         proc, _sf_engine = _sf_engine, None
+    finally:
+        if acquired:
+            _SF_LOCK.release()
     return proc
 
 
 async def shutdown() -> bool:
     """Quit the warm analysis engine; True when one was stopped. Idempotent."""
+    global _ANALYZE_EXECUTOR
+    _closing.set()
     proc = await asyncio.to_thread(_pop_engine)
+    executor, _ANALYZE_EXECUTOR = _ANALYZE_EXECUTOR, None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
     if proc is None:
         return False
     try:
@@ -779,6 +811,7 @@ async def shutdown() -> bool:
 def reset_for_tests() -> None:
     """Test isolation: drop the warm engine + cached payloads (not for production)."""
     global _sf_engine, _analyze_semaphore
+    _closing.clear()
     with _SF_LOCK:
         proc, _sf_engine = _sf_engine, None
     if proc is not None:
@@ -816,7 +849,9 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
         # torch.load + bundle hashing on the loop thread.
         champion = await asyncio.to_thread(model_server.current)
         if champion is not None:
-            champion_token = f"{champion.tag}:{champion.mtime}"
+            champion_token = (
+                f"fool={getattr(champion, 'model_id', '') or f'{champion.tag}:{champion.mtime}'}"
+            )
     cache_key: CacheKey = (
         fen,
         engines,

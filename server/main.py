@@ -27,22 +27,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Migrate + backfill the DB, rehydrate active game sessions, run the
     background feeds + periodic ledger backfill + TTL reaper; clean up on
     shutdown."""
-    await asyncio.to_thread(db.migrate)
-    backfilled = await asyncio.to_thread(db.backfill_arena)
-    if backfilled:
-        log.info("backfilled %d arena ledger row(s) at startup", backfilled)
-    # Keep the mirror current while up: the trainer appends ledger rows
-    # continuously and a startup-only import left SQLite (and anything reading
-    # it) stale until the next restart. Idempotent tick (see server.backfill).
-    backfill.start()
-    # Restart resilience: rebuild in-progress games from SQLite before serving,
-    # so GET/WS/moves on a pre-restart game and the lobby's active list survive
-    # deploys. Runs before the reaper starts so restored sessions are visible
-    # to its first scan.
-    await asyncio.to_thread(engine.rehydrate_active)
-    telemetry.start()
-    reaper.start()
-    warmup = asyncio.create_task(model_server.warmup_async(), name="champion-warmup")
 
     async def _safe_stop(name: str, awaitable: Awaitable[object]) -> None:
         try:
@@ -50,12 +34,30 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         except Exception:
             log.warning("shutdown: %s failed", name, exc_info=True)
 
+    warmup: asyncio.Task[None] | None = None
     try:
+        await asyncio.to_thread(db.migrate)
+        backfilled = await asyncio.to_thread(db.backfill_arena)
+        if backfilled:
+            log.info("backfilled %d arena ledger row(s) at startup", backfilled)
+        # Keep the mirror current while up: the trainer appends ledger rows
+        # continuously and a startup-only import left SQLite (and anything reading
+        # it) stale until the next restart. Idempotent tick (see server.backfill).
+        backfill.start()
+        # Restart resilience: rebuild in-progress games from SQLite before serving,
+        # so GET/WS/moves on a pre-restart game and the lobby's active list survive
+        # deploys. Runs before the reaper starts so restored sessions are visible
+        # to its first scan.
+        await asyncio.to_thread(engine.rehydrate_active)
+        telemetry.start()
+        reaper.start()
+        warmup = asyncio.create_task(model_server.warmup_async(), name="champion-warmup")
         yield
     finally:
-        warmup.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await warmup
+        if warmup is not None:
+            warmup.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await warmup
         await _safe_stop("backfill.stop", backfill.stop())
         await _safe_stop("telemetry.stop", telemetry.stop())
         await _safe_stop("reaper.stop", reaper.stop())

@@ -45,6 +45,7 @@ log = logging.getLogger(__name__)
 ENV_VAR = "FSG_STOCKFISH"
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 PROCESS_TIMEOUT_S = 10.0  # SimpleEngine per-command timeout (spawn, move, quit)
+MOVE_TIMEOUT_S = 30.0  # wall-clock cap for one depth-limited move search
 QUIT_TIMEOUT_S = 5.0  # graceful-quit budget before a hard kill
 CONFIG_OPTIONS: dict[str, int] = {"Threads": 1, "Hash": 16}  # keep games light
 DEFAULT_STRENGTH = "curious"
@@ -66,6 +67,7 @@ _process_cond = threading.Condition(_process_lock)
 # Sessions currently spawning/configureing outside the registry lock. Counted
 # against MAX_PROCESSES so concurrent spawns cannot oversubscribe the box.
 _spawning: set[str] = set()
+_spawn_cancelled: set[str] = set()
 
 
 def resolve_binary() -> str | None:
@@ -131,6 +133,7 @@ def ensure(session: Session) -> chess.engine.SimpleEngine:
                 if path is None:
                     raise chess.engine.EngineError("stockfish binary not found")
                 _spawning.add(session.id)
+                _spawn_cancelled.discard(session.id)
                 break
             # Same-session concurrent ensure: wait for the winner, then reuse.
             _process_cond.wait(timeout=PROCESS_TIMEOUT_S)
@@ -154,16 +157,26 @@ def ensure(session: Session) -> chess.engine.SimpleEngine:
                 log.debug("stockfish close after configure failure failed", exc_info=True)
         with _process_cond:
             _spawning.discard(session.id)
+            _spawn_cancelled.discard(session.id)
             _process_cond.notify_all()
         raise
 
     with _process_cond:
         _spawning.discard(session.id)
+        cancelled = session.id in _spawn_cancelled
+        _spawn_cancelled.discard(session.id)
         existing = _processes.get(session.id)
-        if existing is None:
+        if not cancelled and existing is None:
             _processes[session.id] = proc
             session.sf = proc
         _process_cond.notify_all()
+    if cancelled:
+        _kill_hard(proc)
+        try:
+            proc.close()
+        except Exception:
+            log.debug("stockfish close of cancelled spawn failed", exc_info=True)
+        raise chess.engine.EngineError("stockfish session stopped during spawn")
     if existing is not None:
         # A racing registrar won (defensive: _spawning normally prevents it).
         _kill_hard(proc)
@@ -187,14 +200,21 @@ def best_move(session: Session) -> chess.Move | None:
     if board.is_game_over():
         return None
     proc = ensure(session)
-    limit = chess.engine.Limit(depth=preset(session.strength)["depth"])
+    # python-chess only applies its command timeout when limit.time is set;
+    # include a wall-clock cap so a stalled depth-only search cannot hang the
+    # game lock forever (the caller drops and kills the engine on failure).
+    limit = chess.engine.Limit(
+        depth=preset(session.strength)["depth"], time=MOVE_TIMEOUT_S
+    )
     result = proc.play(board, limit, info=chess.engine.INFO_NONE)
     return result.move
 
 
 def drop(session: Session) -> None:
     """Deregister + best-effort hard-stop the session's engine (crash path)."""
-    with _process_lock:
+    with _process_cond:
+        if session.id in _spawning:
+            _spawn_cancelled.add(session.id)
         proc = _processes.pop(session.id, None)
     if proc is None:
         return
@@ -207,7 +227,9 @@ def drop(session: Session) -> None:
 
 
 def _pop_process(session_id: str) -> chess.engine.SimpleEngine | None:
-    with _process_lock:
+    with _process_cond:
+        if session_id in _spawning:
+            _spawn_cancelled.add(session_id)
         return _processes.pop(session_id, None)
 
 
@@ -250,6 +272,7 @@ def reset_for_tests() -> None:
         procs = list(_processes.items())
         _processes.clear()
         _spawning.clear()
+        _spawn_cancelled.clear()
         _process_cond.notify_all()
     for session_id, proc in procs:
         try:

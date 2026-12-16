@@ -28,6 +28,9 @@ def main() -> None:
         port=args.port,
         reload=args.reload,
         ws_max_size=config.WS_MAX_FRAME_BYTES,
+        # The app resolves client IPs itself from explicit trusted proxies;
+        # uvicorn's default loopback XFF rewrite would bypass that policy.
+        proxy_headers=False,
     )
 
 

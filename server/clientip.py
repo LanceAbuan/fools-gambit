@@ -22,9 +22,21 @@ from . import config
 def _normalize(value: object) -> str | None:
     if value is None:
         return None
-    text = str(value).strip()
+    text = str(value).strip().strip('"')
     if not text:
         return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            return None
+        host, rest = text[1:end], text[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return None
+        text = host
+    elif text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if port.isdigit():
+            text = host
     try:
         return str(ip_address(text))
     except ValueError:
@@ -44,8 +56,11 @@ def resolve_client_ip(peer: str | None, headers: Mapping[str, Any] | None) -> st
     if headers is None or not _is_trusted(peer):
         return peer_norm
 
-    cf_ip = _normalize(headers.get("cf-connecting-ip"))
-    if cf_ip is not None:
+    cf_raw = headers.get("cf-connecting-ip")
+    if cf_raw is not None and str(cf_raw).strip():
+        cf_ip = _normalize(cf_raw)
+        if cf_ip is None:
+            return peer_norm  # fail closed on a malformed trusted header
         return cf_ip
 
     forwarded = headers.get("x-forwarded-for")
@@ -53,7 +68,11 @@ def resolve_client_ip(peer: str | None, headers: Mapping[str, Any] | None) -> st
         candidates = [part.strip() for part in str(forwarded).split(",") if part.strip()]
         for raw in reversed(candidates):
             candidate = _normalize(raw)
-            if candidate is not None and not _is_trusted(candidate):
+            if candidate is None:
+                # Never skip a malformed right-side hop and fall back to a
+                # possibly attacker-controlled leftmost entry.
+                return peer_norm
+            if not _is_trusted(candidate):
                 return candidate
         for raw in candidates:
             candidate = _normalize(raw)

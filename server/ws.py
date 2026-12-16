@@ -20,6 +20,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -85,6 +86,11 @@ def _send_lock(ws: WebSocket) -> asyncio.Lock:
 async def _ws_send_json(ws: WebSocket, payload: dict[str, Any]) -> None:
     async with _send_lock(ws):
         await ws.send_json(payload)
+
+
+async def _ws_close(ws: WebSocket, code: int) -> None:
+    async with _send_lock(ws):
+        await ws.close(code=code)
 
 
 def train_feed_lock() -> asyncio.Lock:
@@ -308,7 +314,14 @@ class Hub:
                 # Keep the sequence counter: reconnect/resubscribe must resume
                 # the topic's monotonic stream, not restart at seq 1.
         if sub is not None and sub.task is not None:
-            sub.task.cancel()
+            task = sub.task
+            if task is not asyncio.current_task():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    try:
+                        await task
+                    except Exception:
+                        log.debug("hub: pump task stop failed", exc_info=True)
 
     async def reserve_seq(self, topic: str) -> int:
         """Allocate the next per-topic sequence number.
@@ -355,7 +368,7 @@ class Hub:
                 )
                 try:
                     await asyncio.wait_for(
-                        sub.ws.close(code=OVERFLOW_CLOSE_CODE),
+                        _ws_close(sub.ws, OVERFLOW_CLOSE_CODE),
                         timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
                     )
                 except Exception:
@@ -429,9 +442,15 @@ class Hub:
         for ws, sub in connections.items():
             if sub.task is not None:
                 sub.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    try:
+                        await sub.task
+                    except Exception:
+                        log.debug("hub: revoke pump stop failed", exc_info=True)
+        for ws in connections:
             try:
                 await asyncio.wait_for(
-                    ws.close(code=code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                    _ws_close(ws, code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
                 )
             except Exception:
                 log.warning("hub: revoke close failed for %s", topic, exc_info=True)
@@ -490,7 +509,10 @@ async def _subscribe_train(ws: WebSocket) -> None:
 
     async with train_feed_lock():
         await flush_journal()
-        backlog = await asyncio.to_thread(journal.backlog)
+        cutoff = journal.cursor()
+        backlog = await asyncio.to_thread(
+            journal.backlog, journal.BACKLOG_LINES, None, end_offset=cutoff
+        )
         await hub.subscribe_snapshot("train", ws, "metrics", snapshot)
         for payload in backlog:
             # Additive marker: these are replayed backlog lines, not the live
@@ -586,13 +608,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 continue
             if topic.startswith("game:"):
                 gid = topic.split(":", 1)[1]
+                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
                 try:
+                    await asyncio.to_thread(engine.authorize_play_game_sync, gid, token)
                     session = await engine.aget_session(gid)
                 except engine.NotFound:
                     await _reject(ws, f"unknown game {topic}")
                     continue
-                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
-                if not engine.verify_play_token(session, token):
+                except engine.Forbidden:
                     await _reject(ws, "invalid play token")
                     continue
             try:
@@ -600,10 +623,15 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     # Serialize with the mutation/persist/broadcast critical
                     # section: the snapshot cannot be older than a live frame the
                     # client is about to receive, and a session evicted by a failed
-                    # write is never subscribed in its detached state.
+                    # write is never subscribed in its detached state. Re-check
+                    # the capability under the lock so a rotation racing this
+                    # subscribe cannot authorize an old token after revocation.
                     async with session.mutation_lock:
                         if not engine.is_current_session(session):
                             await _reject(ws, "game state changed; retry")
+                            continue
+                        if not engine.verify_play_token(session, token):
+                            await _reject(ws, "invalid play token")
                             continue
                         await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
                 elif topic == "train":

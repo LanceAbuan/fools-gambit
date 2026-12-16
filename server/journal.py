@@ -94,7 +94,7 @@ def _first(data: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> 
 def _as_int(value: Any, default: int = 0) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -131,7 +131,7 @@ def parse_event(raw: str | bytes) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -225,7 +225,12 @@ def _tail_start(path: Path, limit: int, size: int) -> int:
     return 0
 
 
-def backlog(limit: int = BACKLOG_LINES, path: Path | None = None) -> list[dict[str, str]]:
+def backlog(
+    limit: int = BACKLOG_LINES,
+    path: Path | None = None,
+    *,
+    end_offset: int | None = None,
+) -> list[dict[str, str]]:
     """Last ``limit`` journal lines as LOG payloads, oldest first.
 
     FS-6b: ``live``/``game_end`` lines are EXCLUDED — old positions are noise;
@@ -241,7 +246,8 @@ def backlog(limit: int = BACKLOG_LINES, path: Path | None = None) -> list[dict[s
     target = path or config.TRAIN_LOG_PATH
     try:
         st = target.stat()
-        current = st.st_size
+        size = st.st_size
+        current = size if end_offset is None else min(size, max(0, int(end_offset)))
         if current == 0:
             return []
         start = _tail_start(target, limit + 1, current)
@@ -439,6 +445,11 @@ def _reconciled_cursor(
         if previous_head and not current[2].startswith(previous_head):
             return 0
     return cursor
+
+
+def cursor() -> int:
+    """Current tail byte offset (next unread line)."""
+    return _cursor
 
 
 def reset_cursor() -> None:

@@ -19,4 +19,24 @@ def test_x_forwarded_for_walks_right_to_left_past_trusted_hops(monkeypatch):
     headers = {"x-forwarded-for": "203.0.113.9, 198.51.100.4, 10.0.0.2"}
     # Rightmost untrusted address is the real client appended by the proxy.
     assert resolve_client_ip("127.0.0.1", headers) == "198.51.100.4"
+    # host:port forms emitted by some proxies are parsed, not skipped.
+    assert (
+        resolve_client_ip(
+            "127.0.0.1",
+            {"x-forwarded-for": "spoof, 198.51.100.4:54321, 127.0.0.1"},
+        )
+        == "198.51.100.4"
+    )
+    assert (
+        resolve_client_ip(
+            "127.0.0.1",
+            {"x-forwarded-for": "[2001:db8::5]:443, 127.0.0.1"},
+        )
+        == "2001:db8::5"
+    )
+    # Malformed hops fail closed to the peer, never to the leftmost spoof.
+    assert (
+        resolve_client_ip("127.0.0.1", {"x-forwarded-for": "spoof, garbage, 127.0.0.1"})
+        == "127.0.0.1"
+    )
     assert resolve_client_ip("127.0.0.1", {"x-forwarded-for": "not-an-ip"}) == "127.0.0.1"

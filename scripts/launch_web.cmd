@@ -65,7 +65,8 @@ if defined LAN_MODE (
 )
 
 set "PYTHONPATH=%ROOT%"
-"%PYTHON%" -m uvicorn server.main:app --host "%HOST%" --port 8000 --ws-max-size 65536 ^
+if not defined FSG_WS_MAX_FRAME_BYTES set "FSG_WS_MAX_FRAME_BYTES=65536"
+"%PYTHON%" -m uvicorn server.main:app --host "%HOST%" --port 8000 --ws-max-size "%FSG_WS_MAX_FRAME_BYTES%" --no-proxy-headers ^
   >> "%ROOT%\data\web.out.log" 2>> "%ROOT%\data\web.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"
 popd

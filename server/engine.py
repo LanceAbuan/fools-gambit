@@ -93,6 +93,31 @@ class EngineUnavailable(GameError):
     status = 503
 
 
+class Forbidden(GameError):
+    """Invalid/missing per-game play capability."""
+
+    status = 403
+
+
+def authorize_play_game_sync(gid: str, token: str | None) -> None:
+    """Cheap capability check before full session restore/cache insertion."""
+    cached = _sessions.get(gid)
+    if cached is not None:
+        if not verify_play_token(cached, token):
+            raise Forbidden("invalid play token")
+        return
+    row = db.capability_for_game(gid)
+    if row is None or row[0] != "play":
+        raise NotFound(f"game {gid} not found")
+    token_hash = row[1]
+    if (
+        not token_hash
+        or not token
+        or not secrets.compare_digest(hash_play_token(token), token_hash)
+    ):
+        raise Forbidden("invalid play token")
+
+
 @dataclass
 class Session:
     id: str
