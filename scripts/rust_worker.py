@@ -57,8 +57,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-k", type=float, default=2.0, help="WP1: forced-playout scale k")
     parser.add_argument("--pcr-p-full", type=float, default=0.0,
                         help="WP2: playout cap randomization p_full (0=off, KataGo 0.25)")
-    parser.add_argument("--pcr-fast-sims", type=int, default=100,
-                        help="WP2: simulations for value-only PCR searches")
+    parser.add_argument("--pcr-fast-sims", type=int, default=0,
+                        help="WP2: explicit fast-search sims override (0 derives from sims * fraction)")
+    parser.add_argument("--pcr-start-ply", type=int, default=10,
+                        help="WP2: opening plies that always run the full search")
+    parser.add_argument("--pcr-fast-fraction", type=float, default=0.25,
+                        help="WP2: fast-search fraction of --sims")
+    parser.add_argument("--pcr-fast-min", type=int, default=2,
+                        help="WP2: minimum fast-search simulations")
     parser.add_argument("--soft-resign", action="store_true",
                         help="WP3: shrink search budget when dead lost (no resignation)")
     parser.add_argument("--search-batch", type=int, default=1,
@@ -212,6 +218,9 @@ def main() -> int:
                 fp_k=args.fp_k,
                 pcr_p_full=args.pcr_p_full,
                 pcr_fast_sims=args.pcr_fast_sims,
+                pcr_start_ply=args.pcr_start_ply,
+                pcr_fast_fraction=args.pcr_fast_fraction,
+                pcr_fast_min=args.pcr_fast_min,
                 soft_resign=args.soft_resign,
                 search_batch=args.search_batch,
             )

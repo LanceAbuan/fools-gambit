@@ -313,7 +313,7 @@ fn encode_batch_v2<'py>(
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "onnx")]
 #[pyfunction]
-#[pyo3(signature = (model_path, seed = 0, sims = 64, max_plies = 200, temperature = 1.0, temperature_plies = 30, opening_seed = None, weight_version = 0, forced_playouts = false, fp_k = 2.0, pcr_p_full = 0.0, pcr_fast_sims = 100, soft_resign = false, search_batch = 1))]
+#[pyo3(signature = (model_path, seed = 0, sims = 64, max_plies = 200, temperature = 1.0, temperature_plies = 30, opening_seed = None, weight_version = 0, forced_playouts = false, fp_k = 2.0, pcr_p_full = 0.0, pcr_fast_sims = 0, soft_resign = false, search_batch = 1, pcr_start_ply = 10, pcr_fast_fraction = 0.25, pcr_fast_min = 2))]
 fn selfplay_game<'py>(
     py: Python<'py>,
     model_path: &str,
@@ -330,6 +330,9 @@ fn selfplay_game<'py>(
     pcr_fast_sims: u32,
     soft_resign: bool,
     search_batch: usize,
+    pcr_start_ply: u32,
+    pcr_fast_fraction: f64,
+    pcr_fast_min: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     if sims == 0 {
         return Err(PyValueError::new_err("sims must be >= 1"));
@@ -350,8 +353,13 @@ fn selfplay_game<'py>(
             "pcr_p_full must be finite and in [0, 1]",
         ));
     }
-    if pcr_fast_sims == 0 {
-        return Err(PyValueError::new_err("pcr_fast_sims must be >= 1"));
+    if !pcr_fast_fraction.is_finite() || pcr_fast_fraction < 0.0 {
+        return Err(PyValueError::new_err(
+            "pcr_fast_fraction must be finite and >= 0",
+        ));
+    }
+    if pcr_fast_min == 0 {
+        return Err(PyValueError::new_err("pcr_fast_min must be >= 1"));
     }
     if search_batch == 0 {
         return Err(PyValueError::new_err("search_batch must be >= 1"));
@@ -383,6 +391,9 @@ fn selfplay_game<'py>(
                 fp_k,
                 pcr_p_full,
                 pcr_fast_sims,
+                pcr_start_ply,
+                pcr_fast_fraction,
+                pcr_fast_min,
                 soft_resign,
                 search_batch,
             };

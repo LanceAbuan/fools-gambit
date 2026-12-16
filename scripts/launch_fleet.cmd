@@ -83,7 +83,7 @@ set "PYTHONPATH=%ROOT%"
   --models-dir "%MODELS_DIR%" ^
   --spool-dir "%SPOOL_DIR%" ^
   --sims 600 --max-plies 200 ^
-  --forced-playouts --pcr-p-full 0.25 --pcr-fast-sims 100 --soft-resign ^
+  --forced-playouts --pcr-p-full 0.25 --pcr-start-ply 10 --pcr-fast-fraction 0.25 --pcr-fast-min 2 --soft-resign ^
   --search-batch 1 ^
   >> "%ROOT%\data\rust_workers.out.log" 2>> "%ROOT%\data\rust_workers.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"

@@ -71,8 +71,16 @@ pub struct SelfPlayParams {
     /// WP2: probability a ply runs the FULL search (KataGo PCR, 0.25).
     /// <= 0 disables PCR entirely (old behavior bit-identical).
     pub pcr_p_full: f64,
-    /// WP2: simulations for the cheap (value-only) PCR searches.
+    /// WP2: explicit fast-search sims override; 0 derives from
+    /// `num_simulations * pcr_fast_fraction` like python
+    /// `max(playout_cap_fast_min, round(sims * playout_cap_fast_fraction))`.
     pub pcr_fast_sims: u32,
+    /// WP2: plies before this always run the full search (python default 10).
+    pub pcr_start_ply: u32,
+    /// WP2: fast-search fraction of `num_simulations` (python default 0.25).
+    pub pcr_fast_fraction: f64,
+    /// WP2: minimum fast-search simulations (python default 2).
+    pub pcr_fast_min: u32,
     /// WP3: soft resignation — when the mover's estimate stays <5% for 5
     /// consecutive plies, shrink the remaining per-ply search budget toward
     /// `pcr_fast_sims`. Never resigns; keeps targets unbiased.
@@ -83,6 +91,23 @@ pub struct SelfPlayParams {
     /// tree-order fidelity for far fewer ORT round-trips — the GPU sits at
     /// ~15% utilisation with batch 1 because each worker stalls per position.
     pub search_batch: usize,
+}
+
+impl SelfPlayParams {
+    /// Fast-search simulation count matching python's PCR formula unless an
+    /// explicit positive `pcr_fast_sims` override was provided.
+    pub fn fast_sims(&self) -> u32 {
+        if self.pcr_fast_sims > 0 {
+            return self.pcr_fast_sims.max(1);
+        }
+        let fraction = if self.pcr_fast_fraction.is_finite() && self.pcr_fast_fraction > 0.0 {
+            self.pcr_fast_fraction
+        } else {
+            0.25
+        };
+        let derived = (self.num_simulations as f64 * fraction).round_ties_even() as u32;
+        derived.max(self.pcr_fast_min.max(1))
+    }
 }
 
 impl Default for SelfPlayParams {
@@ -98,7 +123,10 @@ impl Default for SelfPlayParams {
             fp_k: 2.0,
             // WP2: PCR off by default (old behavior bit-identical).
             pcr_p_full: 0.0,
-            pcr_fast_sims: 100,
+            pcr_fast_sims: 0,
+            pcr_start_ply: 10,
+            pcr_fast_fraction: 0.25,
+            pcr_fast_min: 2,
             // WP3: soft resignation off by default.
             soft_resign: false,
             // Leaf batching off by default (bit-identical to sequential).
@@ -371,10 +399,17 @@ pub fn play_game(
 
         // WP2 (KataGo playout cap randomization): most plies run a cheap
         // value-only search; a fraction (pcr_p_full) run the full search and
-        // record the policy target. PCR off (<=0) and the first 8 plies
-        // always run full, so opening targets stay high quality.
-        let full = params.pcr_p_full <= 0.0 || ply < 8 || rng.gen::<f64>() < params.pcr_p_full;
-        let sims = if full { params.num_simulations } else { params.pcr_fast_sims.max(1) };
+        // record the policy target. PCR off (<=0) and the first
+        // `pcr_start_ply` plies (python default 10) always run full, so opening
+        // targets stay high quality.
+        let full = params.pcr_p_full <= 0.0
+            || ply < params.pcr_start_ply
+            || rng.gen::<f64>() < params.pcr_p_full;
+        let sims = if full {
+            params.num_simulations
+        } else {
+            params.fast_sims()
+        };
         let mover_idx = if cur.side_to_move() == Color::White { 0 } else { 1 };
         // WP3: apply the moving side's soft-resignation budget scale.
         let sims = ((sims as f64) * sim_scales[mover_idx]).round().max(1.0) as u32;
@@ -732,8 +767,9 @@ mod tests {
         };
         let game = play_game(&mut StubEvaluator { bias: None }, &root, &params);
         assert_eq!(game.examples.len(), 24);
-        // Opening guard: the first 8 plies always run the full search.
-        assert!(game.examples[..8].iter().all(|e| !e.policy_masked));
+        // Opening guard: the first 10 plies always run the full search
+        // (python SelfPlayConfig.playout_cap_start_ply default).
+        assert!(game.examples[..10].iter().all(|e| !e.policy_masked));
         let masked = game.examples.iter().filter(|e| e.policy_masked).count();
         assert!(masked > 0, "PCR p_full=0.5 should produce fast rows");
         for ex in game.examples.iter().filter(|e| e.policy_masked) {
@@ -743,6 +779,27 @@ mod tests {
         let off = SelfPlayParams { seed: 9, max_plies: 24, num_simulations: 8, ..SelfPlayParams::default() };
         let game_off = play_game(&mut StubEvaluator { bias: None }, &root, &off);
         assert!(game_off.examples.iter().all(|e| !e.policy_masked));
+    }
+
+    #[test]
+    fn pcr_constants_match_python_defaults() {
+        let params = SelfPlayParams {
+            num_simulations: 600,
+            ..SelfPlayParams::default()
+        };
+        assert_eq!(params.pcr_start_ply, 10);
+        assert_eq!(params.fast_sims(), 150);
+        let small = SelfPlayParams {
+            num_simulations: 4,
+            ..SelfPlayParams::default()
+        };
+        assert_eq!(small.fast_sims(), 2, "python max(fast_min=2, round(4*0.25))");
+        let explicit = SelfPlayParams {
+            num_simulations: 600,
+            pcr_fast_sims: 100,
+            ..SelfPlayParams::default()
+        };
+        assert_eq!(explicit.fast_sims(), 100);
     }
 
     #[test]

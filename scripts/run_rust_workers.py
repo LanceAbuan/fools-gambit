@@ -63,8 +63,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-k", type=float, default=2.0, help="WP1: forced-playout scale k")
     parser.add_argument("--pcr-p-full", type=float, default=0.0,
                         help="WP2: playout cap randomization p_full (0=off, KataGo 0.25)")
-    parser.add_argument("--pcr-fast-sims", type=int, default=100,
-                        help="WP2: simulations for value-only PCR searches")
+    parser.add_argument("--pcr-fast-sims", type=int, default=0,
+                        help="WP2: explicit fast-search sims override (0 derives from sims * fraction)")
+    parser.add_argument("--pcr-start-ply", type=int, default=10,
+                        help="WP2: opening plies that always run the full search")
+    parser.add_argument("--pcr-fast-fraction", type=float, default=0.25,
+                        help="WP2: fast-search fraction of --sims")
+    parser.add_argument("--pcr-fast-min", type=int, default=2,
+                        help="WP2: minimum fast-search simulations")
     parser.add_argument("--soft-resign", action="store_true",
                         help="WP3: shrink search budget when dead lost (no resignation)")
     parser.add_argument("--search-batch", type=int, default=1,
@@ -94,7 +100,11 @@ def worker_argv(args: argparse.Namespace, slot: int) -> list[str]:
     ] + (["--no-openings"] if args.no_openings else []) + (
         ["--forced-playouts", "--fp-k", str(args.fp_k)] if args.forced_playouts else []
     ) + (
-        ["--pcr-p-full", str(args.pcr_p_full), "--pcr-fast-sims", str(args.pcr_fast_sims)]
+        ["--pcr-p-full", str(args.pcr_p_full),
+         "--pcr-start-ply", str(args.pcr_start_ply),
+         "--pcr-fast-fraction", str(args.pcr_fast_fraction),
+         "--pcr-fast-min", str(args.pcr_fast_min)]
+        + (["--pcr-fast-sims", str(args.pcr_fast_sims)] if args.pcr_fast_sims > 0 else [])
         if args.pcr_p_full > 0
         else []
     ) + (["--soft-resign"] if args.soft_resign else []) + (
