@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WatchLogLine } from '../../lib/stores/watch';
 
-/** Stable across reconnects: envelope seq/ts change, the journal payload does not. */
-export function journalIdentity(line: Pick<WatchLogLine, 'level' | 'message'>): string {
-  return `${line.level.trim().toUpperCase()}|${line.message}`;
+/**
+ * Stable across reconnects: the server's journal line_id identifies the same
+ * underlying journal line in backlog and live frames. Lines without a
+ * server id fall back to their per-arrival id so distinct same-text lines are
+ * never collapsed into one.
+ */
+export function journalIdentity(line: Pick<WatchLogLine, 'id' | 'lineId'>): string {
+  return line.lineId ? `journal:${line.lineId}` : `local:${line.id}`;
 }
 
 /**

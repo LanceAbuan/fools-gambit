@@ -41,6 +41,7 @@ export const logPayloadSchema = z
     level: z.string().optional(),
     message: z.string(),
     replayed: z.boolean().optional(),
+    line_id: z.string().optional(),
   })
   .passthrough();
 

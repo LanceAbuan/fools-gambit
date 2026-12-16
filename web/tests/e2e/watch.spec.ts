@@ -27,9 +27,10 @@ async function installFakeSocket(page: Page) {
               emit('train', 'live', { game: 2, ply: 4, move: 'g1f3', fen: '${START_FEN}', run_id: 'run-a', ts: Date.now() / 1000 }, 4);
               emit('train', 'game_end', { game: 2, result: '1-0', plies: 4, run_id: 'run-a', ts: Date.now() / 1000 }, 5);
               emit('train', 'game_end', { game: 9, result: '0-1', plies: 9, run_id: 'run-b', ts: Date.now() / 1000 }, 6);
-              const line = { level: 'info', message: 'dedupe-marker' };
+              const line = { level: 'info', message: 'dedupe-marker', line_id: 'journal-1' };
               emit('train', 'log', { ...line, replayed: true }, 7);
               emit('train', 'log', line, 8);
+              emit('train', 'log', { level: 'info', message: 'dedupe-marker', line_id: 'journal-2' }, 9);
             }
           },
           close() { this.readyState = 3; },
@@ -97,7 +98,7 @@ test('watch renders run-scoped boards, lobby, finishes, and deduped journal', as
   await expect(page.getByText('lobby123')).toBeVisible();
   await expect(page.getByText('1-0 · 4 plies')).toBeVisible();
   await expect(page.getByText('Game 9')).toHaveCount(0);
-  await expect(page.getByText('dedupe-marker')).toHaveCount(1);
+  await expect(page.getByText('dedupe-marker')).toHaveCount(2);
 });
 
 test('watch live-board squares stay uniform across empty and occupied ranks', async ({ page }) => {
@@ -131,7 +132,7 @@ test('training renders REST metrics, checkpoints, arena, and journal', async ({ 
   await expect(page.getByText('1,234').first()).toBeVisible();
   await expect(page.getByTitle('ckpt-000002-0004.pt')).toBeVisible();
   await expect(page.getByText('2W 1D 1L')).toBeVisible();
-  await expect(page.getByText('dedupe-marker')).toHaveCount(1);
+  await expect(page.getByText('dedupe-marker')).toHaveCount(2);
 });
 
 test('archive replays public champion games', async ({ page }) => {

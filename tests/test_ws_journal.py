@@ -122,10 +122,13 @@ def test_subscribe_sends_backlog_after_metrics(client: TestClient, tmp_path: Pat
             "iter 2 slow",
         ]
         assert frames[2]["payload"]["level"] == "info"
-        # Additive `replayed: true` marks subscribe-replayed backlog lines.
-        assert frames[3]["payload"] == {
-            "level": "warn", "message": "iter 2 slow", "replayed": True,
-        }
+        # Additive `replayed: true` marks subscribe-replayed backlog lines;
+        # additive line_id gives clients a stable replay identity.
+        payload = frames[3]["payload"]
+        assert payload["level"] == "warn"
+        assert payload["message"] == "iter 2 slow"
+        assert payload["replayed"] is True
+        assert isinstance(payload["line_id"], str) and payload["line_id"]
         seqs = [first["seq"], *(f["seq"] for f in frames)]
         assert seqs == sorted(seqs)  # one monotonic stream: snapshot + backlog share it
 
@@ -160,18 +163,19 @@ def test_second_subscriber_does_not_skip_existing_clients(
                 lambda frame: frame.get("type") == "log"
                 and frame.get("payload", {}).get("message") == "for-existing",
             )
-            assert replay["payload"] == {
-                "level": "info",
-                "message": "for-existing",
-                "replayed": True,
-            }
+            assert replay["payload"]["level"] == "info"
+            assert replay["payload"]["message"] == "for-existing"
+            assert replay["payload"]["replayed"] is True
+            assert replay["payload"]["line_id"]
 
         pushed = _recv_until(
             first,
             lambda frame: frame.get("payload", {}).get("message") == "for-existing",
         )
         assert pushed["type"] == "log"
-        assert pushed["payload"] == {"level": "info", "message": "for-existing"}
+        assert pushed["payload"]["level"] == "info"
+        assert pushed["payload"]["message"] == "for-existing"
+        assert pushed["payload"]["line_id"] == replay["payload"]["line_id"]
 
 
 def test_journal_pushes_new_lines_while_subscribed(client: TestClient, tmp_path: Path):
@@ -186,7 +190,9 @@ def test_journal_pushes_new_lines_while_subscribed(client: TestClient, tmp_path:
 
         push = _recv_until(ws, lambda f: f.get("payload", {}).get("message") == "live iter 3")
         assert push["type"] == "log"
-        assert push["payload"] == {"level": "info", "message": "live iter 3"}
+        assert push["payload"]["level"] == "info"
+        assert push["payload"]["message"] == "live iter 3"
+        assert push["payload"]["line_id"]
 
 
 def test_journal_idles_without_subscribers(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -356,9 +362,13 @@ def test_live_frames_forwarded_with_schema(client: TestClient, tmp_path: Path):
         for frame in frames:
             assert frame["topic"] == "train"
             by_type.setdefault(frame["type"], []).append(frame["payload"])
-        assert by_type["log"] == [
-            {"level": "info", "message": json.dumps({"kind": "iteration", "loss": 0.25, "ts": 100.7}, sort_keys=True)}
-        ]
+        assert len(by_type["log"]) == 1
+        log_payload = by_type["log"][0]
+        assert log_payload["level"] == "info"
+        assert log_payload["message"] == json.dumps(
+            {"kind": "iteration", "loss": 0.25, "ts": 100.7}, sort_keys=True
+        )
+        assert log_payload["line_id"]
         assert by_type["live"] == [  # exact documented schema, ts-ascending
             {"game": 1, "ply": 5, "move": "0005", "fen": "FEN-A", "run_id": "run-1", "ts": 100.5},
             {"game": 2, "ply": 3, "move": "0003", "fen": "FEN-B", "run_id": "run-1", "ts": 100.6},

@@ -43,6 +43,7 @@ Two scale/ops guarantees (audit F-3):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -106,6 +107,21 @@ def _as_float(value: Any, default: float = 0.0) -> float:
 
 def _as_str(value: Any, default: str = "") -> str:
     return default if value is None else str(value)
+
+
+def _file_key(path: Path, st: os.stat_result | None = None) -> str:
+    """Stable-enough file namespace for journal line ids (rotation changes it)."""
+    try:
+        if st is None:
+            st = path.stat()
+    except OSError:
+        return "0:0"
+    prefix = hashlib.sha256(_head_prefix(path)).hexdigest()[:12]
+    return f"{st.st_dev}:{st.st_ino}:{prefix}"
+
+
+def _log_line_id(file_key: str, offset: int) -> str:
+    return f"{file_key}:{offset}"
 
 
 def parse_event(raw: str | bytes) -> dict[str, Any] | None:
@@ -224,7 +240,8 @@ def backlog(limit: int = BACKLOG_LINES, path: Path | None = None) -> list[dict[s
     """
     target = path or config.TRAIN_LOG_PATH
     try:
-        current = target.stat().st_size
+        st = target.stat()
+        current = st.st_size
         if current == 0:
             return []
         start = _tail_start(target, limit + 1, current)
@@ -233,12 +250,19 @@ def backlog(limit: int = BACKLOG_LINES, path: Path | None = None) -> list[dict[s
             chunk = handle.read(current - start)
     except OSError:
         return []
-    lines = chunk.decode("utf-8", errors="replace").splitlines()
+    file_key = _file_key(target, st)
+    offset = start
+    raw_lines: list[tuple[int, bytes]] = []
+    for raw in chunk.splitlines(keepends=True):
+        raw_lines.append((offset, raw))
+        offset += len(raw)
     frames: list[dict[str, str]] = []
-    for line in lines[-limit:]:
-        classified = classify_line(line)
+    for line_offset, raw in raw_lines[-limit:]:
+        classified = classify_line(raw)
         if classified is not None and classified[0] == "log":
-            frames.append(classified[1])
+            payload = dict(classified[1])
+            payload["line_id"] = _log_line_id(file_key, line_offset)
+            frames.append(payload)
     return frames
 
 
@@ -268,7 +292,17 @@ def delta(path: Path, offset: int) -> tuple[int, list[tuple[str, dict[str, Any]]
     cut = chunk.rfind(b"\n")
     if cut < 0:
         return offset, []  # no complete line yet
-    events = [c for raw in chunk[:cut].split(b"\n") if (c := classify_line(raw)) is not None]
+    file_key = _file_key(path)
+    events: list[tuple[str, dict[str, Any]]] = []
+    line_offset = offset
+    for raw in chunk[:cut].splitlines(keepends=True):
+        classified = classify_line(raw)
+        if classified is not None:
+            kind, payload = classified
+            if kind == "log":
+                payload = {**payload, "line_id": _log_line_id(file_key, line_offset)}
+            events.append((kind, payload))
+        line_offset += len(raw)
     return offset + cut + 1, events
 
 
