@@ -131,67 +131,16 @@ class StockfishPlayer:
             print('[SF] Engine restarted after crash', flush=True)
 
     def _sync_engine_to_fen(self, fen):
-        """Sync the engine to the target FEN, reusing its TT when possible.
+        """Sync the engine to the target FEN.
 
-        If the target FEN is reachable by pushing moves from the cached
-        position, incrementally play those moves so the transposition
-        table stays warm.  Otherwise, do a hard set_fen_position reset.
+        A full FEN reset is used instead of a fragile incremental move walk:
+        the previous incremental path compared only board_fen/turn (missing
+        en-passant/halfmove/fullmove state) and pushed moves twice, which
+        could corrupt engine state or raise.
         """
         if fen == self._cached_fen:
             return  # already at target
-
-        # Quick sanity check
-        try:
-            target_board = chess.Board(fen)
-        except Exception:
-            self._engine.set_fen_position(fen)
-            self._cached_fen = fen
-            self._cached_board = chess.Board(fen)
-            return
-
-        # Same side to move — check if positions are equivalent
-        if target_board.turn == self._cached_board.turn:
-            try:
-                if self._cached_board.board_fen() == target_board.board_fen() and \
-                   self._cached_board.castling_rights == target_board.castling_rights:
-                    self._cached_fen = fen
-                    self._cached_board = target_board
-                    return
-            except Exception:
-                pass
-
-        # Incremental: try playing 1-2 moves forward from cached position.
-        # This is the common case during live games (opponent just moved,
-        # or we jumped 1-2 moves forward in history).
-        try:
-            temp = self._cached_board.copy()
-            moves_to_play = []
-            for _ in range(2):
-                if temp.board_fen() == target_board.board_fen() and temp.turn == target_board.turn:
-                    break
-                found = None
-                for m in temp.legal_moves:
-                    temp.push(m)
-                    if temp.board_fen() == target_board.board_fen():
-                        found = m
-                        break
-                    temp.pop()
-                if found is None:
-                    break
-                moves_to_play.append(found)
-                temp.push(found)
-
-            if moves_to_play and temp.board_fen() == target_board.board_fen() and \
-               temp.turn == target_board.turn:
-                for m in moves_to_play:
-                    self._engine.set_fen_position(m.uci())
-                self._cached_fen = fen
-                self._cached_board = target_board
-                return
-        except Exception:
-            pass
-
-        # Fallback: hard reset
+        target_board = chess.Board(fen)
         self._engine.set_fen_position(fen)
         self._cached_fen = fen
         self._cached_board = target_board

@@ -32,6 +32,7 @@ from .encoder import (
     encode_state_v2,
     encoder_version_for_model,
     legal_move_map,
+    previous_board_from_stack,
 )
 from .fastpath import fastpath_enabled
 from .model import NUM_POLICY_MOVES_V2, value_head_scalar
@@ -959,7 +960,9 @@ class BatchNNEvaluator:
         """WP-D: encoder layout follows the model's input plane count."""
         if self._encoder_version == 2:
             return encode_batch_v2(boards)
-        return encode_batch(boards)
+        # v1 examples record 1-ply history; derive the same previous position
+        # from each board's move stack so search inputs match training targets.
+        return encode_batch(boards, [previous_board_from_stack(b) for b in boards])
 
 
 def build_search(

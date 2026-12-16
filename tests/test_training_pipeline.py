@@ -185,6 +185,30 @@ def test_parallel_games_profile_override_is_bounded():
     assert ok.parallel_games == MAX_PARALLEL_GAMES
 
 
+def test_rust_workers_profile_requires_v2_encoder():
+    with pytest.raises(ValueError, match="rust_workers"):
+        TrainingProfile(
+            name="v1-rust-workers",
+            model=MODEL_TINY,
+            selfplay_backend="rust_workers",
+        )
+
+
+def test_champion_pointer_rejects_malformed_json_payloads(tmp_path):
+    from training.pipeline import _load_champion_pointer
+
+    pointer = tmp_path / "champion.json"
+    pointer.write_text("[]", encoding="utf-8")
+    assert _load_champion_pointer(pointer) is None
+    payload_path = tmp_path / "ckpt.pt"
+    payload_path.write_bytes(b"x")
+    pointer.write_text(
+        json.dumps({"checkpoint_path": str(payload_path), "elo": "bad"}),
+        encoding="utf-8",
+    )
+    assert _load_champion_pointer(pointer) is None
+
+
 def test_v2_profile_rejects_rust_search_bridge():
     from dataclasses import replace
 
