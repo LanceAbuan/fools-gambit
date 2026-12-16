@@ -390,8 +390,8 @@ champion Glicko identity with the tag, self-match Elo rows are net-zero, and
 parallel arena results stay paired with planned openings (#318); frozen eval
 sets now carry a sidecar manifest (hash, seed, shape, class balance) and
 auto-bootstrap from the replay buffer when missing (#316); measurement/search
-settings ride in the resume signature (#318); group opens the registry-backed
-`/api/checkpoints` contract (#311). Remaining research items include per-game
+settings ride in the resume signature (#318); the registry-backed
+`/api/checkpoints` contract landed (#311). Remaining research items include per-game
 termination/censoring evidence in match aggregates, controlled promotion
 false-positive rates, and full metrics evidence envelopes.
 
