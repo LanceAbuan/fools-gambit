@@ -86,8 +86,9 @@ in components and the `.store` for tests or non-React code.
   `resign`, `getGames`, `getGamePgn`, `getMetrics`, `getCheckpoints`,
   `rotatePlayToken`. Responses are parsed with Zod; failures throw `ApiError`,
   `NetworkError`, `TimeoutError`, or `ResponseValidationError`.
-- Base resolution: `VITE_API_URL` → `http://127.0.0.1:8000` when the page is
-  on port 5173 → same-origin. All requests use `credentials: 'include'`.
+- Base resolution: explicit `VITE_API_URL` → same-origin. In dev Vite proxies
+  `/api` and `/ws` to `127.0.0.1:8000`; production is served by FastAPI on the
+  same origin. All requests use `credentials: 'include'`.
 - Token support: pass `token` to any method that needs `X-Play-Token`. Tokens
   are never written to storage or included in errors/logs.
 - WS: `socket` (or `new GambitSocket(url, options)`) from `src/lib/ws`.
