@@ -151,8 +151,9 @@ def test_second_run_gates_against_first_champion(tmp_path):
 
 def test_regime_config_flows_into_run(tmp_path):
     """Regime stays a swappable config: a different regime name gives its own lineage."""
-    profile = SMOKE_PROFILE
-    object.__setattr__(profile, "regime", "hybrid")  # frozen dataclass override for the test
+    from dataclasses import replace
+
+    profile = replace(SMOKE_PROFILE, regime="hybrid")
     summary = run_training(profile, run_id="hybrid-run", base_dir=tmp_path / "runs",
                            data_dir=tmp_path / "data")
     assert (tmp_path / "runs" / "hybrid" / "hybrid-run").is_dir()
@@ -192,6 +193,7 @@ def test_trainer_bootstraps_missing_frozen_eval_set(tmp_path):
     profile = replace(
         SMOKE_PROFILE,
         name="eval-bootstrap",
+        regime="scratch",
         eval_every=1,
         eval_set_path=None,
     )
@@ -201,7 +203,7 @@ def test_trainer_bootstraps_missing_frozen_eval_set(tmp_path):
         base_dir=tmp_path / "runs",
         data_dir=tmp_path / "data",
     )
-    run_root = tmp_path / "runs" / "scratch" / "eval-bootstrap"
+    run_root = tmp_path / "runs" / profile.regime / "eval-bootstrap"
     evalset = run_root / "eval_set.npz"
     manifest_path = run_root / "eval_set.npz.manifest.json"
     assert evalset.is_file()
