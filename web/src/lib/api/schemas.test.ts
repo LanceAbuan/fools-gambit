@@ -80,10 +80,22 @@ describe('API schemas', () => {
     expect(metrics.future_key).toBe('preserved');
   });
 
-  it('parses the checkpoint list', () => {
-    expect(checkpointsSchema.parse({ checkpoints: ['a.pt', 'b.pt'] }).checkpoints).toEqual([
-      'a.pt',
-      'b.pt',
-    ]);
+  it('parses the registry checkpoint list', () => {
+    const parsed = checkpointsSchema.parse({
+      checkpoints: [
+        {
+          model_id: 'legacy:scratch:a',
+          tag: 'ckpt-000001-0002',
+          name: 'ckpt-000001-0002',
+          source: 'legacy',
+          elo: 1100,
+          regime: 'scratch',
+          checkpoint: 'ckpt-000001-0002.pt',
+          is_channel_head: true,
+        },
+      ],
+    });
+    expect(parsed.checkpoints[0]?.tag).toBe('ckpt-000001-0002');
+    expect(parsed.checkpoints[0]?.is_channel_head).toBe(true);
   });
 });

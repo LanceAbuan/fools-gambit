@@ -9,6 +9,7 @@ export {
 export {
   archiveEntrySchema,
   archiveResponseSchema,
+  checkpointEntrySchema,
   checkpointsSchema,
   colorOrRandomSchema,
   colorSchema,
@@ -25,6 +26,7 @@ export {
   strengthSchema,
   type ArchiveEntry,
   type ArchiveResponse,
+  type CheckpointEntry,
   type CheckpointsResponse,
   type Color,
   type ColorOrRandom,

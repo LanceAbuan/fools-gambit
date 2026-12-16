@@ -121,8 +121,23 @@ export const metricsSchema = z
   })
   .passthrough();
 
+export const checkpointEntrySchema = z
+  .object({
+    model_id: z.string().optional(),
+    name: z.string().optional(),
+    tag: z.string().optional(),
+    source: z.string().optional(),
+    elo: z.number().nullish(),
+    regime: z.string().nullish(),
+    generation: z.number().int().nullish(),
+    checkpoint: z.string().optional(),
+    updated_at: z.number().optional(),
+    is_channel_head: z.boolean().optional(),
+  })
+  .passthrough();
+
 export const checkpointsSchema = z
-  .object({ checkpoints: z.array(z.string()) })
+  .object({ checkpoints: z.array(checkpointEntrySchema) })
   .passthrough();
 
 export const rotateTokenResponseSchema = z
@@ -143,4 +158,5 @@ export type ArchiveResponse = z.infer<typeof archiveResponseSchema>;
 export type ReplayMove = z.infer<typeof replayMoveSchema>;
 export type GameReplay = z.infer<typeof gameReplaySchema>;
 export type MetricsSnapshot = z.infer<typeof metricsSchema>;
+export type CheckpointEntry = z.infer<typeof checkpointEntrySchema>;
 export type CheckpointsResponse = z.infer<typeof checkpointsSchema>;

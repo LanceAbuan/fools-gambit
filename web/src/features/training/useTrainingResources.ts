@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, type NormalizedArchiveEntry } from '../../lib/api';
+import { api, type CheckpointEntry, type NormalizedArchiveEntry } from '../../lib/api';
 
 export type ResourceStatus = 'loading' | 'ready' | 'error';
 
@@ -13,7 +13,7 @@ const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : 'request failed';
 
 export function useTrainingResources(refreshKey: unknown) {
-  const [checkpoints, setCheckpoints] = useState<ResourceState<string[]>>({
+  const [checkpoints, setCheckpoints] = useState<ResourceState<CheckpointEntry[]>>({
     data: [],
     status: 'loading',
     error: null,
