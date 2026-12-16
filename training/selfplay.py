@@ -1542,6 +1542,11 @@ def self_play_game(
     search_kind="gumbel" it raises ValueError rather than silently changing
     which target construction the cheap-search plies would record.
     """
+    if config.search.search_backend == "rust" and config.encoder_version == 2:
+        raise ValueError(
+            "search_backend='rust' does not support the 104-plane v2 encoder "
+            "yet: leaf positions cross the bridge as FENs without move history"
+        )
     search = build_search(evaluator, config.search, rng=rng)
     # U2: cap_rng is the only new rng consumer and exists only when the flag
     # is on, so flag-off games draw the rng exactly as before (bit-identical).
