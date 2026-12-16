@@ -1,0 +1,103 @@
+"""ModelServer broken-manifest fallback caching regression tests.
+
+A manifest bundle that resolves structurally can still fail to load (bad
+torch payload / failed verification). The server must keep serving the legacy
+champion without re-hashing and re-loading the broken bundle on every move,
+and pinned lookups for that failed manifest id must reuse the same fallback.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from server import model_server
+from server.model_registry import ModelRef
+
+
+def _ref(model_id: str, source: str, tag: str) -> ModelRef:
+    return ModelRef(
+        model_id=model_id,
+        source=source,  # type: ignore[arg-type]
+        checkpoint_path=Path(f"/tmp/{tag}.pt"),
+        tag=tag,
+        elo=800.0,
+        regime="scratch",
+    )
+
+
+def _champion(ref: ModelRef) -> model_server.Champion:
+    return model_server.Champion(
+        model=object(),
+        evaluator=object(),
+        device=SimpleNamespace(type="cpu"),
+        tag=ref.tag,
+        elo=ref.elo,
+        regime=ref.regime,
+        mtime=ref.mtime,
+        model_id=ref.model_id,
+        source=ref.source,
+    )
+
+
+def test_broken_manifest_uses_cached_legacy_fallback(monkeypatch):
+    manifest = _ref("a" * 64, "manifest", "broken-manifest")
+    legacy = _ref("legacy:scratch:old:abc", "legacy", "legacy-champion")
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.source == "manifest":
+            raise ValueError("bundle verification failed")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [legacy])
+
+    server = model_server.ModelServer()
+    first = server.current()
+    assert first is not None
+    assert first.tag == "legacy-champion"
+    assert loads == [manifest.model_id, legacy.model_id]
+
+    # Repeated current() calls and pinned lookups reuse the cached fallback:
+    # the broken manifest is not retried and the legacy model is not reloaded.
+    assert server.current() is first
+    assert server.current() is first
+    assert server.for_model(manifest.model_id) is first
+    assert loads == [manifest.model_id, legacy.model_id]
+
+
+def test_broken_manifest_fallback_switches_when_new_manifest_publishes(monkeypatch):
+    broken = _ref("a" * 64, "manifest", "broken-manifest")
+    fixed = _ref("b" * 64, "manifest", "new-manifest")
+    legacy = _ref("legacy:scratch:old:abc", "legacy", "legacy-champion")
+    current = {"ref": broken}
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.model_id == broken.model_id:
+            raise ValueError("bundle verification failed")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(
+        model_server, "registry_resolve_model", lambda *a, **k: current["ref"]
+    )
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [legacy])
+
+    server = model_server.ModelServer()
+    fallback = server.current()
+    assert fallback is not None and fallback.tag == "legacy-champion"
+
+    current["ref"] = fixed
+    published = server.current()
+    assert published is not None
+    assert published.tag == "new-manifest"
+    assert loads.count(broken.model_id) == 1
+    assert loads.count(fixed.model_id) == 1
+    # Switching back to the same broken manifest still reuses its fallback.
+    current["ref"] = broken
+    assert server.current() is fallback
+    assert loads.count(broken.model_id) == 1
