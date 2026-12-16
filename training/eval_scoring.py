@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .eval_set import EVAL_SET_FILENAME, load_eval_set
+from .eval_set import EVAL_SET_FILENAME, load_eval_set, verify_eval_set_file
 
 __all__ = ["load_cached_eval_set", "resolve_eval_set_path"]
 
@@ -32,7 +32,23 @@ def load_cached_eval_set(path: Path, cache: dict[str, Any]) -> Any:
     npz while a path change (new run/lineage) reloads it.
     """
 
-    if cache.get("path") != str(path):
+    fingerprint: tuple[int, int] | None = None
+    if path.is_file():
+        try:
+            stat = path.stat()
+            fingerprint = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            fingerprint = None
+    reload = cache.get("path") != str(path)
+    if not reload and fingerprint is not None and cache.get("fingerprint") not in (None, fingerprint):
+        reload = True
+    if reload:
+        if path.is_file():
+            verify_eval_set_file(path)
         cache["data"] = load_eval_set(path)
         cache["path"] = str(path)
+        if fingerprint is not None:
+            cache["fingerprint"] = fingerprint
+        else:
+            cache.pop("fingerprint", None)
     return cache["data"]

@@ -16,6 +16,7 @@ from training.eval_set import (
     load_eval_set,
     load_eval_set_manifest,
     score,
+    verify_eval_set_file,
 )
 from training.model import GambitNet, ModelConfig
 
@@ -102,6 +103,20 @@ def test_build_supports_v1_plane_sets(tmp_path):
     data = load_eval_set(path)
     assert data["planes"].shape == (4, 29, 8, 8)
     assert load_eval_set_manifest(path)["planes_shape"] == [4, 29, 8, 8]
+
+
+def test_v2_planes_stay_fp32_and_manifest_verifies(tmp_path):
+    examples = [_example(i) for i in range(4)]
+    examples[0]["board_tensor"][0, 0, 0] = 1.0 / 3.0
+    path = build_eval_set(examples, tmp_path / "v2.npz", count=4)
+    with np.load(path) as npz:
+        assert npz["planes"].dtype == np.float32
+        assert npz["planes"][0, 0, 0, 0] == pytest.approx(1.0 / 3.0, abs=1e-6)
+    verify_eval_set_file(path)
+    # Tampering with the file must fail manifest verification.
+    path.write_bytes(path.read_bytes() + b"tamper")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        verify_eval_set_file(path)
 
 
 def test_build_rejects_empty():
