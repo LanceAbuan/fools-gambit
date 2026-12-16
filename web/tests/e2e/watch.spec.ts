@@ -135,14 +135,17 @@ test('training renders REST metrics, checkpoints, arena, and journal', async ({ 
 });
 
 test('archive replays public champion games', async ({ page }) => {
-  await page.route('**/api/games?**', (route) => route.fulfill({
-    json: {
-      games: [{
-        game_id: 'champ-1', kind: 'champion', model_id: 'candidate', opponent: 'champion',
-        winner: 'black', result: '0-1', reason: 'game-over', plies: 1,
-      }],
-    },
-  }));
+  await page.route('**/api/games?**', (route) => {
+    const kind = new URL(route.request().url()).searchParams.get('kind');
+    return route.fulfill({
+      json: {
+        games: kind === 'arena' ? [] : [{
+          game_id: 'champ-1', kind: 'champion', model_id: 'candidate', opponent: 'champion',
+          winner: 'black', result: '0-1', reason: 'game-over', plies: 1,
+        }],
+      },
+    });
+  });
   await page.route('**/api/games/champ-1/replay', (route) => route.fulfill({
     json: {
       game_id: 'champ-1', kind: 'champion', orientation: 'white', opponent: 'champion',
@@ -162,9 +165,17 @@ test('archive replays public champion games', async ({ page }) => {
 });
 
 test('archive lists real rows and retries PGN with a capability', async ({ page }) => {
-  await page.route('**/api/games?**', (route) => route.fulfill({
-    json: { games: [{ id: 'gameabc', game_id: 'gameabc', kind: 'play', opponent: 'fool', winner: 'white', reason: 'checkmate', plies: 42, created_at: '2026-01-02T03:04:05Z' }] },
-  }));
+  await page.route('**/api/games?**', (route) => {
+    const kind = new URL(route.request().url()).searchParams.get('kind');
+    return route.fulfill({
+      json: {
+        games: kind === 'arena' ? [] : [{
+          id: 'gameabc', game_id: 'gameabc', kind: 'play', opponent: 'fool',
+          winner: 'white', reason: 'checkmate', plies: 42, created_at: '2026-01-02T03:04:05Z',
+        }],
+      },
+    });
+  });
   await page.route('**/api/games/gameabc/pgn', (route) => {
     if (route.request().headers()['x-play-token'] === 'secret-token') {
       return route.fulfill({ contentType: 'text/plain', body: '[Event "Test"]\n\n1. e4 e5 *\n' });

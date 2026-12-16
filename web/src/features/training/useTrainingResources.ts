@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type CheckpointEntry, type NormalizedArchiveEntry } from '../../lib/api';
 
 export type ResourceStatus = 'loading' | 'ready' | 'error';
@@ -23,24 +23,32 @@ export function useTrainingResources(refreshKey: unknown) {
     status: 'loading',
     error: null,
   });
+  const checkpointSeq = useRef(0);
+  const arenaSeq = useRef(0);
 
   const loadCheckpoints = useCallback(async () => {
+    const seq = ++checkpointSeq.current;
     setCheckpoints((current) => ({ ...current, status: 'loading', error: null }));
     try {
       const response = await api.getCheckpoints();
+      if (seq !== checkpointSeq.current) return;
       setCheckpoints({ data: response.checkpoints, status: 'ready', error: null });
     } catch (error) {
-      setCheckpoints({ data: [], status: 'error', error: errorMessage(error) });
+      if (seq !== checkpointSeq.current) return;
+      setCheckpoints((current) => ({ ...current, status: 'error', error: errorMessage(error) }));
     }
   }, []);
 
   const loadArena = useCallback(async () => {
+    const seq = ++arenaSeq.current;
     setArena((current) => ({ ...current, status: 'loading', error: null }));
     try {
       const response = await api.getGames({ kind: 'arena', limit: 20 });
+      if (seq !== arenaSeq.current) return;
       setArena({ data: response.games, status: 'ready', error: null });
     } catch (error) {
-      setArena({ data: [], status: 'error', error: errorMessage(error) });
+      if (seq !== arenaSeq.current) return;
+      setArena((current) => ({ ...current, status: 'error', error: errorMessage(error) }));
     }
   }, []);
 

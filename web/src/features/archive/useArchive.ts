@@ -10,6 +10,20 @@ interface ArchiveState {
   error: string | null;
 }
 
+function entryTimestamp(entry: NormalizedArchiveEntry): number {
+  const raw = entry as unknown as Record<string, unknown>;
+  for (const key of ['ended_at', 'updated_at', 'started_at', 'created_at', 'ts']) {
+    const value = raw[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return value > 1e12 ? value : value * 1000;
+    }
+    if (typeof value === 'string' && value.trim() && !Number.isNaN(Date.parse(value))) {
+      return Date.parse(value);
+    }
+  }
+  return 0;
+}
+
 export function useArchive() {
   const [kind, setKind] = useState<ArchiveKindFilter>('all');
   const [limit, setLimit] = useState(50);
@@ -19,14 +33,25 @@ export function useArchive() {
   useEffect(() => {
     const controller = new AbortController();
     setState({ rows: [], status: 'loading', error: null });
-    api
-      .getGames(
-        { ...(kind === 'all' ? {} : { kind }), limit },
-        { signal: controller.signal },
-      )
-      .then((response) => {
+    const load = async () => {
+      if (kind === 'all') {
+        // Arena rows live in a separate table/endpoint; the All view merges
+        // both sources so it really means every recorded game kind.
+        const [games, arena] = await Promise.all([
+          api.getGames({ limit }, { signal: controller.signal }),
+          api.getGames({ kind: 'arena', limit }, { signal: controller.signal }),
+        ]);
+        return [...games.games, ...arena.games]
+          .sort((a, b) => entryTimestamp(b) - entryTimestamp(a))
+          .slice(0, limit);
+      }
+      const response = await api.getGames({ kind, limit }, { signal: controller.signal });
+      return response.games;
+    };
+    load()
+      .then((rows) => {
         if (!controller.signal.aborted) {
-          setState({ rows: response.games, status: 'ready', error: null });
+          setState({ rows, status: 'ready', error: null });
         }
       })
       .catch((error: unknown) => {

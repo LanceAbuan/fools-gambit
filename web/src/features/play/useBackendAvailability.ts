@@ -22,12 +22,16 @@ export function useBackendAvailability() {
     try {
       const health = await api.health();
       setBackend('online');
-      if (!health.checks.champion) {
-        setUnavailable((current) => ({
-          ...current,
-          nn: current.nn ?? 'No trained champion is available on this server.',
-        }));
-      }
+      setUnavailable((current) => {
+        const next = { ...current };
+        if (health.checks.champion) {
+          delete next.nn;
+          delete next.stockfish;
+        } else {
+          next.nn = current.nn ?? 'No trained champion is available on this server.';
+        }
+        return next;
+      });
       return health;
     } catch {
       setBackend('offline');

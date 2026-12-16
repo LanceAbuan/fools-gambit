@@ -46,8 +46,8 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     const base = state.runId === runId ? state : { runId, slots: {} };
     const existing = base.slots[key];
     if (existing && existing.ply > payload.ply) return state;
-    if (existing && existing.endedAt !== null && existing.result && existing.ply >= payload.ply) {
-      return state;
+    if (existing && existing.endedAt !== null && existing.result) {
+      return state; // a late live frame must not resurrect an ended slot
     }
     const slot: LiveSlot = {
       key,
@@ -83,7 +83,8 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
 }
 
 export function selectLiveSlots(state: LiveRunState): LiveSlot[] {
-  return Object.values(state.slots).sort((a, b) => b.updatedAt - a.updatedAt);
+  // Stable game-number order: incoming moves must not reshuffle the grid.
+  return Object.values(state.slots).sort((a, b) => a.game - b.game);
 }
 
 export function selectActiveSlots(state: LiveRunState): LiveSlot[] {

@@ -18,6 +18,7 @@ export interface PlayState {
   resign: () => Promise<boolean>;
   applyRemoteState: (payload: unknown) => boolean;
   applyPosition: (payload: unknown) => boolean;
+  reportError: (message: string | null) => void;
   reset: () => void;
 }
 
@@ -46,13 +47,23 @@ function tokenFor(gameId: string | null): string | null {
 }
 
 export function createPlayStore(client: ApiClient = api) {
+  // Monotonic generations discard stale async responses when a newer game
+  // load/create/reset supersedes an older request (or overlapping mutations).
+  let generation = 0;
+  let operationSeq = 0;
+
   return createBoundStore<PlayState>((set, get) => ({
     ...initial,
     newGame: async (input) => {
+      const gen = ++generation;
+      const op = ++operationSeq;
       set({ status: 'loading', error: null });
       try {
         const created = await client.newGame(input);
+        if (gen !== generation || op !== operationSeq) return null;
         const token = created.play_token ?? null;
+        const game = await client.getGameState(created.game_id, token);
+        if (gen !== generation || op !== operationSeq) return null;
         sessionStore.getState().setSession({
           gameId: created.game_id,
           playToken: token,
@@ -60,21 +71,25 @@ export function createPlayStore(client: ApiClient = api) {
           opponent: input.opponent,
           strength: input.strength,
         });
-        const game = await client.getGameState(created.game_id, token);
         set({ gameId: created.game_id, game, status: 'playing', error: null });
         return game;
       } catch (error) {
+        if (gen !== generation || op !== operationSeq) return null;
         set({ status: 'error', error: errorMessage(error) });
         return null;
       }
     },
     loadGame: async (gameId) => {
+      const gen = ++generation;
+      const op = ++operationSeq;
       set({ status: 'loading', error: null });
       try {
         const game = await client.getGameState(gameId, tokenFor(gameId));
+        if (gen !== generation || op !== operationSeq) return null;
         set({ gameId, game, status: 'playing', error: null });
         return game;
       } catch (error) {
+        if (gen !== generation || op !== operationSeq) return null;
         set({ status: 'error', error: errorMessage(error) });
         return null;
       }
@@ -82,12 +97,16 @@ export function createPlayStore(client: ApiClient = api) {
     move: async (input) => {
       const { gameId } = get();
       if (!gameId) return false;
+      const gen = generation;
+      const op = ++operationSeq;
       set({ status: 'submitting', error: null });
       try {
         const game = await client.move(gameId, input, tokenFor(gameId));
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ game, status: 'playing', error: null });
         return true;
       } catch (error) {
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ status: 'error', error: errorMessage(error) });
         return false;
       }
@@ -95,12 +114,16 @@ export function createPlayStore(client: ApiClient = api) {
     undo: async () => {
       const { gameId } = get();
       if (!gameId) return false;
+      const gen = generation;
+      const op = ++operationSeq;
       set({ status: 'submitting', error: null });
       try {
         const game = await client.undo(gameId, tokenFor(gameId));
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ game, status: 'playing', error: null });
         return true;
       } catch (error) {
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ status: 'error', error: errorMessage(error) });
         return false;
       }
@@ -108,12 +131,16 @@ export function createPlayStore(client: ApiClient = api) {
     resign: async () => {
       const { gameId } = get();
       if (!gameId) return false;
+      const gen = generation;
+      const op = ++operationSeq;
       set({ status: 'submitting', error: null });
       try {
         const game = await client.resign(gameId, tokenFor(gameId));
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ game, status: 'playing', error: null });
         return true;
       } catch (error) {
+        if (gen !== generation || op !== operationSeq || get().gameId !== gameId) return false;
         set({ status: 'error', error: errorMessage(error) });
         return false;
       }
@@ -123,20 +150,29 @@ export function createPlayStore(client: ApiClient = api) {
       if (!parsed.success) return false;
       const current = get().gameId;
       if (current !== null && parsed.data.game_id !== current) return false;
-      set({ gameId: parsed.data.game_id, game: parsed.data, status: 'playing', error: null });
+      const status = get().status === 'submitting' ? 'submitting' : 'playing';
+      set({ gameId: parsed.data.game_id, game: parsed.data, status, error: null });
       return true;
     },
     applyPosition: (payload) => {
       const parsed = positionSchema.safeParse(payload);
       const game = get().game;
       if (!parsed.success || !game) return false;
-      set({
+      set((state) => ({
         game: { ...game, fen: parsed.data.fen, last_move: parsed.data.last_move },
-        status: 'playing',
-      });
+        status: state.status === 'submitting' ? 'submitting' : 'playing',
+      }));
       return true;
     },
+    reportError: (message) => {
+      set((state) => ({
+        error: message,
+        status: message && state.status === 'loading' ? 'error' : state.status,
+      }));
+    },
     reset: () => {
+      generation += 1;
+      operationSeq += 1;
       sessionStore.getState().clearSession();
       set({ ...initial });
     },

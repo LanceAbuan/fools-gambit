@@ -5,7 +5,7 @@ import { socket } from '../../lib/ws';
 import { useBoundedJournal } from './journal';
 import { toEpochMs } from './time';
 
-export const MAX_LIVE_BOARDS = 6;
+export const MAX_LIVE_BOARDS = 32;
 export const MAX_LOBBY_ROWS = 8;
 export const MAX_FINISHES = 6;
 export const LIVE_STALE_MS = 120_000;
@@ -34,6 +34,9 @@ export function useWatchFeed() {
     return () => {
       socket.unsubscribe('lobby');
       socket.unsubscribe('train');
+      // The shared watch store feeds Home counts/logs too; clear data when the
+      // Watch subscription ends so stale run data cannot linger there.
+      watchStore.getState().clear();
     };
   }, [resetLive]);
 
@@ -97,7 +100,7 @@ export function useWatchFeed() {
     lobby: connection === 'open' ? lobby.slice(0, MAX_LOBBY_ROWS) : [],
     lobbyTotal: connection === 'open' ? lobby.length : 0,
     active,
-    activeTotal: connection === 'open' ? activeAll.length : 0,
+    activeTotal: connection === 'open' ? freshActive.length : 0,
     staleHidden: Math.max(0, staleHidden),
     finishes: connection === 'open' ? finishes : [],
     runId: connection === 'open' ? live.runId : null,

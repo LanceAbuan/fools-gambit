@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, type ColorOrRandom, type GameState, type MoveRequest, type Opponent, type Strength } from '../../lib/api';
 import { oppositeColor } from '../../lib/chess';
+import { useSessionStore } from '../../lib/stores';
 import { useBackendAvailability } from './useBackendAvailability';
 import { useBoardInteraction } from './useBoardInteraction';
 import { useDemoGame } from './useDemoGame';
@@ -17,6 +18,7 @@ export function usePlayController() {
   const availability = useBackendAvailability();
   const live = useLiveGame(mode === 'live', availability.noteError);
   const demo = useDemoGame();
+  const sessionOpponent = useSessionStore((state) => state.opponent);
 
   const game: GameState | null = mode === 'live' ? live.game : demo.game;
   const playerOrientation = mode === 'live' ? live.orientation : demo.orientation;
@@ -24,7 +26,7 @@ export function usePlayController() {
   const isSubmitting = mode === 'live' ? live.status === 'submitting' : false;
   const isLoading = mode === 'live' && live.status === 'loading' && !game;
   const isBusy = isSubmitting || (mode === 'demo' && demo.thinking);
-  const { move: liveMove, undo: liveUndo, resign: liveResign, reset: resetLive, newGame } = live;
+  const { move: liveMove, undo: liveUndo, resign: liveResign, newGame } = live;
   const {
     move: demoMove,
     undo: demoUndo,
@@ -61,18 +63,19 @@ export function usePlayController() {
 
   const startLive = useCallback(async () => {
     stopDemo();
-    resetLive();
     setMode('live');
     setFlipped(false);
+    // Do not clear the current live session first: a failed replacement
+    // leaves the previous game/token intact.
     await newGame({ color, opponent, strength });
-  }, [color, opponent, strength, stopDemo, resetLive, newGame]);
+  }, [color, opponent, strength, stopDemo, newGame]);
 
   const startDemo = useCallback(() => {
-    resetLive();
+    // Keep the live session intact so exiting demo returns to it.
     beginDemo(color);
     setMode('demo');
     setFlipped(false);
-  }, [color, beginDemo, resetLive]);
+  }, [color, beginDemo]);
 
   const exitDemo = useCallback(() => {
     stopDemo();
@@ -98,8 +101,10 @@ export function usePlayController() {
   const canUndo = useMemo(() => {
     if (!game || isBusy) return false;
     if (mode === 'demo' && demo.thinking) return false;
-    return game.status === 'finished' || game.moves.length > 0;
-  }, [game, isBusy, mode, demo.thinking]);
+    if (game.status === 'finished') return game.reason !== 'abandoned';
+    // The human's undo only exists after their own move and the reply.
+    return game.moves.length >= (playerOrientation === 'white' ? 2 : 3);
+  }, [game, isBusy, mode, demo.thinking, playerOrientation]);
 
   const canResign = !!game && game.status === 'active' && !isBusy;
 
@@ -109,6 +114,7 @@ export function usePlayController() {
     color,
     setColor,
     opponent,
+    activeOpponent: mode === 'demo' ? 'fool' : sessionOpponent,
     setOpponent,
     strength,
     setStrength,
