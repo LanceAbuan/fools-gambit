@@ -55,7 +55,30 @@ async function mockTrainingApi(page: Page) {
     },
   }));
   await page.route('**/api/checkpoints', (route) => route.fulfill({
-    json: { checkpoints: ['ckpt-000001-0002.pt', 'ckpt-000002-0004.pt'] },
+    json: {
+      checkpoints: [
+        {
+          model_id: 'legacy:scratch:ckpt-000001-0002',
+          tag: 'ckpt-000001-0002',
+          name: 'ckpt-000001-0002',
+          source: 'legacy',
+          elo: 1100,
+          regime: 'scratch',
+          checkpoint: 'ckpt-000001-0002.pt',
+          is_channel_head: false,
+        },
+        {
+          model_id: 'legacy:scratch:ckpt-000002-0004',
+          tag: 'ckpt-000002-0004',
+          name: 'ckpt-000002-0004',
+          source: 'legacy',
+          elo: 1234,
+          regime: 'scratch',
+          checkpoint: 'ckpt-000002-0004.pt',
+          is_channel_head: true,
+        },
+      ],
+    },
   }));
   await page.route('**/api/games?**', (route) => {
     const url = new URL(route.request().url());

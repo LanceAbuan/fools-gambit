@@ -1,10 +1,10 @@
 import { Button, EmptyState, Skeleton, StatusPill } from '../../components/ui';
 import type { ResourceStatus } from './useTrainingResources';
 import { shortCheckpoint } from '../watch/time';
-import type { MetricsSnapshot } from '../../lib/api';
+import type { CheckpointEntry, MetricsSnapshot } from '../../lib/api';
 
 interface Props {
-  checkpoints: string[];
+  checkpoints: CheckpointEntry[];
   status: ResourceStatus;
   error: string | null;
   snapshot: MetricsSnapshot | null;
@@ -36,13 +36,18 @@ export function CheckpointsPanel({ checkpoints, status, error, snapshot, onRetry
       ) : null}
       {status === 'ready' && checkpoints.length > 0 ? (
         <ul className="feature-rule-list training-checkpoint-list">
-          {checkpoints.slice(0, MAX_FILES).map((name) => {
+          {checkpoints.slice(0, MAX_FILES).map((entry, index) => {
+            const name = entry.tag || entry.name || entry.model_id || 'unknown';
             const normalized = name.replace(/\.pt$/i, '');
-            const isChampion = champion === normalized;
+            const isChampion = entry.is_channel_head === true || champion === normalized;
             return (
-              <li key={name} className="training-checkpoint-row">
-                <span className="mono" title={name}>{shortCheckpoint(name)}</span>
-                {isChampion ? <StatusPill tone="positive">Champion</StatusPill> : <span className="label feature-section__meta">.pt</span>}
+              <li key={entry.model_id ?? entry.checkpoint ?? `${name}-${index}`} className="training-checkpoint-row">
+                <span className="mono" title={entry.checkpoint ?? name}>{shortCheckpoint(name)}</span>
+                {isChampion ? (
+                  <StatusPill tone="positive">Champion</StatusPill>
+                ) : (
+                  <span className="label feature-section__meta">{entry.source ?? '.pt'}</span>
+                )}
               </li>
             );
           })}
