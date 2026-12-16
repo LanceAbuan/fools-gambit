@@ -2601,12 +2601,11 @@ def _apply_gate_pending(
             if model is None:
                 loaded = _load_champion(ckpt_path, device)
                 if loaded is None:
-                    log.error(
-                        "[GATE] cannot reconcile champion pointer: %s unreadable",
-                        ckpt_path,
+                    raise RuntimeError(
+                        f"gate pending marker cannot be reconciled: champion "
+                        f"checkpoint {ckpt_path} is unreadable"
                     )
-                else:
-                    model = loaded[0]
+                model = loaded[0]
             if model is not None:
                 _save_champion(
                     champion_file,
