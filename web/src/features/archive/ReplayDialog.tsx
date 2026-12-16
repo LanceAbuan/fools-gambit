@@ -74,6 +74,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
     : null;
   const orientation = replay?.orientation === 'black' ? 'black' : 'white';
   const result = replay?.result ?? replay?.winner ?? 'Unknown result';
+  const activeSan = ply > 0 ? moves[ply - 1]?.san : undefined;
 
   return (
     <Dialog open={gameId !== null} onOpenChange={onOpenChange}>
@@ -130,7 +131,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   aria-valuetext={
                     ply === 0
                       ? 'Initial position'
-                      : `Ply ${ply} of ${maxPly}${moves[ply - 1] ? `: ${moves[ply - 1].san}` : ''}`
+                      : `Ply ${ply} of ${maxPly}${activeSan ? `: ${activeSan}` : ''}`
                   }
                   onChange={(event) => setPly(Number(event.target.value))}
                 />
