@@ -85,7 +85,7 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
     anchor.href = url;
     anchor.download = `${target.gameId}.pgn`;
     anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (

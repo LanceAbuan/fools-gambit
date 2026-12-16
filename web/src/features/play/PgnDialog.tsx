@@ -13,6 +13,7 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -20,6 +21,7 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
     setStatus('loading');
     setError(null);
     setCopied(false);
+    setCopyError(null);
     loadPgn()
       .then((text) => {
         if (!active) return;
@@ -40,8 +42,10 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
     try {
       await navigator.clipboard.writeText(pgn);
       setCopied(true);
+      setCopyError(null);
     } catch {
       setCopied(false);
+      setCopyError('Clipboard access failed. Select the text below and copy it manually.');
     }
   };
 
@@ -51,7 +55,8 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
     anchor.href = url;
     anchor.download = `${fileStem}.pgn`;
     anchor.click();
-    URL.revokeObjectURL(url);
+    // Revoke on the next tick so Safari has time to start the download.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -77,6 +82,7 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
                 Download .pgn
               </Button>
             </div>
+            {copyError ? <p className="play-error" role="alert">{copyError}</p> : null}
           </>
         ) : null}
       </DialogContent>
