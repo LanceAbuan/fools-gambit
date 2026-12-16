@@ -186,6 +186,42 @@ def test_append_skips_identical_duplicate_rows(tmp_path):
     assert len(ledger.read()) == 2
 
 
+def test_concurrent_ledger_append_and_metrics_updates_are_lossless(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ledger_path = tmp_path / "arena-concurrent.jsonl"
+    entries = [
+        LedgerEntry(
+            run_id="r",
+            regime="scratch",
+            checkpoint=f"ckpt-{i}",
+            opponent="champ",
+            games=2,
+            wins=1,
+            draws=1,
+            losses=0,
+            elo=800.0 + i,
+        )
+        for i in range(16)
+    ]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda e: ArenaLedger(ledger_path).append(e), entries))
+    rows = ArenaLedger(ledger_path).read()
+    assert len(rows) == 16
+    assert {row["checkpoint"] for row in rows} == {e.checkpoint for e in entries}
+
+    metrics_path = tmp_path / "metrics-concurrent.json"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                lambda i: MetricsWriter(metrics_path).update(**{f"k{i}": i}),
+                range(24),
+            )
+        )
+    data = MetricsWriter(metrics_path).read()
+    assert all(data.get(f"k{i}") == i for i in range(24))
+
+
 def test_ledger_records_confirmation_stage_stats(tmp_path):
     ledger = ArenaLedger(tmp_path / "arena.jsonl")
     entry = LedgerEntry(
