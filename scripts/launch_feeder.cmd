@@ -34,6 +34,14 @@ if not exist "%ROOT%\scripts\replay_latest_game.py" (
 
 if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
 set "RUN_ROOT=%ROOT%\runs\scratch\%FSG_RUN_ID%"
+REM The feeder only serves the rust_workers backend. Refuse to start against
+REM a Python self-play run (the current night-v2 tuning).
+"%PYTHON%" -c "import json,sys; from pathlib import Path; p=Path(sys.argv[1]); data=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {}; profile=data.get('effective_profile') or {}; sys.exit(1 if str(profile.get('selfplay_backend') or '') == 'python' else 0)" "%RUN_ROOT%\run.json"
+if errorlevel 1 (
+    echo [feeder] ERROR: run "%FSG_RUN_ID%" uses the python self-play backend or has unreadable run.json; the feeder is not used.
+    popd
+    exit /b 1
+)
 set "PROCESSED_DIR=%RUN_ROOT%\spool\inbox\processed"
 if not exist "%PROCESSED_DIR%\" (
     echo [feeder] ERROR: processed spool directory not found: "%PROCESSED_DIR%".

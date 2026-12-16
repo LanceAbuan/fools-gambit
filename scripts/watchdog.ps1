@@ -26,6 +26,7 @@ $Log = Join-Path $LogDir 'watchdog.log'
 $HeartbeatPath = Join-Path $LogDir 'trainer_heartbeat.json'
 $WatchdogStatePath = Join-Path $LogDir 'watchdog.state.json'
 $FleetStatePath = Join-Path $LogDir 'watchdog.fleet.json'
+$FeederStatePath = Join-Path $LogDir 'watchdog.feeder.json'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -37,8 +38,18 @@ function Write-Log([string]$Message) {
 }
 
 function Get-Procs([string]$Pattern) {
+    # Scope matches to this repository's interpreter/root so another checkout
+    # or a python -c string that merely mentions the script name cannot be
+    # adopted or killed by the watchdog.
     @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like $Pattern -and $_.Name -eq 'python.exe' })
+        Where-Object {
+            $_.Name -eq 'python.exe' -and
+            $_.CommandLine -like $Pattern -and
+            (
+                ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                ($_.CommandLine -and $_.CommandLine.Contains($Root))
+            )
+        })
 }
 
 function Start-Hidden([string]$CmdPath) {
@@ -72,11 +83,25 @@ function Save-FleetState([int]$DegradedObservations) {
     } | ConvertTo-Json | Set-Content -Path $FleetStatePath -Encoding utf8
 }
 
+function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch) {
+    @{
+        attempts = $Attempts
+        last_start_epoch = $LastStartEpoch
+        updated_at = (Get-Date).ToString('o')
+    } | ConvertTo-Json | Set-Content -Path $FeederStatePath -Encoding utf8
+}
+
 # Single-instance guard: Task Scheduler can overlap a slow run with the next
 # tick. A second instance must not race the first one's restarts. An abandoned
 # mutex means the previous owner died while holding it; WaitOne throws in that
 # case, and we now own it.
-$mutex = New-Object System.Threading.Mutex($false, 'Local\FoolsGambitWatchdog')
+try {
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\FoolsGambitWatchdog')
+}
+catch {
+    Write-Log ("WARN could not open global watchdog mutex ({0}); using session-local mutex" -f $_.Exception.Message)
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\FoolsGambitWatchdog')
+}
 $mutexAcquired = $false
 try {
     $mutexAcquired = $mutex.WaitOne(0)
@@ -327,9 +352,33 @@ if (-not $healthy) {
 }
 
 # --- 5. feeder ---------------------------------------------------------------
-if ($useRustFleet -and (Get-Procs '*replay_latest_game*').Count -eq 0) {
-    Write-Log 'ACTION feeder not running -> starting'
-    Start-Hidden $feederCmd
+if ($useRustFleet) {
+    $feederState = Read-JsonFile $FeederStatePath
+    $feederAttempts = if ($feederState -and $feederState.attempts) {
+        [int]$feederState.attempts
+    }
+    else { 0 }
+    $feederLastStart = if ($feederState -and $feederState.last_start_epoch) {
+        [int64]$feederState.last_start_epoch
+    }
+    else { 0 }
+    if ((Get-Procs '*replay_latest_game*').Count -eq 0) {
+        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $backoffSeconds = [int][Math]::Min(3600, 300 * [Math]::Pow(2, [Math]::Min($feederAttempts, 4)))
+        if ($feederLastStart -gt 0 -and ($nowEpoch - $feederLastStart) -lt $backoffSeconds) {
+            Write-Log ("NOTE feeder missing; backing off ({0}s since last start, next attempt >= {1}s)" -f `
+                ($nowEpoch - $feederLastStart), $backoffSeconds)
+        }
+        else {
+            $nextAttempt = $feederAttempts + 1
+            Save-FeederState $nextAttempt $nowEpoch
+            Write-Log ("ACTION feeder not running -> starting (attempt {0})" -f $nextAttempt)
+            Start-Hidden $feederCmd
+        }
+    }
+    elseif ($feederAttempts -ne 0) {
+        Save-FeederState 0 0
+    }
 }
 
 # --- 6. disk headroom --------------------------------------------------------
@@ -367,8 +416,18 @@ foreach ($drive in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyCont
 }
 
 # Keep the log bounded (~2 MB) so a 3-day run cannot fill the disk with it.
+# Rotate through a sibling temp file so a crash mid-rotation cannot truncate
+# the live log.
 if ((Test-Path $Log) -and ((Get-Item $Log).Length -gt 2MB)) {
-    Get-Content $Log -Tail 4000 | Set-Content $Log -Encoding utf8
+    $tmpLog = "$Log.tmp"
+    try {
+        Get-Content -LiteralPath $Log -Tail 4000 | Set-Content -LiteralPath $tmpLog -Encoding utf8
+        Move-Item -LiteralPath $tmpLog -Destination $Log -Force
+    }
+    catch {
+        Write-Log ("WARN log rotation failed: {0}" -f $_.Exception.Message)
+        Remove-Item -LiteralPath $tmpLog -Force -ErrorAction SilentlyContinue
+    }
 }
 
 return $operatorAlert

@@ -22,6 +22,7 @@ stable (watch the trainer's [RUST-SPOOL] / games_per_hour journal lines).
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import subprocess
 import sys
@@ -30,6 +31,18 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKER_SCRIPT = ROOT / "scripts" / "rust_worker.py"
 POLL_SECONDS = 5.0
+
+
+def run_uses_python_backend(run_json: pathlib.Path) -> bool:
+    """True when this run's metadata says the Rust worker fleet is not used."""
+    if not run_json.is_file():
+        return False
+    try:
+        data = json.loads(run_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # unreadable metadata is fail-closed for manual launches
+    profile = data.get("effective_profile") or {}
+    return str(profile.get("selfplay_backend") or "") == "python"
 
 
 def parse_args() -> argparse.Namespace:
@@ -93,6 +106,13 @@ def main() -> int:
     args = parse_args()
     if args.workers < 1:
         print("--workers must be >= 1", file=sys.stderr)
+        return 1
+    run_json = pathlib.Path(args.models_dir).resolve().parent / "run.json"
+    if run_uses_python_backend(run_json):
+        print(
+            f"{run_json} selects the python self-play backend; the Rust fleet is not used",
+            file=sys.stderr,
+        )
         return 1
     if not pathlib.Path(args.models_dir).is_dir():
         print(f"models dir {args.models_dir} does not exist (start the trainer first or export once)", file=sys.stderr)

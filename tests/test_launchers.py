@@ -72,6 +72,28 @@ def test_fleet_and_feeder_launchers_use_configurable_run_id() -> None:
         assert "second-light-v2" not in text
 
 
+def test_fleet_and_feeder_refuse_python_selfplay_runs() -> None:
+    for name in ("launch_fleet.cmd", "launch_feeder.cmd"):
+        text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        assert "effective_profile" in text
+        assert "selfplay_backend" in text
+        assert "python self-play backend" in text
+    for name in ("run_rust_workers.py", "replay_latest_game.py"):
+        text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        assert "effective_profile" in text
+        assert "selfplay_backend" in text
+        assert "run_uses_python_backend" in text
+
+
+def test_watchdog_scopes_processes_mutex_feeders_and_log_rotation() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "ExecutablePath.StartsWith($Root" in text
+    assert "Global\\FoolsGambitWatchdog" in text
+    assert "watchdog.feeder.json" in text
+    assert "backoffSeconds" in text
+    assert "Move-Item -LiteralPath $tmpLog -Destination $Log -Force" in text
+
+
 def test_night_launcher_defaults_within_validated_parallel_cap() -> None:
     text = (ROOT / "scripts" / "launch_night.py").read_text(encoding="utf-8")
     assert 'FSG_PARALLEL_GAMES", 32' in text
