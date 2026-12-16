@@ -14,12 +14,12 @@ export function PlayView() {
   const controller = usePlayController();
   const { canUndo, undo, flip, pendingPromotion } = controller;
   const [pgnOpen, setPgnOpen] = useState(false);
-  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [dismissedErrorSeq, setDismissedErrorSeq] = useState<number | null>(null);
   const { game } = controller;
 
   useEffect(() => {
-    setDismissedError(null);
-  }, [controller.error]);
+    setDismissedErrorSeq(null);
+  }, [controller.errorSeq]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -40,7 +40,8 @@ export function PlayView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [canUndo, undo, flip, pendingPromotion, pgnOpen, game]);
 
-  const visibleError = controller.error === dismissedError ? null : controller.error;
+  const visibleError =
+    controller.errorSeq === dismissedErrorSeq ? null : controller.error;
 
   return (
     <div className="page play-page">
@@ -60,7 +61,7 @@ export function PlayView() {
         onExitDemo={controller.exitDemo}
         onStartDemo={controller.startDemo}
         onRetryHealth={() => void controller.retryHealth()}
-        onDismissError={() => setDismissedError(controller.error)}
+        onDismissError={() => setDismissedErrorSeq(controller.errorSeq)}
       />
 
       <div className="play-grid">

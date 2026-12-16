@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Board } from '../../components/board';
 import { Button, Dialog, DialogContent } from '../../components/ui';
 import { api, type GameReplay } from '../../lib/api';
+import { readPosition } from '../../lib/chess';
 
 interface ReplayDialogProps {
   gameId: string | null;
@@ -45,6 +46,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
   useEffect(() => {
     if (!gameId || status !== 'ready') return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (event.key === 'ArrowLeft') {
@@ -75,7 +77,15 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
     : null;
   const orientation = replay?.orientation === 'black' ? 'black' : 'white';
   const result = replay?.result ?? replay?.winner ?? 'Unknown result';
-  const activeSan = ply > 0 ? moves[ply - 1]?.san : undefined;
+  const activeMove = ply > 0 ? moves[ply - 1] : undefined;
+  const activeSan = activeMove?.san;
+  const activeUci = activeMove?.uci;
+  const lastMove = activeUci
+    ? { from: activeUci.slice(0, 2), to: activeUci.slice(2, 4) }
+    : null;
+  const checkSquare = currentFen
+    ? (readPosition(currentFen).checkedKingSquare ?? null)
+    : null;
 
   return (
     <Dialog open={gameId !== null} onOpenChange={onOpenChange}>
@@ -96,6 +106,8 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   playerColor="w"
                   interactive={false}
                   readOnly
+                  lastMove={lastMove}
+                  checkSquare={checkSquare}
                 />
               </div>
               <div className="archive-replay__side">

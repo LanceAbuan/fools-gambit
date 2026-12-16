@@ -52,6 +52,17 @@ def test_invalid_topic_rejected(client):
         assert msg["type"] == "error"
 
 
+def test_game_topic_auth_error_names_topic(client):
+    created = client.post("/api/play/new", json={"color": "white"}).json()
+    topic = f"game:{created['game_id']}"
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": topic, "token": "wrong"})
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["topic"] == topic
+        assert msg["payload"]["message"] == "invalid play token"
+
+
 def test_unsubscribe_is_supported(client):
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Health, type MetricsSnapshot } from '../../lib/api';
-import { isFreshActiveSlot } from '../../lib/live';
+import { isFreshActiveSlot, liveRunReducer } from '../../lib/live';
 import { useMetricsStore, type MetricsStatus } from '../../lib/stores/metrics';
 import { useSessionStore } from '../../lib/stores/session';
 import { useWatchStore, watchStore } from '../../lib/stores/watch';
@@ -33,6 +33,7 @@ export function useHomeTelemetry(): HomeTelemetry {
   const [healthState, setHealthState] = useState<HealthState>('checking');
   const [healthError, setHealthError] = useState<string | null>(null);
   const [healthCheckedAt, setHealthCheckedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const mounted = useRef(false);
   const healthSeq = useRef(0);
 
@@ -44,7 +45,6 @@ export function useHomeTelemetry(): HomeTelemetry {
   const socketState = useSessionStore((state) => state.socketState);
   const activeLobbyGames = useWatchStore((state) => state.lobby.length);
   const liveActiveCount = useWatchStore((state) => {
-    const now = Date.now();
     let count = 0;
     for (const slot of Object.values(state.live.slots)) {
       if (isFreshActiveSlot(slot, now)) count += 1;
@@ -82,12 +82,22 @@ export function useHomeTelemetry(): HomeTelemetry {
     void refreshMetrics();
     const healthTimer = window.setInterval(() => void checkHealth(), POLL_MS);
     const metricsTimer = window.setInterval(() => void refreshMetrics(), POLL_MS);
+    const clockTimer = window.setInterval(() => setNow(Date.now()), 15_000);
     return () => {
       mounted.current = false;
       window.clearInterval(healthTimer);
       window.clearInterval(metricsTimer);
+      window.clearInterval(clockTimer);
     };
   }, [checkHealth, refreshMetrics]);
+
+  useEffect(() => {
+    if (socketState === 'open') return;
+    watchStore.setState((state) => ({
+      live: liveRunReducer(state.live, { type: 'reset' }),
+      lobby: [],
+    }));
+  }, [socketState]);
 
   useEffect(() => {
     socket.start();

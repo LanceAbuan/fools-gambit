@@ -482,10 +482,10 @@ class Hub:
 hub = Hub()
 
 
-async def _reject(ws: WebSocket, message: str) -> None:
+async def _reject(ws: WebSocket, message: str, *, topic: str = "") -> None:
     await _ws_send_json(
         ws,
-        {"seq": 0, "topic": "", "type": "error", "payload": {"message": message}, "ts": _now()},
+        {"seq": 0, "topic": topic, "type": "error", "payload": {"message": message}, "ts": _now()},
     )
 
 
@@ -604,7 +604,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 # and would duplicate backlog frames.
                 continue
             if len(joined) >= config.WS_MAX_TOPICS_PER_SOCKET:
-                await _reject(ws, "too many subscriptions")
+                await _reject(ws, "too many subscriptions", topic=topic)
                 continue
             if topic.startswith("game:"):
                 gid = topic.split(":", 1)[1]
@@ -613,10 +613,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     await asyncio.to_thread(engine.authorize_play_game_sync, gid, token)
                     session = await engine.aget_session(gid)
                 except engine.NotFound:
-                    await _reject(ws, f"unknown game {topic}")
+                    await _reject(ws, f"unknown game {topic}", topic=topic)
                     continue
                 except engine.Forbidden:
-                    await _reject(ws, "invalid play token")
+                    await _reject(ws, "invalid play token", topic=topic)
                     continue
             try:
                 if topic.startswith("game:"):
@@ -628,10 +628,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     # subscribe cannot authorize an old token after revocation.
                     async with session.mutation_lock:
                         if not engine.is_current_session(session):
-                            await _reject(ws, "game state changed; retry")
+                            await _reject(ws, "game state changed; retry", topic=topic)
                             continue
                         if not engine.verify_play_token(session, token):
-                            await _reject(ws, "invalid play token")
+                            await _reject(ws, "invalid play token", topic=topic)
                             continue
                         await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
                 elif topic == "train":
