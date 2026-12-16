@@ -7,7 +7,9 @@ the in-process equivalent of a server restart (TestClient only, no sockets).
 """
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -507,3 +509,30 @@ def test_lazy_restore_evicts_finished_sessions_before_active(
         assert client.get(f"/api/play/{evict_me}").status_code == 200
         assert set(engine._sessions) == {keep, evict_me}
         assert done not in engine._sessions  # the finished cache entry was evicted
+
+
+def test_async_get_session_offloads_cache_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cache-miss restore/migration runs off the event loop thread."""
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "async-get.db")
+    db.reset_for_tests()
+    engine.reset_for_tests()
+    threads: list[str] = []
+
+    def fake_restore_one(gid: str) -> None:
+        threads.append(threading.current_thread().name)
+
+    monkeypatch.setattr(db, "restore_one", fake_restore_one)
+
+    async def scenario() -> None:
+        with pytest.raises(engine.NotFound):
+            await engine.aget_session("missing")
+        cached = object()
+        engine._sessions["cached"] = cached  # type: ignore[assignment]
+        assert await engine.aget_session("cached") is cached
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        db.reset_for_tests()
+        engine.reset_for_tests()
+    assert threads and threads[0] != threading.current_thread().name

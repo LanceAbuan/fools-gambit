@@ -663,6 +663,19 @@ def get_session(gid: str) -> Session:
     return restored
 
 
+async def aget_session(gid: str) -> Session:
+    """Async variant of :func:`get_session` for request handlers.
+
+    A cache miss runs ``db.restore_one`` (including its idempotent legacy
+    migration PRAGMA check and SQLite I/O) off the event loop. Cache hits stay
+    synchronous and cheap.
+    """
+    session = _sessions.get(gid)
+    if session is not None:
+        return session
+    return await asyncio.to_thread(get_session, gid)
+
+
 def _parse_iso_ts(value: object) -> float:
     """Epoch seconds from an ISO-8601 ``db._iso`` timestamp; unparseable → now."""
     text = str(value or "")

@@ -585,7 +585,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if topic.startswith("game:"):
                 gid = topic.split(":", 1)[1]
                 try:
-                    session = engine.get_session(gid)
+                    session = await engine.aget_session(gid)
                 except engine.NotFound:
                     await _reject(ws, f"unknown game {topic}")
                     continue

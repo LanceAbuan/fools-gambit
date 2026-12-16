@@ -37,9 +37,9 @@ class PersistenceWriteError(RuntimeError):
     """The DB did not accept a mutation's snapshot."""
 
 
-def _load(gid: str) -> Session:
+async def _load(gid: str) -> Session:
     try:
-        return engine.get_session(gid)
+        return await engine.aget_session(gid)
     except engine.NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
 
@@ -131,7 +131,7 @@ async def new_game(body: NewGameIn, response: Response, request: Request) -> dic
 @router.get("/play/{gid}")
 async def game_state(gid: str, request: Request) -> dict:
     """Private game state: the capability cookie/header is required."""
-    session = _load(gid)
+    session = await _load(gid)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -151,7 +151,7 @@ async def rotate_token(
     Legacy games have no owner credential, so the admin path is their recovery
     route. The raw token is returned once and only its hash is persisted.
     """
-    session = _load(gid)
+    session = await _load(gid)
     require_rotation_auth(session, request, x_admin_token)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -173,7 +173,7 @@ async def rotate_token(
 
 @router.post("/play/{gid}/move")
 async def move(gid: str, body: MoveIn, request: Request) -> dict:
-    session = _load(gid)
+    session = await _load(gid)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -206,7 +206,7 @@ async def move(gid: str, body: MoveIn, request: Request) -> dict:
 
 @router.post("/play/{gid}/undo")
 async def undo(gid: str, request: Request) -> dict:
-    session = _load(gid)
+    session = await _load(gid)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -229,7 +229,7 @@ async def undo(gid: str, request: Request) -> dict:
 
 @router.post("/play/{gid}/resign")
 async def resign(gid: str, request: Request) -> dict:
-    session = _load(gid)
+    session = await _load(gid)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
