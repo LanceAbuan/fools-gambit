@@ -736,3 +736,22 @@ def test_run_training_disables_fastpath_for_python_profile(tmp_path):
         assert fastpath_enabled() is False
     finally:
         disable_fastpath()
+
+
+def test_unique_checkpoint_tag_never_overwrites_existing(tmp_path):
+    from training.pipeline import _unique_checkpoint_tag
+
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    base = "ckpt-000002-0002"
+    assert _unique_checkpoint_tag(checkpoints, base, 4) == base
+    (checkpoints / f"{base}.pt").write_bytes(b"old")
+    first = _unique_checkpoint_tag(checkpoints, base, 4)
+    assert first == f"{base}-i0004"
+    (checkpoints / f"{first}.pt").write_bytes(b"old")
+    second = _unique_checkpoint_tag(checkpoints, base, 4)
+    assert second == f"{base}-i0004-2"
+    assert (
+        _unique_checkpoint_tag(checkpoints, base, 4, taken=[base, first, second])
+        == f"{base}-i0004-3"
+    )
