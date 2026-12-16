@@ -135,8 +135,11 @@ See `.env.example` for the full reference.
 | `FSG_ADMIN_TOKEN` | empty | Admin token; empty disables protected control routes (503) |
 | `FSG_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated CORS origins |
 | `FSG_METRICS` | `data/metrics.json` | Trainer metrics snapshot |
-| `FSG_CHECKPOINTS` | `data/checkpoints` | Checkpoint listing directory |
-| `FSG_RUNS` | `runs` | Run-lineage root used by the model server |
+| `FSG_CHECKPOINTS` | `data/checkpoints` | Legacy checkpoint directory (serving/listings use the registry) |
+| `FSG_RUNS` | `runs` | Run-lineage root and legacy champion-pointer fallback |
+| `FSG_ARTIFACTS` | `artifacts` | Content-addressed model artifact store root |
+| `FSG_ARTIFACT_CHANNEL` | `champion` | Published model channel served to new games |
+| `FSG_ONNX_MODELS` | unset | Optional worker ONNX export directory (`latest.json`) |
 | `FSG_TRAIN_LOG` | `data/train_log.jsonl` | Training journal |
 | `FSG_ARENA_LEDGER` | `data/arena.jsonl` | Arena result ledger |
 | `FSG_WEB_DIST` | `web/dist` | Built React client directory |
@@ -172,8 +175,9 @@ See `.env.example` for the full reference.
 
 ## Validation
 
-These commands are documented for an authorized verification window; they
-are not part of the current no-execution implementation pass.
+CI runs these checks on every pull request (Python lint/tests, Rust
+tests/clippy, React typecheck/unit/build, Playwright e2e with Chromium, and
+Windows PowerShell/launcher checks). Locally:
 
 ```bash
 # Python lint + tests
@@ -189,12 +193,15 @@ cd web
 npm run typecheck
 npm test
 npm run build
+npx playwright install chromium
+npm run test:e2e
 ```
 
 ## Current improvement program
 
-The active plan is split into:
+The active plans are:
 
+- [Training engine redesign](docs/plans/2026-12-06-training-engine-redesign.md)
 - [High-level execution plan](docs/plans/2026-12-04-high-level.md)
 - [Technical implementation plan](docs/plans/2026-12-04-technical.md)
 
