@@ -86,6 +86,10 @@
   padding-block: var(--space-7);
 }
 
+.app-main:focus {
+  outline: none;
+}
+
 .app-footer {
   display: flex;
   align-items: center;

@@ -86,6 +86,12 @@ test('primary navigation reaches every route and marks the active link', async (
     await expect(page).toHaveURL(destination.path);
     await expect(link).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('main h1')).toBeVisible();
+    if (destination.label === 'Home') {
+      await expect(page).toHaveTitle("The Fool's Gambit");
+    } else {
+      await expect(page).toHaveTitle(new RegExp(`^${destination.label} `));
+      await expect(page.locator('main')).toBeFocused();
+    }
   }
 });
 

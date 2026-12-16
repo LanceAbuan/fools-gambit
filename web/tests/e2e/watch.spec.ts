@@ -162,6 +162,10 @@ test('archive replays public champion games', async ({ page }) => {
   await expect(page.getByText('0 / 1')).toBeVisible();
   await page.getByRole('button', { name: 'Next move' }).click();
   await expect(page.getByText('1 / 1')).toBeVisible();
+  await expect(page.getByRole('button', { name: /e4/ })).toHaveAttribute(
+    'aria-current',
+    'step',
+  );
 });
 
 test('archive lists real rows and retries PGN with a capability', async ({ page }) => {

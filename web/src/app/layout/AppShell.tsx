@@ -1,6 +1,6 @@
 import { Menu, X } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { StatusPill, ThemeToggle, type StatusTone } from '../../components/ui';
 import { useSessionStore } from '../../lib/stores/session';
@@ -16,6 +16,23 @@ const NAV_ITEMS = [
   { to: '/about', label: 'About', end: false },
 ];
 
+const ROUTE_TITLES: Record<string, string> = {
+  '/': "The Fool's Gambit",
+  '/play': "Play · The Fool's Gambit",
+  '/watch': "Watch · The Fool's Gambit",
+  '/training': "Training · The Fool's Gambit",
+  '/archive': "Archive · The Fool's Gambit",
+  '/about': "About · The Fool's Gambit",
+};
+
+function routeTitle(pathname: string): string {
+  if (ROUTE_TITLES[pathname]) return ROUTE_TITLES[pathname];
+  if (pathname === '/404' || pathname === '/not-found') {
+    return "Not found · The Fool's Gambit";
+  }
+  return "Not found · The Fool's Gambit";
+}
+
 const SOCKET_STATUS: Record<SocketState, { label: string; tone: StatusTone }> = {
   idle: { label: 'Offline', tone: 'neutral' },
   connecting: { label: 'Connecting', tone: 'info' },
@@ -29,8 +46,17 @@ export function AppShell() {
   const socketState = useSessionStore((state) => state.socketState);
   const status = SOCKET_STATUS[socketState];
   const [menuOpen, setMenuOpen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  const previousPath = useRef(location.pathname);
 
-  useEffect(() => setMenuOpen(false), [location.pathname]);
+  useEffect(() => {
+    setMenuOpen(false);
+    document.title = routeTitle(location.pathname);
+    if (previousPath.current !== location.pathname) {
+      previousPath.current = location.pathname;
+      mainRef.current?.focus();
+    }
+  }, [location.pathname]);
 
   return (
     <div className="app-shell">
@@ -81,7 +107,7 @@ export function AppShell() {
           </div>
         </div>
       </header>
-      <main id="main" className="app-main container">
+      <main id="main" ref={mainRef} tabIndex={-1} className="app-main container">
         <motion.div
           key={location.pathname}
           initial={{ opacity: 0, y: 8 }}

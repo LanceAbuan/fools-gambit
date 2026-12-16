@@ -100,7 +100,11 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   <strong>{result}</strong>
                   {replay.termination ? ` · ${replay.termination}` : ''}
                 </p>
-                <div className="archive-replay__controls" aria-label="Replay controls">
+                <div
+                  className="archive-replay__controls"
+                  role="group"
+                  aria-label="Replay controls"
+                >
                   <Button size="sm" variant="ghost" onClick={() => setPly(0)} disabled={ply === 0} aria-label="First move">
                     |◀
                   </Button>
@@ -123,6 +127,11 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   min={0}
                   max={maxPly}
                   value={ply}
+                  aria-valuetext={
+                    ply === 0
+                      ? 'Initial position'
+                      : `Ply ${ply} of ${maxPly}${moves[ply - 1] ? `: ${moves[ply - 1].san}` : ''}`
+                  }
                   onChange={(event) => setPly(Number(event.target.value))}
                 />
                 <ol className="archive-replay__moves" aria-label="Moves">
@@ -132,6 +141,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                         type="button"
                         className="archive-replay__move"
                         data-active={ply === index + 1 || undefined}
+                        aria-current={ply === index + 1 ? 'step' : undefined}
                         onClick={() => setPly(index + 1)}
                       >
                         <span className="mono">{index % 2 === 0 ? `${Math.floor(index / 2) + 1}.` : ''}</span>
