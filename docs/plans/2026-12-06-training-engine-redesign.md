@@ -342,7 +342,7 @@ Migration is additive:
 
 1. Write manifests/bundles while continuing to emit today's files.
 2. Teach `model_server` to prefer manifests with legacy fallback. *(landed — #268)*
-3. Pin sessions and switch `/api/checkpoints` to the registry. *(session pinning landed — #268; `/api/checkpoints` open)*
+3. Pin sessions and switch `/api/checkpoints` to the registry. *(session pinning landed — #268; registry-backed `/api/checkpoints` and client contract landed — #311)*
 4. Move trainer/worker telemetry to run-scoped event envelopes.
 5. Retire mtime selection, absolute checkpoint paths, the replay feeder, and
    the unmounted legacy control surface. *(mtime selection is now only the legacy fallback order — #268; full retirement open)*
@@ -383,6 +383,17 @@ and projections are not one reproducible pipeline.
 - Resume signatures omit measurement settings such as eval-set identity,
   SPRT parameters, RD cap, screen/confirm settings, arena sims/backend, and
   Elo anchor/K (`training/resume.py:85-118`).
+
+**Post-review hardening (2026-12-16):** confirmation W/D/L and fresh-opening
+stats are now recorded in ledger/journal rows (#314); promotion moves the live
+champion Glicko identity with the tag, self-match Elo rows are net-zero, and
+parallel arena results stay paired with planned openings (#318); frozen eval
+sets now carry a sidecar manifest (hash, seed, shape, class balance) and
+auto-bootstrap from the replay buffer when missing (#316); measurement/search
+settings ride in the resume signature (#318); the registry-backed
+`/api/checkpoints` contract landed (#311). Remaining research items include per-game
+termination/censoring evidence in match aggregates, controlled promotion
+false-positive rates, and full metrics evidence envelopes.
 
 The target measurement architecture is:
 
