@@ -139,6 +139,11 @@ class ModelServer:
         # manifest fails to load, repeated current()/pinned lookups reuse the
         # cached fallback instead of re-hashing/reloading the broken bundle.
         self._fallback_ids: dict[str, str] = {}
+        # Failed model_id -> (ref mtime, legacy top model_id at failure time).
+        # Prevents repeatedly hashing/loading a broken manifest when there is
+        # no working legacy fallback, while still retrying when a pointer or
+        # newer legacy champion appears.
+        self._failed_models: dict[str, tuple[float, str | None]] = {}
         self._current_id: str | None = None
 
     # -- resolution ---------------------------------------------------------
@@ -207,6 +212,23 @@ class ModelServer:
 
         return self.resolve_model() is not None
 
+    def _legacy_top_id(self) -> str | None:
+        legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+        return legacy[0].model_id if legacy else None
+
+    def _failed_cache_matches(self, ref: ModelRef) -> bool:
+        failed = self._failed_models.get(ref.model_id)
+        if failed is None:
+            return False
+        failed_mtime, failed_legacy = failed
+        if failed_mtime != ref.mtime:
+            self._failed_models.pop(ref.model_id, None)
+            return False
+        if self._legacy_top_id() != failed_legacy:
+            self._failed_models.pop(ref.model_id, None)
+            return False
+        return True
+
     @property
     def loaded(self) -> Champion | None:
         """The in-memory current champion (None before first use / shutdown)."""
@@ -249,6 +271,8 @@ class ModelServer:
                         self._current_id = fallback.model_id
                         return fallback
                     self._fallback_ids.pop(ref.model_id, None)
+            if self._failed_cache_matches(ref):
+                return self._champion
             if self._champion is not None and self._current_id == ref.model_id:
                 return self._champion
             cached = self._champions.get(ref.model_id)
@@ -295,16 +319,20 @@ class ModelServer:
                 ref = self.resolve_model_by_id(model_id)
             if ref is None:
                 return None
+            if self._failed_cache_matches(ref):
+                return None
             try:
                 champion = self._load_ref(ref)
             except Exception:
                 log.exception("failed to load pinned model %s", model_id)
                 if ref.source != "manifest":
+                    self._failed_models[ref.model_id] = (ref.mtime, self._legacy_top_id())
                     return None
                 champion = self._legacy_fallback(ref)
                 if champion is None:
                     return None
             else:
+                self._failed_models.pop(model_id, None)
                 self._champions[model_id] = champion
             # ``loaded()`` tracks the most recently used model for compatibility
             # with the existing health/tests surface. ``current()`` re-resolves
@@ -331,6 +359,8 @@ class ModelServer:
         """Cached legacy fallback for a broken manifest ref."""
         legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
         if not legacy:
+            self._failed_models[ref.model_id] = (ref.mtime, None)
+            self._fallback_ids.pop(ref.model_id, None)
             return None
         fallback = legacy[0]
         self._refs[fallback.model_id] = fallback
@@ -340,7 +370,10 @@ class ModelServer:
                 champion = self._load_ref(fallback)
             except Exception:
                 log.exception("legacy fallback model %s also failed", fallback.model_id)
+                self._failed_models[ref.model_id] = (ref.mtime, fallback.model_id)
+                self._fallback_ids.pop(ref.model_id, None)
                 return None
+        self._failed_models.pop(ref.model_id, None)
         self._fallback_ids[ref.model_id] = fallback.model_id
         return champion
 
@@ -355,7 +388,10 @@ class ModelServer:
         if champion is None and ref.source == "manifest":
             return self._legacy_fallback(ref)
         if champion is not None:
+            self._failed_models.pop(ref.model_id, None)
             self._champions[ref.model_id] = champion
+        else:
+            self._failed_models[ref.model_id] = (ref.mtime, self._legacy_top_id())
         return champion
 
     def _load_ref(self, ref: ModelRef) -> Champion:

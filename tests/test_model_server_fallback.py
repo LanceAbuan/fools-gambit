@@ -103,6 +103,38 @@ def test_broken_manifest_fallback_switches_when_new_manifest_publishes(monkeypat
     assert loads.count(broken.model_id) == 1
 
 
+def test_broken_manifest_without_legacy_is_negatively_cached(monkeypatch):
+    broken = _ref("a" * 64, "manifest", "broken-manifest")
+    legacy = _ref("legacy:scratch:new:333", "legacy", "legacy-new")
+    legacy_refs: dict[str, list[ModelRef]] = {"current": []}
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.source == "manifest":
+            raise ValueError("bundle verification failed")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: broken)
+    monkeypatch.setattr(
+        model_server, "resolve_legacy_models", lambda *a, **k: legacy_refs["current"]
+    )
+
+    server = model_server.ModelServer()
+    assert server.current() is None
+    assert server.current() is None
+    assert server.for_model(broken.model_id) is None
+    assert loads.count(broken.model_id) == 1
+
+    # A legacy champion appearing later invalidates the negative cache.
+    legacy_refs["current"] = [legacy]
+    served = server.current()
+    assert served is not None and served.tag == "legacy-new"
+    assert loads.count(broken.model_id) == 2
+    assert loads.count(legacy.model_id) == 1
+
+
 def test_broken_manifest_fallback_refreshes_on_newer_legacy(monkeypatch):
     broken = _ref("a" * 64, "manifest", "broken-manifest")
     old_legacy = _ref("legacy:scratch:old:111", "legacy", "legacy-old")
