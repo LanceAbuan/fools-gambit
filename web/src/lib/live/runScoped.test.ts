@@ -78,6 +78,20 @@ describe('run-scoped live reduction', () => {
     expect(late).toBe(ended);
   });
 
+  it('does not resurrect an ended slot with an empty result', () => {
+    const first = live('run-a', 3, 4, 'fen-a');
+    const ended = liveRunReducer(first, {
+      type: 'game_end',
+      payload: { run_id: 'run-a', game: 3, result: '', plies: 5, ts: 6 },
+    });
+    const late = liveRunReducer(ended, {
+      type: 'live',
+      payload: { run_id: 'run-a', game: 3, ply: 5, fen: 'fen-late', move: 'e2e4', ts: 7 },
+    });
+    expect(late).toBe(ended);
+    expect(late.slots['run-a:3']?.endedAt).not.toBeNull();
+  });
+
   it('keeps live slots in stable game-number order', () => {
     let state = live('run-a', 3, 1, 'fen-3');
     state = liveRunReducer(state, {

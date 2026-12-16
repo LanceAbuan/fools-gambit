@@ -11,11 +11,14 @@ export {
   type LogPayload,
 } from './schemas';
 export {
+  LIVE_STALE_MS,
   initialLiveRunState,
+  isFreshActiveSlot,
   liveRunReducer,
   liveSlotKey,
   selectActiveSlots,
   selectLiveSlots,
+  slotUpdatedAtMs,
   type LiveRunEvent,
   type LiveRunState,
   type LiveSlot,

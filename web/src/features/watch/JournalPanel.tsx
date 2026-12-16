@@ -32,8 +32,10 @@ export function JournalPanel({ lines, eyebrow, title, description, emptyMessage 
         className="journal-feed"
         ref={feedRef}
         role="log"
+        aria-label={`${title} entries`}
         aria-live="polite"
         aria-relevant="additions"
+        tabIndex={0}
         onScroll={() => {
           const feed = feedRef.current;
           if (feed) setFollowing(feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28);

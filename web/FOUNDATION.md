@@ -1,9 +1,8 @@
 # web foundation
 
-React + Vite + TypeScript production client for The Fool's Gambit. This
-package is a **foundation**: routes render placeholders, and feature agents
-should build inside the marked handoff points without changing `server/` or
-`mockups/`.
+React + Vite + TypeScript production client for The Fool's Gambit: Home, Play,
+Watch, Training, Archive, and About routes backed by the FastAPI REST/WebSocket
+API (with mocked Playwright coverage and an opt-in real-backend smoke).
 
 ## Commands
 
@@ -13,7 +12,7 @@ should build inside the marked handoff points without changing `server/` or
 | `npm run build` | Typecheck + production build; `postbuild` writes `dist/build-manifest.json` with `client: "react"` |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Vitest unit tests (jsdom) |
-| `npm run test:e2e` | Playwright smoke spec (placeholder; not run by foundation) |
+| `npm run test:e2e` | Playwright browser suite (mocked API/WS; opt-in real-backend spec) |
 
 ## Layout
 
@@ -21,7 +20,7 @@ should build inside the marked handoff points without changing `server/` or
 src/
   app/
     layout/AppShell.tsx      # header, nav, footer, page transitions
-    routes/*Page.tsx         # lazy route modules (placeholders with TODOs)
+    routes/*Page.tsx         # lazy route modules
     providers.tsx            # theme sync, Motion, Tooltip, Toast
     ErrorBoundary.tsx        # root error boundary
     router.tsx               # route table; all pages lazy-loaded
@@ -120,9 +119,12 @@ inline script in `index.html` applies the stored/system theme before paint.
 
 ## Tests
 
-Vitest covers schema parsing, token headers/no persistence, socket lifecycle,
-reconnect/backoff, stale heartbeat, and run-scoped event reduction. Playwright
-config and `tests/e2e/smoke.spec.ts` are placeholders for feature agents.
+Vitest covers schema parsing, API base resolution, token headers/no
+persistence, socket lifecycle, reconnect/backoff, stale heartbeat, journal
+identity, and run-scoped event reduction. Playwright covers shell/navigation,
+Play live/offline/demo, Watch/Training/Archive flows, mobile layout, and
+keyboard/a11y checks; `tests/e2e/real-backend.spec.ts` is opt-in for a live
+backend.
 
 ## Assumptions
 

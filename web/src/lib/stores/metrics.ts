@@ -22,15 +22,19 @@ const initial = {
 };
 
 export function createMetricsStore(client: ApiClient = api) {
+  let requestSeq = 0;
   return createBoundStore<MetricsState>((set) => ({
     ...initial,
     refresh: async () => {
+      const seq = ++requestSeq;
       set({ status: 'loading', error: null });
       try {
         const snapshot = await client.getMetrics();
+        if (seq !== requestSeq) return null;
         set({ snapshot, status: 'ready', lastUpdatedAt: Date.now() });
         return snapshot;
       } catch (error) {
+        if (seq !== requestSeq) return null;
         set({
           status: 'error',
           error: error instanceof Error ? error.message : 'metrics unavailable',
@@ -41,10 +45,14 @@ export function createMetricsStore(client: ApiClient = api) {
     ingest: (payload) => {
       const parsed = metricsSchema.safeParse(payload);
       if (!parsed.success) return false;
+      requestSeq += 1;
       set({ snapshot: parsed.data, status: 'ready', error: null, lastUpdatedAt: Date.now() });
       return true;
     },
-    reset: () => set({ ...initial }),
+    reset: () => {
+      requestSeq += 1;
+      set({ ...initial });
+    },
   }));
 }
 

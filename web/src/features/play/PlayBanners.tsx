@@ -5,6 +5,7 @@ import type { PlayMode } from './usePlayController';
 interface ModeBannerProps {
   mode: PlayMode;
   backend: BackendStatus;
+  checkingHealth: boolean;
   error: string | null;
   onExitDemo: () => void;
   onStartDemo: () => void;
@@ -15,6 +16,7 @@ interface ModeBannerProps {
 export function PlayBanners({
   mode,
   backend,
+  checkingHealth,
   error,
   onExitDemo,
   onStartDemo,
@@ -39,12 +41,26 @@ export function PlayBanners({
         </div>
       ) : null}
 
-      {mode === 'live' && backend === 'offline' ? (
-        <div className="play-banner play-banner--offline" role="alert">
-          <StatusPill tone="danger">Offline</StatusPill>
-          <p>The backend is unreachable. Live games are paused; a local demo is available.</p>
+      {mode === 'live' && (backend === 'offline' || backend === 'degraded') ? (
+        <div
+          className={`play-banner ${backend === 'offline' ? 'play-banner--offline' : 'play-banner--degraded'}`}
+          role="alert"
+        >
+          <StatusPill tone={backend === 'offline' ? 'danger' : 'warning'}>
+            {backend === 'offline' ? 'Offline' : 'Degraded'}
+          </StatusPill>
+          <p>
+            {backend === 'offline'
+              ? 'The backend is unreachable. Live games are paused; a local demo is available.'
+              : 'The backend reports degraded readiness. Live games may be unavailable; a local demo is available.'}
+          </p>
           <div className="play-banner__actions">
-            <Button variant="secondary" size="sm" onClick={onRetryHealth}>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={checkingHealth}
+              onClick={onRetryHealth}
+            >
               Retry connection
             </Button>
             <Button variant="primary" size="sm" onClick={onStartDemo}>

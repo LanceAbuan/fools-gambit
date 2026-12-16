@@ -45,7 +45,8 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
   useEffect(() => {
     if (!gameId || status !== 'ready') return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.target as HTMLElement | null)?.tagName === 'INPUT') return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (event.key === 'ArrowLeft') {
         event.preventDefault();
         setPly((value) => Math.max(0, value - 1));
@@ -94,6 +95,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   orientation={orientation}
                   playerColor="w"
                   interactive={false}
+                  readOnly
                 />
               </div>
               <div className="archive-replay__side">

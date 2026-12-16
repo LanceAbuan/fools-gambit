@@ -24,8 +24,8 @@ export function usePlayController() {
   const playerOrientation = mode === 'live' ? live.orientation : demo.orientation;
   const viewOrientation = flipped ? oppositeColor(playerOrientation) : playerOrientation;
   const isSubmitting = mode === 'live' ? live.status === 'submitting' : false;
-  const isLoading = mode === 'live' && live.status === 'loading' && !game;
-  const isBusy = isSubmitting || (mode === 'demo' && demo.thinking);
+  const isLoading = mode === 'live' && live.status === 'loading';
+  const isBusy = isSubmitting || isLoading || (mode === 'demo' && demo.thinking);
   const { move: liveMove, undo: liveUndo, resign: liveResign, newGame } = live;
   const {
     move: demoMove,
@@ -123,6 +123,7 @@ export function usePlayController() {
     flipped,
     flip,
     backend: availability.backend,
+    checkingHealth: availability.checking,
     unavailable: availability.unavailable,
     retryHealth: availability.checkHealth,
     socketState: live.socketState,

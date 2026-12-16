@@ -21,7 +21,7 @@ export function BoardPanel({
   boardProps,
   onStartDemo,
 }: BoardPanelProps) {
-  if (loading && !hasGame) {
+  if (loading) {
     return (
       <div className="board-frame board-frame--loading" aria-busy="true" aria-live="polite">
         <Skeleton className="board-skeleton" />
@@ -31,7 +31,7 @@ export function BoardPanel({
   }
 
   if (!hasGame) {
-    const offline = backend === 'offline';
+    const offline = backend === 'offline' || backend === 'degraded';
     return (
       <div className="board-frame board-frame--empty">
         <EmptyState

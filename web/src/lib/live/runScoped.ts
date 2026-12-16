@@ -18,6 +18,20 @@ export interface LiveRunState {
   slots: Record<string, LiveSlot>;
 }
 
+export const LIVE_STALE_MS = 120_000;
+
+export function slotUpdatedAtMs(slot: LiveSlot): number | null {
+  const value = slot.updatedAt;
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return value < 1_000_000_000_000 ? value * 1000 : value;
+}
+
+export function isFreshActiveSlot(slot: LiveSlot, now = Date.now()): boolean {
+  if (slot.endedAt !== null) return false;
+  const updatedAt = slotUpdatedAtMs(slot);
+  return updatedAt === null || now - updatedAt <= LIVE_STALE_MS;
+}
+
 export type LiveRunEvent =
   | { type: 'live'; payload: LivePayload; receivedAt?: number }
   | { type: 'game_end'; payload: GameEndPayload; receivedAt?: number }
@@ -46,7 +60,7 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     const base = state.runId === runId ? state : { runId, slots: {} };
     const existing = base.slots[key];
     if (existing && existing.ply > payload.ply) return state;
-    if (existing && existing.endedAt !== null && existing.result) {
+    if (existing && existing.endedAt !== null) {
       return state; // a late live frame must not resurrect an ended slot
     }
     const slot: LiveSlot = {

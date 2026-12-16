@@ -10,9 +10,19 @@ const GLYPHS: Record<string, string> = {
   p: '♟',
 };
 
+const PIECE_NAMES: Record<string, string> = {
+  p: 'pawn',
+  n: 'knight',
+  b: 'bishop',
+  r: 'rook',
+  q: 'queen',
+  k: 'king',
+};
+
 interface Square {
   name: string;
   piece: string | null;
+  pieceType: string | null;
   color: 'white' | 'black' | null;
 }
 
@@ -33,6 +43,7 @@ function parsePosition(fen: string): { squares: Square[]; turn: string } | null 
           rankSquares.push({
             name: `${String.fromCharCode(97 + file)}${8 - row}`,
             piece: null,
+            pieceType: null,
             color: null,
           });
         }
@@ -43,6 +54,7 @@ function parsePosition(fen: string): { squares: Square[]; turn: string } | null 
       rankSquares.push({
         name: `${String.fromCharCode(97 + file)}${8 - row}`,
         piece: GLYPHS[char.toLowerCase()] ?? null,
+        pieceType: PIECE_NAMES[char.toLowerCase()] ?? null,
         color: char === char.toUpperCase() ? 'white' : 'black',
       });
     }
@@ -69,12 +81,17 @@ export function CompactBoard({ fen, lastMove, label }: CompactBoardProps) {
   const from = lastMove?.slice(0, 2);
   const to = lastMove?.slice(2, 4);
   const turnLabel = position.turn === 'w' ? 'white to move' : position.turn === 'b' ? 'black to move' : 'side unknown';
+  const piecesLabel =
+    position.squares
+      .filter((square) => square.piece && square.color && square.pieceType)
+      .map((square) => `${square.color} ${square.pieceType} ${square.name}`)
+      .join(', ') || 'none';
 
   return (
     <div
       className="compact-board"
       role="img"
-      aria-label={`${label ? `${label}. ` : ''}Chess position, ${turnLabel}${lastMove ? `, last move ${lastMove}` : ''}`}
+      aria-label={`${label ? `${label}. ` : ''}Chess position, ${turnLabel}${lastMove ? `, last move ${lastMove}` : ''}. Pieces: ${piecesLabel}`}
     >
       <div className="compact-board__grid" aria-hidden="true">
         {position.squares.map((square, index) => {
