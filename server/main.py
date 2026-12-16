@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException
@@ -43,22 +43,39 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     telemetry.start()
     reaper.start()
     warmup = asyncio.create_task(model_server.warmup_async(), name="champion-warmup")
+
+    async def _safe_stop(name: str, awaitable: Awaitable[object]) -> None:
+        try:
+            await awaitable
+        except Exception:
+            log.warning("shutdown: %s failed", name, exc_info=True)
+
     try:
         yield
     finally:
         warmup.cancel()
-        with suppress(asyncio.CancelledError):
+        with suppress(asyncio.CancelledError, Exception):
             await warmup
-        await backfill.stop()
-        await telemetry.stop()
-        await reaper.stop()
-        await hub.close()
-        stopped = await engine.shutdown_engines()
+        await _safe_stop("backfill.stop", backfill.stop())
+        await _safe_stop("telemetry.stop", telemetry.stop())
+        await _safe_stop("reaper.stop", reaper.stop())
+        await _safe_stop("hub.close", hub.close())
+        stopped = 0
+        try:
+            stopped = await engine.shutdown_engines()
+        except Exception:
+            log.warning("shutdown: engine.shutdown_engines failed", exc_info=True)
         if stopped:
             log.info("stopped %d stockfish process(es) on shutdown", stopped)
-        if await analyze.shutdown():
-            log.info("stopped analysis stockfish on shutdown")
-        model_server.shutdown()
+        try:
+            if await analyze.shutdown():
+                log.info("stopped analysis stockfish on shutdown")
+        except Exception:
+            log.warning("shutdown: analyze.shutdown failed", exc_info=True)
+        try:
+            model_server.shutdown()
+        except Exception:
+            log.warning("shutdown: model_server.shutdown failed", exc_info=True)
 
 
 def _spa_bundle_ready() -> bool:

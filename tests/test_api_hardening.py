@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from server import config, db, engine, ratelimit, reaper
+from server import config, db, engine, model_server, ratelimit, reaper, telemetry
 from server.main import create_app
 
 REAP_SCAN = 0.05  # test scan interval (real: 30s)
@@ -25,6 +25,26 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     engine.reset_for_tests()
     with TestClient(create_app()) as c:
         yield c
+
+
+def test_lifespan_shutdown_continues_after_failing_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "shutdown-failure.db")
+    db.reset_for_tests()
+    engine.reset_for_tests()
+
+    async def boom() -> None:
+        raise RuntimeError("telemetry stop failed")
+
+    released = {"model": False}
+    monkeypatch.setattr(telemetry, "stop", boom)
+    monkeypatch.setattr(
+        model_server, "shutdown", lambda: released.__setitem__("model", True)
+    )
+    with TestClient(create_app()):
+        pass
+    assert released["model"] is True
 
 
 def test_importing_app_does_not_create_database(tmp_path: Path):
