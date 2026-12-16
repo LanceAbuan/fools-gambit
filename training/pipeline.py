@@ -2179,11 +2179,10 @@ def run_training(
                 "metrics": metrics_payload,
             }
             pending_gate_path = paths.root / GATE_PENDING_FILENAME
+            pending_gate_bytes = json.dumps(pending_gate_payload, sort_keys=True).encode("utf-8")
             _atomic_write_bytes(
                 pending_gate_path,
-                lambda fh: fh.write(
-                    json.dumps(pending_gate_payload, sort_keys=True).encode("utf-8")
-                ),
+                lambda fh, data=pending_gate_bytes: fh.write(data),
             )
             fsync_directory(paths.root)
             save_run_state(
@@ -2468,7 +2467,7 @@ def _apply_gate_pending(
     """Idempotently apply a committed gate's durable side effects."""
     entry_data = pending.get("ledger_entry")
     if not isinstance(entry_data, dict):
-        raise ValueError("gate pending marker is missing ledger_entry")
+        raise TypeError("gate pending marker is missing ledger_entry")
     ledger.append(LedgerEntry(**entry_data))
     event = pending.get("journal_event")
     if isinstance(event, dict):
