@@ -7,15 +7,37 @@ import {
   archivePlies,
   archiveResult,
   archiveTermination,
+  canReplay,
   canRequestPgn,
 } from './archiveFormat';
 
-function PgnAction({ entry, onOpen }: { entry: NormalizedArchiveEntry; onOpen: (entry: NormalizedArchiveEntry) => void }) {
-  if (!canRequestPgn(entry)) return <span className="label feature-section__meta">No replay</span>;
-  return <Button size="sm" variant="ghost" onClick={() => onOpen(entry)}>Export PGN</Button>;
+function ArchiveAction({
+  entry,
+  onOpenPgn,
+  onReplay,
+}: {
+  entry: NormalizedArchiveEntry;
+  onOpenPgn: (entry: NormalizedArchiveEntry) => void;
+  onReplay: (entry: NormalizedArchiveEntry) => void;
+}) {
+  if (canReplay(entry)) {
+    return <Button size="sm" variant="ghost" onClick={() => onReplay(entry)}>Replay</Button>;
+  }
+  if (canRequestPgn(entry)) {
+    return <Button size="sm" variant="ghost" onClick={() => onOpenPgn(entry)}>Export PGN</Button>;
+  }
+  return <span className="label feature-section__meta">No replay</span>;
 }
 
-function ArchiveCards({ rows, onOpen }: { rows: NormalizedArchiveEntry[]; onOpen: (entry: NormalizedArchiveEntry) => void }) {
+function ArchiveCards({
+  rows,
+  onOpenPgn,
+  onReplay,
+}: {
+  rows: NormalizedArchiveEntry[];
+  onOpenPgn: (entry: NormalizedArchiveEntry) => void;
+  onReplay: (entry: NormalizedArchiveEntry) => void;
+}) {
   return (
     <div className="archive-cards">
       {rows.map((entry, index) => (
@@ -31,7 +53,7 @@ function ArchiveCards({ rows, onOpen }: { rows: NormalizedArchiveEntry[]; onOpen
             <div><dt className="label">Termination</dt><dd>{archiveTermination(entry)}</dd></div>
             <div><dt className="label">Plies</dt><dd className="mono">{archivePlies(entry) ?? '—'}</dd></div>
           </dl>
-          <PgnAction entry={entry} onOpen={onOpen} />
+          <ArchiveAction entry={entry} onOpenPgn={onOpenPgn} onReplay={onReplay} />
         </article>
       ))}
     </div>
@@ -41,9 +63,11 @@ function ArchiveCards({ rows, onOpen }: { rows: NormalizedArchiveEntry[]; onOpen
 export function ArchiveResults({
   rows,
   onOpenPgn,
+  onReplay,
 }: {
   rows: NormalizedArchiveEntry[];
   onOpenPgn: (entry: NormalizedArchiveEntry) => void;
+  onReplay: (entry: NormalizedArchiveEntry) => void;
 }) {
   return (
     <>
@@ -56,7 +80,7 @@ export function ArchiveResults({
               <th scope="col">Result</th>
               <th scope="col">Termination</th>
               <th scope="col">Plies</th>
-              <th scope="col"><span className="sr-only">Export</span></th>
+              <th scope="col"><span className="sr-only">Replay or export</span></th>
             </tr>
           </thead>
           <tbody>
@@ -70,13 +94,13 @@ export function ArchiveResults({
                 <td>{archiveResult(entry)}</td>
                 <td>{archiveTermination(entry)}</td>
                 <td className="mono">{archivePlies(entry) ?? '—'}</td>
-                <td><PgnAction entry={entry} onOpen={onOpenPgn} /></td>
+                <td><ArchiveAction entry={entry} onOpenPgn={onOpenPgn} onReplay={onReplay} /></td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-      <ArchiveCards rows={rows} onOpen={onOpenPgn} />
+      <ArchiveCards rows={rows} onOpenPgn={onOpenPgn} onReplay={onReplay} />
     </>
   );
 }

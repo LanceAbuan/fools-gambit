@@ -12,6 +12,7 @@ export {
   checkpointsSchema,
   colorOrRandomSchema,
   colorSchema,
+  gameReplaySchema,
   gameStateSchema,
   healthSchema,
   metricsSchema,
@@ -19,6 +20,7 @@ export {
   newGameRequestSchema,
   newGameResponseSchema,
   opponentSchema,
+  replayMoveSchema,
   rotateTokenResponseSchema,
   strengthSchema,
   type ArchiveEntry,
@@ -26,6 +28,7 @@ export {
   type CheckpointsResponse,
   type Color,
   type ColorOrRandom,
+  type GameReplay,
   type GameState,
   type Health,
   type MetricsSnapshot,
@@ -33,6 +36,7 @@ export {
   type NewGameRequest,
   type NewGameResponse,
   type Opponent,
+  type ReplayMove,
   type Strength,
 } from './schemas';
 export { createHttpClient, type HttpClient, type HttpClientOptions, type RequestOptions } from './http';

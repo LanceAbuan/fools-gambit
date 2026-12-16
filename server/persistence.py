@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+DEFAULT_INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
 
 @dataclass(frozen=True, slots=True)
 class PersistenceSnapshot:
@@ -39,6 +41,9 @@ class PersistenceSnapshot:
     version: int = 0
     play_token_hash: str | None = None
     model_id: str | None = None
+    # Opening position for training/replay rows. None means the standard
+    # initial position; live play sessions leave it unset.
+    initial_fen: str | None = None
 
     @property
     def id(self) -> str:

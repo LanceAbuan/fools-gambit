@@ -402,6 +402,18 @@ def finalize_promotion(
     )
 
 
+@dataclass(frozen=True)
+class MatchGameRecord:
+    """One completed arena game, including moves for the public archive."""
+
+    result: str
+    candidate_color: str
+    termination: str
+    sans: tuple[str, ...]
+    opening_fen: str | None
+    game_index: int
+
+
 class Arena:
     """Runs a candidate-vs-champion match, both colors, sequential games.
 
@@ -418,10 +430,13 @@ class Arena:
         candidate_evaluator: Evaluator,
         champion_evaluator: Evaluator,
         config: ArenaConfig = _DEFAULT_ARENA_CONFIG,
+        *,
+        on_game: Callable[[MatchGameRecord], None] | None = None,
     ) -> None:
         self.candidate_evaluator = candidate_evaluator
         self.champion_evaluator = champion_evaluator
         self.config = config
+        self._on_game = on_game
         # Set by ``match`` while an SPRT early-stopped match is iterating.
         # Kept as instance state (rather than a new run() kwarg) so subclasses
         # and test doubles that override run(candidate, champion) keep working.
@@ -465,6 +480,7 @@ class Arena:
                 num_simulations=self.config.num_simulations,
                 search_backend=self.config.search_backend,
             )
+            record_sans: list[str] = []
             result, termination = play_match_game(
                 white_eval,
                 black_eval,
@@ -473,8 +489,25 @@ class Arena:
                 white_config=arena_search,
                 black_config=arena_search,
                 opening_fen=opening_fen,
+                record_sans=record_sans,
             )
-            return result, ("white" if candidate_is_white else "black"), termination
+            candidate_color = "white" if candidate_is_white else "black"
+            if self._on_game is not None:
+                try:
+                    self._on_game(
+                        MatchGameRecord(
+                            result=result,
+                            candidate_color=candidate_color,
+                            termination=termination,
+                            sans=tuple(record_sans),
+                            opening_fen=opening_fen,
+                            game_index=game_index,
+                        )
+                    )
+                except Exception:
+                    # Archiving is best-effort; it must never abort a gate.
+                    log.exception("[ARENA] game archive callback failed")
+            return result, candidate_color, termination
 
         if parallel == 1:
             for game_index in range(games):

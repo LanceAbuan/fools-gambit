@@ -71,6 +71,31 @@ export const archiveResponseSchema = z
   .object({ games: z.array(archiveEntrySchema) })
   .passthrough();
 
+export const replayMoveSchema = z
+  .object({
+    ply: z.number().int().nonnegative(),
+    san: z.string(),
+    uci: z.string(),
+    fen_after: z.string(),
+  })
+  .passthrough();
+
+export const gameReplaySchema = z
+  .object({
+    game_id: z.string().min(1),
+    kind: z.string(),
+    orientation: z.string().optional(),
+    opponent: z.string().optional(),
+    model_id: z.string().nullish(),
+    winner: z.string().nullish(),
+    result: z.string().nullish(),
+    termination: z.string().nullish(),
+    initial_fen: z.string().min(1),
+    pgn: z.string().nullish(),
+    moves: z.array(replayMoveSchema),
+  })
+  .passthrough();
+
 export const metricsSchema = z
   .object({
     elo: z.number().nullable().optional(),
@@ -115,5 +140,7 @@ export type NewGameResponse = z.infer<typeof newGameResponseSchema>;
 export type MoveRequest = z.infer<typeof moveRequestSchema>;
 export type ArchiveEntry = z.infer<typeof archiveEntrySchema>;
 export type ArchiveResponse = z.infer<typeof archiveResponseSchema>;
+export type ReplayMove = z.infer<typeof replayMoveSchema>;
+export type GameReplay = z.infer<typeof gameReplaySchema>;
 export type MetricsSnapshot = z.infer<typeof metricsSchema>;
 export type CheckpointsResponse = z.infer<typeof checkpointsSchema>;

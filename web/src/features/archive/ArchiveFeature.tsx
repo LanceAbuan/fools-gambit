@@ -3,6 +3,7 @@ import { Button, EmptyState, Skeleton, StatusPill } from '../../components/ui';
 import type { NormalizedArchiveEntry } from '../../lib/api';
 import { ArchiveResults } from './ArchiveResults';
 import { PgnDialog, type PgnTarget } from './PgnDialog';
+import { ReplayDialog } from './ReplayDialog';
 import { useArchive, type ArchiveKindFilter } from './useArchive';
 import '../watch/feature-base.css';
 import './archive.css';
@@ -11,6 +12,7 @@ const FILTERS: { id: ArchiveKindFilter; label: string }[] = [
   { id: 'all', label: 'All games' },
   { id: 'play', label: 'Play' },
   { id: 'selfplay', label: 'Self-play' },
+  { id: 'champion', label: 'Champion' },
   { id: 'arena', label: 'Arena' },
 ];
 
@@ -19,9 +21,13 @@ const LIMITS = [25, 50, 100, 200];
 export function ArchiveFeature() {
   const archive = useArchive();
   const [target, setTarget] = useState<PgnTarget | null>(null);
+  const [replayId, setReplayId] = useState<string | null>(null);
 
   const openPgn = (entry: NormalizedArchiveEntry) => {
     setTarget({ gameId: entry.game_id, token: null });
+  };
+  const openReplay = (entry: NormalizedArchiveEntry) => {
+    setReplayId(entry.game_id);
   };
 
   return (
@@ -41,8 +47,8 @@ export function ArchiveFeature() {
           </StatusPill>
         </div>
         <p className="page__lede">
-          Every recorded game, self-play shard, and arena result. Metadata is public;
-          PGN export stays capability-protected.
+          Every recorded game, self-play shard, and arena result. Training games are
+          publicly replayable; player PGN export stays capability-protected.
         </p>
       </header>
 
@@ -100,10 +106,11 @@ export function ArchiveFeature() {
       ) : null}
 
       {archive.status === 'ready' && archive.rows.length > 0 ? (
-        <ArchiveResults rows={archive.rows} onOpenPgn={openPgn} />
+        <ArchiveResults rows={archive.rows} onOpenPgn={openPgn} onReplay={openReplay} />
       ) : null}
 
       <PgnDialog target={target} onOpenChange={(open) => !open && setTarget(null)} />
+      <ReplayDialog gameId={replayId} onOpenChange={(open) => !open && setReplayId(null)} />
     </div>
   );
 }

@@ -19,6 +19,18 @@ def list_games(kind: str | None = None, limit: int = 50) -> dict:
     return {"games": db.list_games(kind, capped)}
 
 
+@router.get("/games/{gid}/replay")
+def game_replay(gid: str) -> dict:
+    """Public read-only replay for training/self-play/champion games.
+
+    Player games remain capability-protected and are not exposed here.
+    """
+    replay = db.public_game_replay(gid)
+    if replay is None:
+        raise HTTPException(status_code=404, detail=f"game {gid} not found")
+    return replay
+
+
 @router.get("/games/{gid}/pgn")
 async def game_pgn(gid: str, request: Request) -> PlainTextResponse:
     """Private PGN export: the game capability is required.

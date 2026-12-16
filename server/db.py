@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import config
-from .persistence import PersistenceSnapshot
+from .persistence import DEFAULT_INITIAL_FEN, PersistenceSnapshot
 
 
 class _SnapshotSource(Protocol):
@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS games (
   reason TEXT,
   pgn TEXT,
   play_token_hash TEXT,
-  model_id TEXT
+  model_id TEXT,
+  initial_fen TEXT NOT NULL DEFAULT 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 );
 CREATE TABLE IF NOT EXISTS moves (
   game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
@@ -163,8 +164,8 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
     conn.execute(
         "INSERT INTO games"
         " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-        " status, winner, reason, pgn, play_token_hash, model_id)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " status, winner, reason, pgn, play_token_hash, model_id, initial_fen)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT DO UPDATE SET"
         " kind = excluded.kind,"
         " created_at = excluded.created_at,"
@@ -177,7 +178,8 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
         " reason = excluded.reason,"
         " pgn = excluded.pgn,"
         " play_token_hash = excluded.play_token_hash,"
-        " model_id = excluded.model_id",
+        " model_id = excluded.model_id,"
+        " initial_fen = excluded.initial_fen",
         (
             snap.game_id,
             snap.kind,
@@ -192,6 +194,7 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
             snap.pgn,
             snap.play_token_hash,
             snap.model_id,
+            snap.initial_fen or DEFAULT_INITIAL_FEN,
         ),
     )
 
@@ -272,6 +275,36 @@ def persist_snapshot(snapshot: PersistenceSnapshot | _SnapshotSource) -> bool:
     return persist_session(snapshot)
 
 
+def persist_snapshot_to(path: str | Path, snapshot: PersistenceSnapshot) -> None:
+    """Write one immutable snapshot to an explicit DB path.
+
+    Training uses this for archived self-play/champion games so the write
+    lands beside the run's data even when the web process has already opened
+    the default database. The write is idempotent (upsert + move-suffix
+    reconciliation) and does not participate in the web process's in-memory
+    stale-version map.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(_SCHEMA)
+        _ensure_game_columns(conn)
+        _upsert_game(conn, snapshot)
+        _sync_moves(conn, snapshot.game_id, snapshot.moves)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def list_games(kind: str | None, limit: int) -> list[dict[str, Any]]:
     def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         # `game_id` is an additive alias of the pinned §14.0 `id` field so the
@@ -304,6 +337,62 @@ def moves_for(gid: str) -> tuple[list[str], str] | None:
             "SELECT san FROM moves WHERE game_id = ? ORDER BY ply", (gid,)
         ).fetchall()
         return [row["san"] for row in rows], game["orientation"]
+
+    return tx(_op)
+
+
+def public_game_replay(gid: str) -> dict[str, Any] | None:
+    """Public replay payload for training games, or None for private/unknown ids.
+
+    Player games stay capability-protected; only curated public training kinds
+    are exposed through this read-only archive path.
+    """
+
+    def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        game = conn.execute(
+            "SELECT id, kind, created_at, updated_at, orientation, opponent,"
+            " status, winner, reason, pgn, model_id, initial_fen"
+            " FROM games WHERE id = ?",
+            (gid,),
+        ).fetchone()
+        if game is None or str(game["kind"]) not in ("selfplay", "champion"):
+            return None
+        moves = [
+            {
+                "ply": int(row["ply"]),
+                "san": str(row["san"]),
+                "uci": str(row["uci"]),
+                "fen_after": str(row["fen_after"]),
+            }
+            for row in conn.execute(
+                "SELECT ply, san, uci, fen_after FROM moves"
+                " WHERE game_id = ? ORDER BY ply",
+                (gid,),
+            )
+        ]
+        winner = game["winner"]
+        result = (
+            "1-0" if winner == "white"
+            else "0-1" if winner == "black"
+            else "1/2-1/2" if winner == "draw"
+            else None
+        )
+        return {
+            "game_id": str(game["id"]),
+            "kind": str(game["kind"]),
+            "created_at": str(game["created_at"]),
+            "updated_at": str(game["updated_at"]),
+            "orientation": str(game["orientation"]),
+            "opponent": str(game["opponent"]),
+            "model_id": game["model_id"],
+            "status": str(game["status"]),
+            "winner": winner,
+            "result": result,
+            "termination": game["reason"],
+            "initial_fen": str(game["initial_fen"] or DEFAULT_INITIAL_FEN),
+            "pgn": game["pgn"],
+            "moves": moves,
+        }
 
     return tx(_op)
 
@@ -341,6 +430,34 @@ CREATE TABLE {name} (
 _ARENA_RATING_COLUMNS = ("elo", "glicko_r", "glicko_rd")
 
 
+def _add_game_column(conn: sqlite3.Connection, name: str, definition: str) -> None:
+    """Add one games column, tolerating a concurrent migrator winning the race."""
+    try:
+        conn.execute(f"ALTER TABLE games ADD COLUMN {definition}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+        return
+    log.info("db migration: games.%s column added", name)
+
+
+def _ensure_game_columns(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the original games table (race-safe)."""
+    columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(games)")}
+    if "strength" not in columns:
+        _add_game_column(conn, "strength", "strength TEXT NOT NULL DEFAULT 'curious'")
+    if "play_token_hash" not in columns:
+        _add_game_column(conn, "play_token_hash", "play_token_hash TEXT")
+    if "model_id" not in columns:
+        _add_game_column(conn, "model_id", "model_id TEXT")
+    if "initial_fen" not in columns:
+        _add_game_column(
+            conn,
+            "initial_fen",
+            f"initial_fen TEXT NOT NULL DEFAULT '{DEFAULT_INITIAL_FEN}'",
+        )
+
+
 def migrate() -> None:
     """Apply schema migrations to a pre-existing database (idempotent).
 
@@ -358,16 +475,7 @@ def migrate() -> None:
     """
 
     def _op(conn: sqlite3.Connection) -> None:
-        columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(games)")}
-        if "strength" not in columns:
-            conn.execute("ALTER TABLE games ADD COLUMN strength TEXT NOT NULL DEFAULT 'curious'")
-            log.info("db migration: games.strength column added (existing rows -> 'curious')")
-        if "play_token_hash" not in columns:
-            conn.execute("ALTER TABLE games ADD COLUMN play_token_hash TEXT")
-            log.info("db migration: games.play_token_hash column added")
-        if "model_id" not in columns:
-            conn.execute("ALTER TABLE games ADD COLUMN model_id TEXT")
-            log.info("db migration: games.model_id column added")
+        _ensure_game_columns(conn)
         # SRV-001: legacy active games predate capability tokens. Give each a
         # random, unrecoverable hash so the old NULL-means-open bypass is
         # closed. The owner recovers access via the admin-authenticated
