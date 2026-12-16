@@ -138,7 +138,8 @@ test('offline backend offers a clearly labelled local demo', async ({ page }) =>
   await expect(page.locator('.board-square').first()).toHaveAccessibleName(/^h1,/);
   await page.getByRole('button', { name: /^e7, black pawn/ }).click();
   await page.getByRole('button', { name: /^e5, empty/ }).click();
-  await expect(page.getByText('2 ply')).toBeVisible();
+  // Wait for the local Fool's reply (3 plies), not the transient 2-ply state.
+  await expect(page.getByText('3 ply')).toBeVisible();
 });
 
 test('promotion requires an explicit piece choice', async ({ page }) => {

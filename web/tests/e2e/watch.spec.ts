@@ -133,6 +133,9 @@ test('training renders REST metrics, checkpoints, arena, and journal', async ({ 
   await expect(page.getByTitle('ckpt-000002-0004.pt')).toBeVisible();
   await expect(page.getByText('2W 1D 1L')).toBeVisible();
   await expect(page.getByText('dedupe-marker')).toHaveCount(2);
+  await expect(
+    page.getByRole('table', { name: 'Checkpoint Elo observations data' }),
+  ).toBeAttached();
 });
 
 test('archive replays public champion games', async ({ page }) => {
