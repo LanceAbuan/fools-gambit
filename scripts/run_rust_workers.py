@@ -34,15 +34,19 @@ POLL_SECONDS = 5.0
 
 
 def run_uses_python_backend(run_json: pathlib.Path) -> bool:
-    """True when this run's metadata says the Rust worker fleet is not used."""
+    """True unless run metadata explicitly selects the rust_workers backend."""
     if not run_json.is_file():
-        return False
+        return True
     try:
         data = json.loads(run_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return True  # unreadable metadata is fail-closed for manual launches
-    profile = data.get("effective_profile") or {}
-    return str(profile.get("selfplay_backend") or "") == "python"
+    if not isinstance(data, dict):
+        return True
+    profile = data.get("effective_profile")
+    if not isinstance(profile, dict):
+        return True
+    return str(profile.get("selfplay_backend") or "") != "rust_workers"
 
 
 def parse_args() -> argparse.Namespace:
@@ -120,7 +124,9 @@ def main() -> int:
     run_json = pathlib.Path(args.models_dir).resolve().parent / "run.json"
     if run_uses_python_backend(run_json):
         print(
-            f"{run_json} selects the python self-play backend; the Rust fleet is not used",
+            f"{run_json} does not select the rust_workers backend "
+            "(missing/mismatched effective_profile.selfplay_backend); "
+            "the Rust fleet is not used",
             file=sys.stderr,
         )
         return 1

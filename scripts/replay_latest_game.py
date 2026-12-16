@@ -30,15 +30,19 @@ def list_games(processed: Path) -> list[Path]:
 
 
 def run_uses_python_backend(run_json: Path) -> bool:
-    """True when this run's metadata says the Rust spool feeder is not used."""
+    """True unless run metadata explicitly selects the rust_workers backend."""
     if not run_json.is_file():
-        return False
+        return True
     try:
         data = json.loads(run_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return True  # unreadable metadata is fail-closed for manual launches
-    profile = data.get("effective_profile") or {}
-    return str(profile.get("selfplay_backend") or "") == "python"
+    if not isinstance(data, dict):
+        return True
+    profile = data.get("effective_profile")
+    if not isinstance(profile, dict):
+        return True
+    return str(profile.get("selfplay_backend") or "") != "rust_workers"
 
 
 def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) -> int:
@@ -94,7 +98,9 @@ def main() -> int:
     run_json = processed.resolve().parent.parent.parent / "run.json"
     if run_uses_python_backend(run_json):
         print(
-            f"{run_json} selects the python self-play backend; the Rust feeder is not used",
+            f"{run_json} does not select the rust_workers backend "
+            "(missing/mismatched effective_profile.selfplay_backend); "
+            "the Rust feeder is not used",
             file=sys.stderr,
         )
         return 1

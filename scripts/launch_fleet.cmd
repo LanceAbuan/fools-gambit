@@ -42,9 +42,9 @@ if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
 set "RUN_ROOT=%ROOT%\runs\scratch\%FSG_RUN_ID%"
 REM The Rust fleet only serves the rust_workers backend. Refuse to start
 REM against a Python self-play run (the current night-v2 tuning).
-"%PYTHON%" -c "import json,sys; from pathlib import Path; p=Path(sys.argv[1]); data=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {}; profile=data.get('effective_profile') or {}; sys.exit(1 if str(profile.get('selfplay_backend') or '') == 'python' else 0)" "%RUN_ROOT%\run.json"
+"%PYTHON%" -c "import json,sys; from pathlib import Path; p=Path(sys.argv[1]); raw=p.read_text(encoding='utf-8') if p.is_file() else ''; data=json.loads(raw) if raw else {}; profile=data.get('effective_profile') if isinstance(data,dict) else None; backend=profile.get('selfplay_backend') if isinstance(profile,dict) else None; sys.exit(0 if backend == 'rust_workers' else 1)" "%RUN_ROOT%\run.json"
 if errorlevel 1 (
-    echo [fleet] ERROR: run "%FSG_RUN_ID%" uses the python self-play backend or has unreadable run.json; the Rust fleet is not used.
+    echo [fleet] ERROR: run "%FSG_RUN_ID%" is not a rust_workers run (python self-play backend or missing/unreadable run.json metadata); the Rust fleet is not used.
     popd
     exit /b 1
 )

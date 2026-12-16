@@ -100,10 +100,10 @@ impl SelfPlayParams {
         if self.pcr_fast_sims > 0 {
             return self.pcr_fast_sims.max(1);
         }
-        let fraction = if self.pcr_fast_fraction.is_finite() && self.pcr_fast_fraction > 0.0 {
+        let fraction = if self.pcr_fast_fraction.is_finite() && self.pcr_fast_fraction >= 0.0 {
             self.pcr_fast_fraction
         } else {
-            0.25
+            0.0
         };
         let derived = (self.num_simulations as f64 * fraction).round_ties_even() as u32;
         derived.max(self.pcr_fast_min.max(1))
@@ -800,6 +800,12 @@ mod tests {
             ..SelfPlayParams::default()
         };
         assert_eq!(explicit.fast_sims(), 100);
+        let zero_fraction = SelfPlayParams {
+            num_simulations: 600,
+            pcr_fast_fraction: 0.0,
+            ..SelfPlayParams::default()
+        };
+        assert_eq!(zero_fraction.fast_sims(), 2, "zero fraction uses fast_min");
     }
 
     #[test]

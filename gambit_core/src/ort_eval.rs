@@ -166,11 +166,6 @@ impl OrtModel {
         // init + environment are shared per process (see `shared_environment`);
         // each load builds its own session on top.
         let environment = shared_environment()?;
-        let builder = Session::builder(&environment).map_err(|e| ort_err("builder", e))?;
-        let (builder, used_cuda) = configure_execution_providers(builder, prefer_cuda)?;
-        let builder = builder
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| ort_err("optimization level", e))?;
         // WP7 (measured guidance for small models under concurrency): one
         // compute thread per SESSION; parallelism belongs to the worker
         // processes (one per physical core). ORT's default spawns a pool per
@@ -179,21 +174,42 @@ impl OrtModel {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
-        let builder = builder
-            .with_intra_threads(intra_threads)
-            .map_err(|e| ort_err("intra threads", e))?;
-        let builder = builder
-            .with_config_entry("session.intra_op.allow_spinning", "0")
-            .map_err(|e| ort_err("spinning config", e))?;
-        let mut builder = builder;
-        let session = builder
-            .commit_from_file(model_path)
-            .map_err(|e| ort_err(format!("commit {}", model_path.display()).as_str(), e))?;
-        Ok(OrtModel {
-            _environment: environment,
-            session,
-            used_cuda,
-        })
+        let mut try_cuda = prefer_cuda;
+        loop {
+            let builder = Session::builder(&environment).map_err(|e| ort_err("builder", e))?;
+            let (builder, used_cuda) = configure_execution_providers(builder, try_cuda)?;
+            let builder = builder
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| ort_err("optimization level", e))?;
+            let builder = builder
+                .with_intra_threads(intra_threads)
+                .map_err(|e| ort_err("intra threads", e))?;
+            let builder = builder
+                .with_config_entry("session.intra_op.allow_spinning", "0")
+                .map_err(|e| ort_err("spinning config", e))?;
+            let mut builder = builder;
+            match builder.commit_from_file(model_path) {
+                Ok(session) => {
+                    return Ok(OrtModel {
+                        _environment: environment,
+                        session,
+                        used_cuda,
+                    });
+                }
+                Err(error) if used_cuda => {
+                    eprintln!(
+                        "[ort_eval] CUDA session creation failed ({error}); retrying with the CPU EP"
+                    );
+                    try_cuda = false;
+                }
+                Err(error) => {
+                    return Err(ort_err(
+                        format!("commit {}", model_path.display()).as_str(),
+                        error,
+                    ));
+                }
+            }
+        }
     }
 
     /// True when the session runs on the CUDA execution provider.
@@ -235,10 +251,16 @@ impl OrtModel {
             .session
             .run(ort::inputs![INPUT_NAME => input])
             .map_err(|e| ort_err("run", e))?;
-        let (policy_shape, policy) = outputs[POLICY_NAME]
+        let policy_output = outputs.get(POLICY_NAME).ok_or_else(|| {
+            ort_err("policy output", format!("missing output {POLICY_NAME}"))
+        })?;
+        let (policy_shape, policy) = policy_output
             .try_extract_tensor::<f32>()
             .map_err(|e| ort_err("policy output", e))?;
-        let (value_shape, value) = outputs[VALUE_NAME]
+        let value_output = outputs.get(VALUE_NAME).ok_or_else(|| {
+            ort_err("value output", format!("missing output {VALUE_NAME}"))
+        })?;
+        let (value_shape, value) = value_output
             .try_extract_tensor::<f32>()
             .map_err(|e| ort_err("value output", e))?;
         // Shape is part of the model contract: a correctly sized but

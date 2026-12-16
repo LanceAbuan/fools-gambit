@@ -87,11 +87,19 @@ def test_fleet_and_feeder_refuse_python_selfplay_runs() -> None:
 
 def test_watchdog_scopes_processes_mutex_feeders_and_log_rotation() -> None:
     text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
-    assert "ExecutablePath.StartsWith($Root" in text
-    assert "Global\\FoolsGambitWatchdog" in text
+    assert "ExecutablePath.StartsWith($rootPrefix" in text
+    assert "Global\\FoolsGambitWatchdog-" in text
+    assert "SHA256" in text
     assert "watchdog.feeder.json" in text
     assert "backoffSeconds" in text
+    assert "alive_observations" in text
     assert "Move-Item -LiteralPath $tmpLog -Destination $Log -Force" in text
+
+
+def test_backup_respects_explicit_runid_and_logs_off_return_stream() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "$PSBoundParameters.ContainsKey('RunId')" in text
+    assert "Write-Output $line" not in text
 
 
 def test_night_launcher_defaults_within_validated_parallel_cap() -> None:
