@@ -92,17 +92,19 @@ def throttle_frames(
 async def _loop(interval: float) -> None:
     """Push a metrics snapshot every ``interval`` seconds while ``train`` has subscribers."""
     while True:
-        await asyncio.sleep(interval)
-        if hub.subscriber_count("train") == 0:
-            continue  # idle: no file read, no broadcast
         try:
+            await asyncio.sleep(interval)
+            if hub.subscriber_count("train") == 0:
+                continue  # idle: no file read, no broadcast
             # File reads (metrics file + ledger replay + journal tail window)
             # stay off the event loop — see server.ws subscribe path.
             payload: dict[str, Any] = await asyncio.to_thread(metrics_snapshot)
+            await hub.send("train", "metrics", payload)
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            log.exception("metrics snapshot failed; skipping push")
+            log.exception("metrics feed tick failed; retrying")
             continue
-        await hub.send("train", "metrics", payload)
 
 
 async def flush_journal(interval: float | None = None) -> None:
@@ -129,12 +131,19 @@ async def _journal_loop() -> None:
     advances every tick, including idle ones; the lock makes that advance
     atomic with train subscribe's flush/backlog/registration handoff.
     """
-    journal.reset_cursor()
+    async with train_feed_lock():
+        journal.reset_cursor()
     while True:
-        interval = JOURNAL_INTERVAL_SECONDS  # re-read each tick (tests tighten it mid-flight)
-        await asyncio.sleep(interval)
-        async with train_feed_lock():
-            await flush_journal(interval)
+        try:
+            interval = JOURNAL_INTERVAL_SECONDS  # re-read each tick (tests tighten it mid-flight)
+            await asyncio.sleep(interval)
+            async with train_feed_lock():
+                await flush_journal(interval)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("journal feed tick failed; retrying")
+            continue
 
 
 def start() -> None:
@@ -155,9 +164,14 @@ async def stop() -> None:
     _task = None
     _journal_task = None
     for task in tasks:
+        if task is not None:
+            task.cancel()
+    for task in tasks:
         if task is None:
             continue
-        task.cancel()
         with suppress(asyncio.CancelledError):
-            await task
+            try:
+                await task
+            except Exception:
+                log.warning("telemetry task stop failed", exc_info=True)
     log.info("telemetry + journal feeds stopped")

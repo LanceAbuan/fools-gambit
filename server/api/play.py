@@ -12,7 +12,12 @@ from .. import db, engine
 from ..clientip import resolve_client_ip
 from ..engine import Session
 from ..ws import hub, lobby_state
-from .auth import cookie_secure, require_play_token, require_rotation_auth
+from .auth import (
+    admin_token_valid,
+    cookie_secure,
+    require_play_token,
+    require_rotation_auth,
+)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -43,6 +48,25 @@ async def _load(gid: str) -> Session:
         return await engine.aget_session(gid)
     except engine.NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+def _request_token(gid: str, request: Request) -> str | None:
+    return request.headers.get("x-play-token") or request.cookies.get(
+        f"fsg_play_{gid}"
+    )
+
+
+async def _load_authorized(gid: str, request: Request) -> Session:
+    token = _request_token(gid, request)
+    try:
+        await asyncio.to_thread(engine.authorize_play_game_sync, gid, token)
+    except engine.NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except engine.Forbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    session = await _load(gid)
+    require_play_token(session, request)
+    return session
 
 
 def _ensure_current(session: Session) -> None:
@@ -134,7 +158,7 @@ async def new_game(body: NewGameIn, response: Response, request: Request) -> dic
 @router.get("/play/{gid}")
 async def game_state(gid: str, request: Request) -> dict:
     """Private game state: the capability cookie/header is required."""
-    session = await _load(gid)
+    session = await _load_authorized(gid, request)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -154,7 +178,10 @@ async def rotate_token(
     Legacy games have no owner credential, so the admin path is their recovery
     route. The raw token is returned once and only its hash is persisted.
     """
-    session = await _load(gid)
+    if admin_token_valid(x_admin_token):
+        session = await _load(gid)
+    else:
+        session = await _load_authorized(gid, request)
     require_rotation_auth(session, request, x_admin_token)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -176,7 +203,7 @@ async def rotate_token(
 
 @router.post("/play/{gid}/move")
 async def move(gid: str, body: MoveIn, request: Request) -> dict:
-    session = await _load(gid)
+    session = await _load_authorized(gid, request)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -209,7 +236,7 @@ async def move(gid: str, body: MoveIn, request: Request) -> dict:
 
 @router.post("/play/{gid}/undo")
 async def undo(gid: str, request: Request) -> dict:
-    session = await _load(gid)
+    session = await _load_authorized(gid, request)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)
@@ -232,7 +259,7 @@ async def undo(gid: str, request: Request) -> dict:
 
 @router.post("/play/{gid}/resign")
 async def resign(gid: str, request: Request) -> dict:
-    session = await _load(gid)
+    session = await _load_authorized(gid, request)
     require_play_token(session, request)
     async with session.mutation_lock:
         _ensure_current(session)

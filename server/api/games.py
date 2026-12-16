@@ -1,6 +1,8 @@
 """Games archive: listing + PGN export — §14.0 pinned contract."""
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
@@ -39,6 +41,13 @@ async def game_pgn(gid: str, request: Request) -> PlainTextResponse:
     is not. Unknown/corrupt games 404 rather than exposing a replay without an
     authenticated session.
     """
+    token = request.headers.get("x-play-token") or request.cookies.get(f"fsg_play_{gid}")
+    try:
+        await asyncio.to_thread(engine.authorize_play_game_sync, gid, token)
+    except engine.NotFound:
+        raise HTTPException(status_code=404, detail=f"game {gid} not found") from None
+    except engine.Forbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     try:
         session = await engine.aget_session(gid)
     except engine.NotFound:

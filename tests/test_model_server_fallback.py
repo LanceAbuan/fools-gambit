@@ -135,6 +135,27 @@ def test_broken_manifest_without_legacy_is_negatively_cached(monkeypatch):
     assert loads.count(legacy.model_id) == 1
 
 
+def test_transient_manifest_failure_is_not_negatively_cached(monkeypatch):
+    manifest = _ref("c" * 64, "manifest", "transient-manifest")
+    attempts = {"n": 0}
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OSError("temporary read failure")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [])
+
+    server = model_server.ModelServer()
+    assert server.current() is None
+    served = server.current()
+    assert served is not None and served.tag == "transient-manifest"
+    assert attempts["n"] == 2
+
+
 def test_broken_manifest_fallback_refreshes_on_newer_legacy(monkeypatch):
     broken = _ref("a" * 64, "manifest", "broken-manifest")
     old_legacy = _ref("legacy:scratch:old:111", "legacy", "legacy-old")
