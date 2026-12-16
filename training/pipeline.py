@@ -1997,6 +1997,10 @@ def run_training(
                         confirm_wins=confirm_match.wins if confirm_match is not None else 0,
                         confirm_draws=confirm_match.draws if confirm_match is not None else 0,
                         confirm_losses=confirm_match.losses if confirm_match is not None else 0,
+                        openings=list(match.openings),
+                        confirm_openings=(
+                            list(confirm_match.openings) if confirm_match is not None else []
+                        ),
                     )
                 )
                 if promote:

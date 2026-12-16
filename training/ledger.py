@@ -94,6 +94,10 @@ class LedgerEntry:
     confirm_wins: int = 0
     confirm_draws: int = 0
     confirm_losses: int = 0
+    # Durable gate provenance: the opening FENs actually played (screen and
+    # confirmation) so replays do not depend on the rotating training journal.
+    openings: list[str] = field(default_factory=list)
+    confirm_openings: list[str] = field(default_factory=list)
     ts: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, object]:
