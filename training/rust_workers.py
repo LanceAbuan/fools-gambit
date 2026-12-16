@@ -672,6 +672,7 @@ def collect_from_spool(
     poll_s: float = 1.0,
     min_weight_version: int | None = None,
     on_poll: Callable[[], None] | None = None,
+    on_claim: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Claim up to ``want`` finished games from the spool, NEWEST FIRST.
 
@@ -753,6 +754,11 @@ def collect_from_spool(
                 continue
             record[CLAIM_KEY] = path.name
             games.append(record)
+            if on_claim is not None:
+                try:
+                    on_claim()
+                except Exception:  # progress hooks are best-effort
+                    log.debug("spool claim progress hook failed", exc_info=True)
             progressed = True
         if not progressed and len(games) < want:
             # Stale/misnamed files can remain in the inbox. Do not spin on

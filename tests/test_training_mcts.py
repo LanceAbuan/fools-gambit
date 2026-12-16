@@ -692,6 +692,19 @@ class TestRustBackendWrapper:
             assert rust.visited_root == py.visited_root, fen
             assert rust.root_value == pytest.approx(py.root_value, abs=0.05), fen
 
+    def test_history_dependent_v1_evaluator_reroutes_to_python(self):
+        from training.model import MODEL_TINY, GambitNet
+        from training.selfplay import BatchNNEvaluator
+
+        evaluator = BatchNNEvaluator(GambitNet(MODEL_TINY))
+        assert getattr(evaluator, "requires_move_stack", False) is True
+        assert isinstance(
+            build_search(evaluator, SearchConfig(search_backend="rust")),
+            MCTSSearch,
+        )
+        with pytest.raises(ValueError, match="history-dependent"):
+            RustMCTSSearch(evaluator, SearchConfig(search_backend="rust"))
+
     def test_wrapper_noise_is_seeded_and_deterministic(self):
         board = chess.Board()
         one = RustMCTSSearch(

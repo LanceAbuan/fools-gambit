@@ -11,12 +11,12 @@ One callback fires per expansion wave with the wave leaves batched - the
 mirror of how ``BatchNNEvaluator`` aggregates. ``batch_size=1`` (the default)
 reduces to python-sequential semantics exactly, which is the C6 parity mode.
 
-Known deviation (documented, WP-H closes it): leaf positions cross the bridge
-as FENs, so a reconstructed leaf board has NO move stack. Encoder v1 is
-unaffected (``encode_batch`` never reads the stack). Encoder v2 leaf rows see
-zeroed history planes. The ROOT evaluation uses the fully replayed board with
-its stack intact, so root rows are bit-identical to the python path for both
-encoders. Keep ``search_backend="python"`` for v2 profiles until WP-H.
+Known limitation: leaf positions cross the bridge as FENs, so a reconstructed
+leaf board has NO move stack. Both the v1 encoder (previous-board planes) and
+the v2 encoder (deep history/repetition planes) read the stack, so Rust search
+would zero those planes for leaves. ``build_search`` reroutes history-dependent
+v1 evaluators to the python search (and rejects v2); this bridge remains for
+history-free evaluator implementations and raw parity tests.
 """
 
 from __future__ import annotations
@@ -120,6 +120,12 @@ class RustMCTSSearch:
             raise ValueError(
                 "search_backend='rust' does not support the 104-plane v2 encoder "
                 "yet: leaf positions cross the bridge as FENs without move history"
+            )
+        if getattr(evaluator, "requires_move_stack", False):
+            raise ValueError(
+                "search_backend='rust' cannot evaluate a history-dependent v1 "
+                "encoder: leaf positions cross the bridge as bare FENs without "
+                "the move stack needed for previous-board planes; use python search"
             )
         self.evaluator = evaluator
         self.config = config

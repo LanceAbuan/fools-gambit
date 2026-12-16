@@ -469,6 +469,53 @@ class TestSignatureAdditiveModelKeys:
             validate_profile_signature(saved, current)  # must not raise
         assert "games_per_iteration" in caplog.text
 
+    def test_regime_search_knob_change_refuses(self):
+        from training.resume import validate_profile_signature
+
+        saved, current = self._signatures(with_head=True)
+        saved, current = dict(saved), dict(current)
+        saved["search_kind"] = "puct"
+        current["search_kind"] = "gumbel"
+        with pytest.raises(ValueError, match="search_kind"):
+            validate_profile_signature(saved, current)
+
+    def test_pre_round3_state_warns_on_nondefault_regime_knobs(self, caplog):
+        from training.resume import validate_profile_signature
+
+        saved, current = self._signatures(with_head=True)
+        saved, current = dict(saved), dict(current)
+        for key in (
+            "search_kind",
+            "gumbel_candidates",
+            "playout_randomization",
+            "playout_cap_full_prob",
+            "playout_cap_fast_fraction",
+            "playout_cap_start_ply",
+        ):
+            saved.pop(key, None)
+        current["search_kind"] = "gumbel"
+        current["gumbel_candidates"] = 8
+        with caplog.at_level("WARNING"):
+            validate_profile_signature(saved, current)
+        assert "search_kind" in caplog.text
+        assert "gumbel_candidates" in caplog.text
+
+    def test_pre_round3_state_resumes_on_legacy_defaults(self):
+        from training.resume import validate_profile_signature
+
+        saved, current = self._signatures(with_head=True)
+        saved = dict(saved)
+        for key in (
+            "search_kind",
+            "gumbel_candidates",
+            "playout_randomization",
+            "playout_cap_full_prob",
+            "playout_cap_fast_fraction",
+            "playout_cap_start_ply",
+        ):
+            saved.pop(key, None)
+        validate_profile_signature(saved, current)
+
     def test_batch_size_change_still_refuses(self):
         from training.resume import validate_profile_signature
 

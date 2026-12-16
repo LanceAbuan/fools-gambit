@@ -215,6 +215,17 @@ def validate_profile_signature(
     faster worker fleet) must not require a cold start. A change warns.
     """
     strict_keys = ("regime", "model", "batch_size")
+    # Search/playout semantics: strict when the saved signature recorded them;
+    # pre-round-3 states without the keys stay resumable but warn if the run
+    # would move off the legacy defaults.
+    strict_if_present_keys = (
+        "search_kind",
+        "gumbel_candidates",
+        "playout_randomization",
+        "playout_cap_full_prob",
+        "playout_cap_fast_fraction",
+        "playout_cap_start_ply",
+    )
     for key in strict_keys:
         saved_value, current_value = saved.get(key), current.get(key)
         # The model config compares additively (WP-C): keys the saved dict
@@ -231,7 +242,33 @@ def validate_profile_signature(
                 f"cannot resume run: profile '{key}' changed "
                 f"({saved_value!r} -> {current_value!r})"
             )
-    drifted = [key for key in saved if key not in strict_keys and saved.get(key) != current.get(key)]
+    for key in strict_if_present_keys:
+        if key not in saved:
+            continue
+        if saved.get(key) != current.get(key):
+            raise ValueError(
+                f"cannot resume run: profile '{key}' changed "
+                f"({saved.get(key)!r} -> {current.get(key)!r})"
+            )
+    excluded = set(strict_keys) | set(strict_if_present_keys)
+    drifted = [
+        key
+        for key in saved
+        if key not in excluded and saved.get(key) != current.get(key)
+    ]
+    # Pre-round-3 states lack the regime search/playout keys entirely; warn
+    # when resuming them onto non-default semantics (the old value is implied).
+    legacy_defaults = {
+        "search_kind": "puct",
+        "gumbel_candidates": 16,
+        "playout_randomization": False,
+        "playout_cap_full_prob": 0.25,
+        "playout_cap_fast_fraction": 0.25,
+        "playout_cap_start_ply": 10,
+    }
+    for key, default in legacy_defaults.items():
+        if key not in saved and current.get(key) != default:
+            drifted.append(key)
     if drifted:
         log.warning("[RESUME] profile drift on non-strict keys: %s", ", ".join(sorted(drifted)))
 

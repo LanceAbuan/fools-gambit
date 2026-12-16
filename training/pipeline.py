@@ -629,6 +629,41 @@ def _journal_has_gate_event(
     return False
 
 
+def _journal_max_game_slot(journal: TrainingJournal, run_id: str) -> int:
+    """Highest journal game slot already emitted for ``run_id`` (-1 when none).
+
+    Scans the active journal and its rotated backups line-by-line so resume can
+    advance the slot cursor past slots that were streamed before a crash but
+    never persisted in run state.
+    """
+    if not run_id:
+        return -1
+    paths = [journal.path]
+    paths.extend(
+        journal.path.with_name(f"{journal.path.name}.{index}")
+        for index in range(1, max(int(journal.backup_count), 0) + 1)
+    )
+    best = -1
+    for path in paths:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if '"game"' not in line or run_id not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict) or event.get("run_id") != run_id:
+                        continue
+                    game = event.get("game")
+                    if isinstance(game, int) and not isinstance(game, bool) and game > best:
+                        best = game
+        except OSError:
+            continue
+    return best
+
+
 def _load_champion(
     checkpoint_path: Path, device: torch.device
 ) -> tuple[GambitNet, str, float] | None:
@@ -649,6 +684,12 @@ def _load_champion(
             model = GambitNet(config).to(device)
             model.load_state_dict(data["model_state"])
         model.eval()
+        raw_tag = data.get("tag")
+        tag = raw_tag if isinstance(raw_tag, str) and raw_tag else checkpoint_path.stem
+        raw_elo = data.get("elo", 800.0)
+        elo = 800.0 if raw_elo is None else float(raw_elo)
+        if not math.isfinite(elo):
+            raise ValueError(f"non-finite champion elo {elo!r}")
     except Exception:
         log.warning(
             "[CHAMPION] could not load %s; treating as no champion",
@@ -657,7 +698,7 @@ def _load_champion(
         )
         return None
     log.info("[CHAMPION] loaded %s (value_head=%s)", checkpoint_path.name, config.value_head)
-    return model, str(data.get("tag", "unknown")), float(data.get("elo", 800.0))
+    return model, tag, elo
 
 
 def _champion_snapshot(
@@ -714,6 +755,9 @@ def _load_champion_pointer(champion_file: Path) -> tuple[Path, float, dict[str, 
         elo = 800.0 if raw_elo is None else float(raw_elo)
     except (TypeError, ValueError):
         log.warning("[CHAMPION] pointer %s has invalid elo; ignoring", champion_file)
+        return None
+    if not math.isfinite(elo):
+        log.warning("[CHAMPION] pointer %s has non-finite elo; ignoring", champion_file)
         return None
     glicko = data.get("glicko")
     return path, elo, glicko if isinstance(glicko, dict) else None
@@ -1126,10 +1170,20 @@ def run_training(
     elif pointer is not None:
         loaded = _load_champion(pointer[0], device)
         if loaded is not None:
-            # The tag comes FROM the loaded checkpoint object (not the stale
-            # pointer's tag field), so (tag, path) is one consistent pair.
-            champion_model, champion_tag, champion_elo = loaded[0], loaded[1], pointer[1]
+            # FB-2: the pointer's checkpoint filename is the canonical tag. A
+            # legacy/copied checkpoint may embed a stale or missing tag, which
+            # would wedge the next gate's _save_champion() integrity check.
+            champion_model = loaded[0]
+            champion_tag = pointer[0].stem
+            champion_elo = pointer[1]
             champion_ckpt_path = pointer[0]
+            if loaded[1] != champion_tag:
+                log.warning(
+                    "[CHAMPION] checkpoint %s embeds tag %r; using filename tag %s",
+                    pointer[0].name,
+                    loaded[1],
+                    champion_tag,
+                )
             log.info("[CHAMPION] reigning champion %s (elo %.1f)", champion_tag, champion_elo)
 
     # --- U9: champion Glicko bootstrap (resume-state -> ledger -> pointer) --
@@ -1159,7 +1213,11 @@ def run_training(
         games_played=0 if state is None else int(state.get("games_played", 0) or 0),
         resumed=state is not None,
     )
-    journal_slots = max(restored_journal_slots, summary.games_played)
+    journal_slots = max(
+        restored_journal_slots,
+        summary.games_played,
+        _journal_max_game_slot(journal, resolved_run_id) + 1,
+    )
     # Reconcile a gate whose resumable state was saved but whose side effects
     # (ledger/journal/champion pointer/metrics) were interrupted. A marker
     # whose state never advanced is discarded: no side effects were applied
@@ -1353,9 +1411,12 @@ def run_training(
         )
 
         iteration = iteration_start
+        # Valid fresh games already collected for the current iteration across
+        # starved rust-spool retries (reset after each completed iteration).
+        iteration_games = 0
         while iteration < profile.iterations:
             # --- collect (provider-driven, Â§5.2) ----------------------------
-            _beat("collect", iteration=iteration)
+            _beat("collect", iteration=iteration, progress=False)
             model.eval()
             if rust_backend:
                 # WP-H H4: games come from external rust worker processes;
@@ -1426,37 +1487,36 @@ def run_training(
                 # waiting to top up to `games_per_iteration` (collect blocks
                 # until `want` is reached or its timeout expires).
                 min_fresh = max(profile.games_per_iteration // 2, 1)
-                spool_records = collect_from_spool(
-                    spool_dir,
-                    min_fresh,
-                    timeout_s=profile.spool_timeout_s,
-                    poll_s=1.0,
-                    min_weight_version=staleness_horizon,
-                    on_poll=mark_progress,
-                )
+                # Count fresh games collected across starved retries: a degraded
+                # fleet that yields fewer than min_fresh per timeout still makes
+                # forward progress instead of looping forever on the same target.
+                needed_for_min = max(min_fresh - iteration_games, 0)
+                spool_records: list[dict[str, object]] = []
+                if needed_for_min > 0:
+                    spool_records = collect_from_spool(
+                        spool_dir,
+                        needed_for_min,
+                        timeout_s=profile.spool_timeout_s,
+                        poll_s=1.0,
+                        min_weight_version=staleness_horizon,
+                        on_claim=mark_progress,
+                    )
+                projected = iteration_games + len(spool_records)
                 # Top up with whatever else is already waiting - never wait for
                 # it (a short non-blocking-ish poll keeps iterations tight).
-                if len(spool_records) >= min_fresh:
-                    spool_records.extend(
-                        collect_from_spool(
-                            spool_dir,
-                            profile.games_per_iteration - len(spool_records),
-                            timeout_s=min(5.0, profile.spool_timeout_s),
-                            poll_s=0.5,
-                            min_weight_version=staleness_horizon,
-                            on_poll=mark_progress,
+                if needed_for_min == 0 or projected >= min_fresh:
+                    extra_want = max(profile.games_per_iteration - projected, 0)
+                    if extra_want > 0:
+                        spool_records.extend(
+                            collect_from_spool(
+                                spool_dir,
+                                extra_want,
+                                timeout_s=min(5.0, profile.spool_timeout_s),
+                                poll_s=0.5,
+                                min_weight_version=staleness_horizon,
+                                on_claim=mark_progress,
+                            )
                         )
-                    )
-                else:
-                    starved = True
-                    log.warning(
-                        "[RUST-SPOOL] starved: only %d/%d fresh games after "
-                        "waiting (trainer v%d) - keeping claimed games and "
-                        "retrying collection without optimizing/exporting",
-                        len(spool_records),
-                        profile.games_per_iteration,
-                        current_weight_version,
-                    )
                 versions = sorted({r["weight_version"] for r in spool_records})
                 if versions and versions != [current_weight_version]:
                     log.info(
@@ -1488,6 +1548,20 @@ def run_training(
                     reject_spool_claims(spool_dir, bad_names)
                     bad_set = set(bad_names)
                     pending_claims = [c for c in pending_claims if c not in bad_set]
+                previous_games = iteration_games
+                iteration_games += len(games_this_iter)
+                if iteration_games < min_fresh:
+                    starved = True
+                    log.warning(
+                        "[RUST-SPOOL] starved: only %d/%d fresh games for iteration "
+                        "(+%d earlier, +%d now; trainer v%d) - keeping claimed games "
+                        "and retrying collection without optimizing/exporting",
+                        iteration_games,
+                        profile.games_per_iteration,
+                        previous_games,
+                        len(games_this_iter),
+                        current_weight_version,
+                    )
             else:
                 games_this_iter = provider.collect(
                     evaluator,
@@ -1502,6 +1576,11 @@ def run_training(
                 journal_slots += profile.games_per_iteration
             collect_seconds = time.monotonic() - collect_started
             collect_seconds_total += collect_seconds
+            # Refresh wall-clock elapsed AFTER collection so a long spool wait
+            # or starved retry is persisted (hybrid phase + ladder clocks).
+            elapsed_minutes = elapsed_offset_minutes + (
+                time.monotonic() - started
+            ) / 60.0
             _archive_selfplay_games(
                 profile,
                 data_dir=data_dir,
@@ -1575,7 +1654,7 @@ def run_training(
                         pending_claims = failed_claims
                     else:
                         pending_claims.clear()
-                _beat("collect", iteration=iteration, shortfall=True)
+                _beat("collect", iteration=iteration, shortfall=True, progress=False)
                 continue
             _beat("train", iteration=iteration, collected=len(games_this_iter))
 
@@ -1923,6 +2002,7 @@ def run_training(
                         every,
                     )
                 iteration += 1
+                iteration_games = 0
                 continue
             last_snapshot_minute = max([elapsed_minutes, *due_markers])
 
@@ -2341,6 +2421,7 @@ def run_training(
                     },
                 )
             iteration += 1
+            iteration_games = 0
     finally:
         heartbeat_stop.set()
         if heartbeat_thread is not None and heartbeat_thread.ident is not None:
@@ -2524,6 +2605,7 @@ def _save_champion(
     # Same atomic protocol as checkpoints: a torn champion.json must never
     # replace the last valid pointer (and its Elo lineage) on disk.
     _atomic_write_bytes(champion_file, lambda fh: fh.write(payload))
+    fsync_directory(champion_file.parent)
 
     # Plan Â§9 step 1 (additive): also publish the same checkpoint as an
     # immutable, verified manifest bundle + channel pointer. Today's files
@@ -2575,7 +2657,7 @@ def _apply_gate_pending(
         if not _journal_has_gate_event(
             journal, run_id=run_id, checkpoint=checkpoint, opponent=opponent
         ):
-            journal.append(event)
+            journal.append(event, durable=True)
     champion = pending.get("champion")
     if isinstance(champion, dict):
         ckpt_path = Path(str(champion["checkpoint_path"]))

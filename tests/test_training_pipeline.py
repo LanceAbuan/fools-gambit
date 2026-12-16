@@ -207,6 +207,12 @@ def test_champion_pointer_rejects_malformed_json_payloads(tmp_path):
         encoding="utf-8",
     )
     assert _load_champion_pointer(pointer) is None
+    for non_finite in (float("nan"), float("inf")):
+        pointer.write_text(
+            json.dumps({"checkpoint_path": str(payload_path), "elo": non_finite}),
+            encoding="utf-8",
+        )
+        assert _load_champion_pointer(pointer) is None
 
 
 def test_v2_profile_rejects_rust_search_bridge():
@@ -597,6 +603,17 @@ class TestChampionLoading:
         bad = tmp_path / "bad.pt"
         torch.save({"config": {"not_a_model": True}, "model_state": {}}, bad)
         assert _load_champion(bad, torch.device("cpu")) is None
+
+        bad_elo = tmp_path / "bad-elo.pt"
+        torch.save(
+            {
+                "config": model.config.to_dict(),
+                "model_state": model.state_dict(),
+                "elo": "not-a-number",
+            },
+            bad_elo,
+        )
+        assert _load_champion(bad_elo, torch.device("cpu")) is None
 
 
 class TestTRN007AtomicCheckpoint:

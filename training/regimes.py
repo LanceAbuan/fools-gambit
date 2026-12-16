@@ -550,18 +550,34 @@ class SFGamesProvider(_StockfishBackedProvider):
                 )
             else:
                 sf_game_rngs = _game_rngs(rng, num_sf_games)
-                sf_results = [
-                    play_nn_vs_sf(
-                        evaluator,
-                        engine,
-                        alternate_colors(sf_index),
-                        config,
-                        skill=skill,
-                        rng=sf_game_rngs[sf_index],
-                        stream=sf_stream.for_game(sf_index) if sf_stream is not None else None,
+                sf_results: list[SelfPlayResult] = []
+                for sf_index in range(num_sf_games):
+                    game_stream = (
+                        sf_stream.for_game(sf_index) if sf_stream is not None else None
                     )
-                    for sf_index in range(num_sf_games)
-                ]
+                    try:
+                        sf_results.append(
+                            play_nn_vs_sf(
+                                evaluator,
+                                engine,
+                                alternate_colors(sf_index),
+                                config,
+                                skill=skill,
+                                rng=sf_game_rngs[sf_index],
+                                stream=game_stream,
+                            )
+                        )
+                    except Exception:
+                        if game_stream is not None:
+                            try:
+                                game_stream.end("*", 0)
+                            except Exception:
+                                log.debug(
+                                    "[PROVIDER] could not close failed SF game slot %d",
+                                    sf_index,
+                                    exc_info=True,
+                                )
+                        raise
             results.extend(sf_results)
         log.info(
             "[PROVIDER] %s: %d games (%d vs SF skill %d, %d self-play)",
