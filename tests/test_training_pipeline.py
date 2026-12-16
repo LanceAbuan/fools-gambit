@@ -185,6 +185,27 @@ def test_parallel_games_profile_override_is_bounded():
     assert ok.parallel_games == MAX_PARALLEL_GAMES
 
 
+def test_v2_profile_rejects_rust_search_bridge():
+    from dataclasses import replace
+
+    from training.pipeline import NIGHT_V2_PROFILE, TrainingProfile
+
+    with pytest.raises(ValueError, match="v2 encoder"):
+        TrainingProfile(
+            name="v2-rust",
+            model=NIGHT_V2_PROFILE.model,
+            search_backend="rust",
+        )
+    with pytest.raises(ValueError, match="v2 encoder"):
+        replace(
+            NIGHT_V2_PROFILE,
+            ladder=replace(
+                NIGHT_V2_PROFILE.ladder,
+                arena=replace(NIGHT_V2_PROFILE.ladder.arena, search_backend="rust"),
+            ),
+        )
+
+
 def test_trainer_bootstraps_missing_frozen_eval_set(tmp_path):
     """Night-v2 enables eval_every but a fresh run has no eval_set.npz yet:
     the pipeline must freeze one from the replay buffer and journal its hash."""

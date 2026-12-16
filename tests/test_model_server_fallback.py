@@ -101,3 +101,31 @@ def test_broken_manifest_fallback_switches_when_new_manifest_publishes(monkeypat
     current["ref"] = broken
     assert server.current() is fallback
     assert loads.count(broken.model_id) == 1
+
+
+def test_broken_manifest_fallback_refreshes_on_newer_legacy(monkeypatch):
+    broken = _ref("a" * 64, "manifest", "broken-manifest")
+    old_legacy = _ref("legacy:scratch:old:111", "legacy", "legacy-old")
+    new_legacy = _ref("legacy:scratch:new:222", "legacy", "legacy-new")
+    legacy_refs = {"current": [old_legacy]}
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.source == "manifest":
+            raise ValueError("bundle verification failed")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: broken)
+    monkeypatch.setattr(
+        model_server, "resolve_legacy_models", lambda *a, **k: legacy_refs["current"]
+    )
+
+    server = model_server.ModelServer()
+    first = server.current()
+    assert first is not None and first.tag == "legacy-old"
+    legacy_refs["current"] = [new_legacy]
+    newer = server.current()
+    assert newer is not None and newer.tag == "legacy-new"
+    assert loads == [broken.model_id, old_legacy.model_id, new_legacy.model_id]

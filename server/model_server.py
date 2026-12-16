@@ -231,12 +231,24 @@ class ModelServer:
             self._refs[ref.model_id] = ref
             fallback_id = self._fallback_ids.get(ref.model_id)
             if fallback_id is not None:
-                fallback = self._champions.get(fallback_id)
-                if fallback is not None:
-                    self._champion = fallback
-                    self._current_id = fallback.model_id
-                    return fallback
-                self._fallback_ids.pop(ref.model_id, None)
+                legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+                if legacy and legacy[0].model_id != fallback_id:
+                    # A newer legacy champion was published while the manifest
+                    # stayed broken; refresh instead of serving the stale one.
+                    refreshed = self._legacy_fallback(ref)
+                    if refreshed is not None:
+                        self._champion = refreshed
+                        self._current_id = refreshed.model_id
+                        return refreshed
+                    self._fallback_ids.pop(ref.model_id, None)
+                    fallback_id = None
+                else:
+                    fallback = self._champions.get(fallback_id)
+                    if fallback is not None:
+                        self._champion = fallback
+                        self._current_id = fallback.model_id
+                        return fallback
+                    self._fallback_ids.pop(ref.model_id, None)
             if self._champion is not None and self._current_id == ref.model_id:
                 return self._champion
             cached = self._champions.get(ref.model_id)
@@ -260,12 +272,24 @@ class ModelServer:
                 return cached
             fallback_id = self._fallback_ids.get(model_id)
             if fallback_id is not None:
-                fallback = self._champions.get(fallback_id)
-                if fallback is not None:
-                    self._champion = fallback
-                    self._current_id = fallback.model_id
-                    return fallback
-                self._fallback_ids.pop(model_id, None)
+                legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+                if legacy and legacy[0].model_id != fallback_id:
+                    ref = self._refs.get(model_id)
+                    if ref is not None and ref.source == "manifest":
+                        refreshed = self._legacy_fallback(ref)
+                        if refreshed is not None:
+                            self._champion = refreshed
+                            self._current_id = refreshed.model_id
+                            return refreshed
+                    self._fallback_ids.pop(model_id, None)
+                    fallback_id = None
+                else:
+                    fallback = self._champions.get(fallback_id)
+                    if fallback is not None:
+                        self._champion = fallback
+                        self._current_id = fallback.model_id
+                        return fallback
+                    self._fallback_ids.pop(model_id, None)
             ref = self._refs.get(model_id)
             if ref is None:
                 ref = self.resolve_model_by_id(model_id)
