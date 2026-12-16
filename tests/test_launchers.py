@@ -99,6 +99,8 @@ def test_watchdog_uses_liveness_and_real_progress() -> None:
     assert "/api/health/live" in text
     assert "AbandonedMutexException" in text
     assert "finally" in text
+    # Watchdog staleness follows real progress, not the self-refreshing ts.
+    assert "progress_ts" in text
     # A crashing process writes logs too; log mtime must not reset the budget.
     assert "(Get-Item $logPath).LastWriteTime -gt (Get-Item $counterPath).LastWriteTime" not in text
     # Prune the low drive's actual run spools, not a hardcoded run path.

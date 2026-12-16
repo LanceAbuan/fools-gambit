@@ -40,6 +40,42 @@ def test_heartbeat_missing_and_age(tmp_path):
     assert heartbeat_age_seconds({"ts": "not-a-number"}) == float("inf")
 
 
+def test_heartbeat_payload_separates_progress_from_wall_clock(tmp_path, monkeypatch):
+    """Background refreshes must carry the last real progress timestamp."""
+    from training import pipeline
+
+    monkeypatch.setattr(pipeline, "HEARTBEAT_INTERVAL_SECONDS", 0.001)
+    seen: list[dict] = []
+    real_write = pipeline.write_heartbeat
+
+    def spy(*args, **kwargs):
+        payload = real_write(*args, **kwargs)
+        seen.append(payload)
+        return payload
+
+    monkeypatch.setattr(pipeline, "write_heartbeat", spy)
+    profile = replace(
+        pipeline.SMOKE_PROFILE,
+        iterations=1,
+        games_per_iteration=1,
+        train_steps=2,
+    )
+    pipeline.run_training(
+        profile,
+        run_id="hb-progress",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+    )
+    background = [
+        p for p in seen if p.get("stage") in ("collect", "train", "eval")
+    ]
+    assert background
+    assert all("progress_ts" in p and "progress_seq" in p for p in seen)
+    # Progress timestamp never moves backwards and training steps advance it.
+    seqs = [int(p["progress_seq"]) for p in seen]
+    assert seqs == sorted(seqs)
+
+
 def test_background_thread_refreshes_heartbeat(tmp_path, monkeypatch):
     """A long stage must not look stale: the worker thread writes too."""
     from training import pipeline
