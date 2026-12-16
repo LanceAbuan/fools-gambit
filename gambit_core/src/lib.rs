@@ -331,6 +331,31 @@ fn selfplay_game<'py>(
     soft_resign: bool,
     search_batch: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if sims == 0 {
+        return Err(PyValueError::new_err("sims must be >= 1"));
+    }
+    if max_plies == 0 {
+        return Err(PyValueError::new_err("max_plies must be >= 1"));
+    }
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err(PyValueError::new_err(
+            "temperature must be finite and >= 0",
+        ));
+    }
+    if !fp_k.is_finite() || fp_k < 0.0 {
+        return Err(PyValueError::new_err("fp_k must be finite and >= 0"));
+    }
+    if !pcr_p_full.is_finite() || !(0.0..=1.0).contains(&pcr_p_full) {
+        return Err(PyValueError::new_err(
+            "pcr_p_full must be finite and in [0, 1]",
+        ));
+    }
+    if pcr_fast_sims == 0 {
+        return Err(PyValueError::new_err("pcr_fast_sims must be >= 1"));
+    }
+    if search_batch == 0 {
+        return Err(PyValueError::new_err("search_batch must be >= 1"));
+    }
     let game = py
         .detach(|| -> Result<(selfplay::SelfPlayGame, bool), String> {
             let model = ort_eval::OrtModel::load(

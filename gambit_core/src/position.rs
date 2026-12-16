@@ -41,12 +41,12 @@ pub fn square_name(sq: Square) -> String {
 /// Parse a two-char algebraic square name (`"a1"`..`"h8"`, lowercase).
 pub fn parse_square(name: &str) -> Result<Square, String> {
     let b = name.as_bytes();
-    if b.len() != 2 || !b[0].is_ascii_lowercase() || !b[1].is_ascii_digit() {
+    if b.len() != 2 || !b[0].is_ascii_lowercase() || !(b'1'..=b'8').contains(&b[1]) {
         return Err(format!("bad square name: {name:?}"));
     }
     let file = b[0] - b'a';
     let rank = b[1] - b'1';
-    if file > 7 || rank > 7 {
+    if file > 7 {
         return Err(format!("bad square name: {name:?}"));
     }
     Ok(square_from_index((rank * 8 + file) as usize))
@@ -201,10 +201,10 @@ impl Position {
         let halfmove_clock = if is_pawn || captured.is_some() {
             0
         } else {
-            self.halfmove_clock + 1
+            self.halfmove_clock.saturating_add(1)
         };
         let fullmove_number = if mover == Color::Black {
-            self.fullmove_number + 1
+            self.fullmove_number.saturating_add(1)
         } else {
             self.fullmove_number
         };

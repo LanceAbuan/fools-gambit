@@ -310,6 +310,7 @@ pub fn encode_batch_v2_rows(
     // Chronological replay of the current game: P_0..P_j with the move that
     // produced each entry.
     let mut replay: Vec<Position> = Vec::new();
+    let mut replay_moves: Vec<String> = Vec::new();
     for (row, (fen, stack)) in fens.iter().zip(stacks.iter()).enumerate() {
         let bad = |msg: String| format!("encode_batch_v2 row {row}: {msg}");
         let cur = Position::from_fen(fen).map_err(bad)?;
@@ -317,6 +318,7 @@ pub fn encode_batch_v2_rows(
             // New game anchor: the given FEN IS the root.
             replay.clear();
             replay.push(cur);
+            replay_moves.clear();
         } else {
             if replay.len() != stack.len() {
                 return Err(bad(format!(
@@ -325,10 +327,21 @@ pub fn encode_batch_v2_rows(
                     stack.len()
                 )));
             }
+            // Verify the ENTIRE prior stack prefix, not only the newest move:
+            // a malformed prefix could otherwise ride along when the final
+            // move and resulting FEN happen to match.
+            for (i, expected) in replay_moves.iter().enumerate() {
+                let given = stack[i].trim();
+                if given != expected {
+                    return Err(bad(format!(
+                        "history stack mismatch at move {i}: got {given:?}, expected {expected:?}"
+                    )));
+                }
+            }
+            let last = stack[stack.len() - 1].trim();
             let prev = replay[replay.len() - 1];
-            let next = prev
-                .make_move_uci(stack[stack.len() - 1].trim())
-                .map_err(bad)?;
+            let next = prev.make_move_uci(last).map_err(bad)?;
+            replay_moves.push(last.to_string());
             replay.push(next);
         }
         let replayed = replay[replay.len() - 1];

@@ -358,11 +358,10 @@ pub fn play_game(
     let mut ucis: Vec<String> = Vec::new();
     let mut fens: Vec<String> = Vec::new();
     let mut termination = "max-plies";
-    // WP3 soft resignation: consecutive plies where the mover is effectively
-    // lost; once triggered, the remaining per-ply budget shrinks toward the
-    // fast-search floor (no resignation: targets stay unbiased).
-    let mut losing_streak: u32 = 0;
-    let mut sim_scale: f64 = 1.0;
+    // WP3 soft resignation: track streaks per colour (index 0 = White,
+    // 1 = Black). A shared streak reset whenever the winning side moved.
+    let mut losing_streaks: [u32; 2] = [0, 0];
+    let mut sim_scales: [f64; 2] = [1.0, 1.0];
 
     for ply in 0..params.max_plies {
         if mcts::is_game_over_claim_draw(&cur, &history) {
@@ -376,8 +375,9 @@ pub fn play_game(
         // always run full, so opening targets stay high quality.
         let full = params.pcr_p_full <= 0.0 || ply < 8 || rng.gen::<f64>() < params.pcr_p_full;
         let sims = if full { params.num_simulations } else { params.pcr_fast_sims.max(1) };
-        // WP3: apply the soft-resignation budget scale (1.0 when idle).
-        let sims = ((sims as f64) * sim_scale).round().max(1.0) as u32;
+        let mover_idx = if cur.side_to_move() == Color::White { 0 } else { 1 };
+        // WP3: apply the moving side's soft-resignation budget scale.
+        let sims = ((sims as f64) * sim_scales[mover_idx]).round().max(1.0) as u32;
 
         // Root-noise-on search with a fresh Dirichlet seed per ply drawn from
         // the single game stream (python passes one rng to the search).
@@ -399,7 +399,8 @@ pub fn play_game(
         // WP3: update the soft-resignation streak from this ply's estimate.
         if params.soft_resign {
             let win_prob = ((result.root_value + 1.0) / 2.0).clamp(0.0, 1.0);
-            sim_scale = soft_resign_scale(win_prob, &mut losing_streak);
+            sim_scales[mover_idx] =
+                soft_resign_scale(win_prob, &mut losing_streaks[mover_idx]);
         }
 
         // Policy target: normalized visit counts (python
