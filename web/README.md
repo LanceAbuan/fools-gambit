@@ -23,8 +23,10 @@ Node 22.12+ is required. The repository has an `.nvmrc`; CI uses Node 22.
 
 ## Backend
 
-The client uses the FastAPI REST API and `/ws` WebSocket endpoint. In dev, Vite
-proxies both to `127.0.0.1:8000`.
+The client uses the FastAPI REST API and `/ws` WebSocket endpoint. By default
+the client is same-origin: in dev, Vite proxies `/api` and `/ws` to
+`127.0.0.1:8000`; set `VITE_API_URL` only to point the client at a different
+backend origin explicitly.
 
 For a real-data local run from the repository root, point the backend at the
 canonical checkout's data without copying it:

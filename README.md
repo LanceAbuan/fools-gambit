@@ -171,7 +171,7 @@ See `.env.example` for the full reference.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `VITE_API_URL` | auto | Build-time API base override; dev targets `127.0.0.1:8000`, production is same-origin |
+| `VITE_API_URL` | empty | Build-time API base override; default is same-origin (Vite dev proxies `/api` and `/ws` to `127.0.0.1:8000`) |
 
 ## Validation
 

@@ -8,7 +8,7 @@ async function installFakeSocket(page: Page) {
     (() => {
       const Native = window.WebSocket;
       function FakeWebSocket(url, protocols) {
-        if (!String(url).includes(':8000/ws')) return new Native(url, protocols);
+        if (!String(url).endsWith('/ws')) return new Native(url, protocols);
         const api = {
           url: String(url), readyState: 0, sent: [], onopen: null, onmessage: null, onerror: null, onclose: null,
           send(data) {

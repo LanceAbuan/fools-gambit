@@ -1,9 +1,13 @@
-export function resolveApiBase(): string {
-  const fromEnv = (import.meta.env.VITE_API_URL as string | undefined)?.trim();
-  if (fromEnv) return fromEnv.replace(/\/+$/, '');
-  if (typeof window !== 'undefined' && window.location.port === '5173') {
-    return 'http://127.0.0.1:8000';
-  }
+/**
+ * Resolve the REST/WS base URL. Empty string means same-origin: in dev Vite
+ * proxies `/api` and `/ws` to 127.0.0.1:8000, in production FastAPI serves the
+ * built client from the same origin. Only an explicit VITE_API_URL overrides.
+ */
+export function resolveApiBase(
+  fromEnv: string | undefined = import.meta.env.VITE_API_URL as string | undefined,
+): string {
+  const trimmed = fromEnv?.trim();
+  if (trimmed) return trimmed.replace(/\/+$/, '');
   return '';
 }
 
