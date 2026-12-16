@@ -112,8 +112,9 @@ test('about documents the stack, limitations, and feature links', async ({
   await expect(
     page.getByRole('heading', { level: 1, name: 'A fool, and a gambit.' }),
   ).toBeVisible();
+  const stack = page.locator('.about-stack__list');
   for (const name of ['React', 'FastAPI', 'Python', 'Rust', 'PyTorch']) {
-    await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+    await expect(stack.getByRole('heading', { name, exact: true })).toBeVisible();
   }
   await expect(
     page.getByRole('heading', { name: 'What this build does not pretend to be.' }),

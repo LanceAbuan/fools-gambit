@@ -172,7 +172,7 @@ test('archive lists real rows and retries PGN with a capability', async ({ page 
     return route.fulfill({ status: 403, json: { detail: 'capability required' } });
   });
   await page.goto('/archive');
-  await expect(page.getByRole('heading', { level: 1, name: 'Games on record.' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: 'The record room.' })).toBeVisible();
   await expect(page.getByText('gameabc').first()).toBeVisible();
   await expect(page.getByText('White won').first()).toBeVisible();
   await page.getByRole('button', { name: 'Export PGN' }).first().click();

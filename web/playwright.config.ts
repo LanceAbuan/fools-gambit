@@ -1,8 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
 /**
- * E2E config only. The smoke spec is a placeholder and is not executed by the
- * foundation task; feature agents should extend `tests/e2e/`.
+ * Browser E2E config. Exercised in CI on every pull request (`web` job) with
+ * mocked API/WebSocket traffic so the suite needs no live backend.
  */
 export default defineConfig({
   testDir: './tests/e2e',

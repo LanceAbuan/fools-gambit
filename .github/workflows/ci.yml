@@ -36,6 +36,20 @@ jobs:
       - name: Verify React artifact
         run: node -e "const m=require('./dist/build-manifest.json'); if(m.client!=='react') process.exit(1)"
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: web/test-results
+          if-no-files-found: ignore
+
       - name: Upload web artifact
         uses: actions/upload-artifact@v4
         with:
