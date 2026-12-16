@@ -359,11 +359,15 @@ def test_malformed_stored_uci_skips_game_without_crashing(tmp_path: Path, monkey
         assert client.get(
             "/api/play/good0001", headers=_auth(token)
         ).json()["moves"] == ["e4", "e5"]
-        # corrupt games are absent from play (404 on both the boot + lazy paths)...
-        assert client.get("/api/play/bad00001").status_code == 404
-        assert client.get("/api/play/bad00002").status_code == 404
-        # ...and PGN export cannot authenticate a corrupt/unrestorable session.
-        assert client.get("/api/games/bad00001/pgn").status_code == 404
+        # The HTTP capability gate rejects unauthenticated corrupt rows before
+        # any restore (403), while the lazy restore path itself still treats
+        # them as absent (404) instead of crashing.
+        assert client.get("/api/play/bad00001").status_code == 403
+        assert client.get("/api/play/bad00002").status_code == 403
+        assert client.get("/api/games/bad00001/pgn").status_code == 403
+        for corrupt_gid in ("bad00001", "bad00002"):
+            with pytest.raises(engine.NotFound):
+                engine.get_session(corrupt_gid)
         # ...but the archive listing still shows every stored row untouched
         rows = client.get("/api/games", params={"kind": "play"}).json()["games"]
         assert {g["id"] for g in rows} == {"good0001", "bad00001", "bad00002"}

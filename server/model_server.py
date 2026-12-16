@@ -293,6 +293,10 @@ class ModelServer:
         with self._mutex:
             cached = self._champions.get(model_id)
             if cached is not None:
+                # Compatibility: loaded() tracks the most recently used model;
+                # current() still re-resolves the channel on the next call.
+                self._champion = cached
+                self._current_id = cached.model_id
                 return cached
             fallback_id = self._fallback_ids.get(model_id)
             if fallback_id is not None:
@@ -302,12 +306,16 @@ class ModelServer:
                     if ref is not None and ref.source == "manifest":
                         refreshed = self._legacy_fallback(ref)
                         if refreshed is not None:
+                            self._champion = refreshed
+                            self._current_id = refreshed.model_id
                             return refreshed
                     self._fallback_ids.pop(model_id, None)
                     fallback_id = None
                 else:
                     fallback = self._champions.get(fallback_id)
                     if fallback is not None:
+                        self._champion = fallback
+                        self._current_id = fallback.model_id
                         return fallback
                     self._fallback_ids.pop(model_id, None)
             ref = self._refs.get(model_id)
@@ -331,6 +339,8 @@ class ModelServer:
             else:
                 self._failed_models.pop(model_id, None)
                 self._champions[model_id] = champion
+            self._champion = champion
+            self._current_id = champion.model_id
             return champion
 
     def champion_for_session(self, session: Session) -> Champion:

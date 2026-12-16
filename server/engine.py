@@ -101,6 +101,11 @@ class Forbidden(GameError):
 
 def authorize_play_game_sync(gid: str, token: str | None) -> None:
     """Cheap capability check before full session restore/cache insertion."""
+    cached = _sessions.get(gid)
+    if cached is not None:
+        if not verify_play_token(cached, token):
+            raise Forbidden("invalid play token")
+        return
     row = db.capability_for_game(gid)
     if row is None or row[0] != "play":
         raise NotFound(f"game {gid} not found")
