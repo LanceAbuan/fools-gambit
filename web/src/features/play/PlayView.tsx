@@ -55,6 +55,7 @@ export function PlayView() {
       <PlayBanners
         mode={controller.mode}
         backend={controller.backend}
+        checkingHealth={controller.checkingHealth}
         error={visibleError}
         onExitDemo={controller.exitDemo}
         onStartDemo={controller.startDemo}

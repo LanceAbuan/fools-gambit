@@ -60,10 +60,8 @@ export function createPlayStore(client: ApiClient = api) {
       set({ status: 'loading', error: null });
       try {
         const created = await client.newGame(input);
-        if (gen !== generation || op !== operationSeq) return null;
+        if (gen !== generation) return null;
         const token = created.play_token ?? null;
-        const game = await client.getGameState(created.game_id, token);
-        if (gen !== generation || op !== operationSeq) return null;
         sessionStore.getState().setSession({
           gameId: created.game_id,
           playToken: token,
@@ -71,32 +69,35 @@ export function createPlayStore(client: ApiClient = api) {
           opponent: input.opponent,
           strength: input.strength,
         });
+        const game = await client.getGameState(created.game_id, token);
+        if (gen !== generation) return null;
         set({ gameId: created.game_id, game, status: 'playing', error: null });
         return game;
       } catch (error) {
-        if (gen !== generation || op !== operationSeq) return null;
+        if (gen !== generation) return null;
         set({ status: 'error', error: errorMessage(error) });
         return null;
       }
     },
     loadGame: async (gameId) => {
       const gen = ++generation;
-      const op = ++operationSeq;
+      ++operationSeq;
       set({ status: 'loading', error: null });
       try {
         const game = await client.getGameState(gameId, tokenFor(gameId));
-        if (gen !== generation || op !== operationSeq) return null;
+        if (gen !== generation) return null;
         set({ gameId, game, status: 'playing', error: null });
         return game;
       } catch (error) {
-        if (gen !== generation || op !== operationSeq) return null;
+        if (gen !== generation) return null;
         set({ status: 'error', error: errorMessage(error) });
         return null;
       }
     },
     move: async (input) => {
-      const { gameId } = get();
-      if (!gameId) return false;
+      const state = get();
+      const { gameId } = state;
+      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -112,8 +113,9 @@ export function createPlayStore(client: ApiClient = api) {
       }
     },
     undo: async () => {
-      const { gameId } = get();
-      if (!gameId) return false;
+      const state = get();
+      const { gameId } = state;
+      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -129,8 +131,9 @@ export function createPlayStore(client: ApiClient = api) {
       }
     },
     resign: async () => {
-      const { gameId } = get();
-      if (!gameId) return false;
+      const state = get();
+      const { gameId } = state;
+      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -150,7 +153,11 @@ export function createPlayStore(client: ApiClient = api) {
       if (!parsed.success) return false;
       const current = get().gameId;
       if (current !== null && parsed.data.game_id !== current) return false;
-      const status = get().status === 'submitting' ? 'submitting' : 'playing';
+      const currentStatus = get().status;
+      const status =
+        currentStatus === 'loading' || currentStatus === 'submitting'
+          ? currentStatus
+          : 'playing';
       set({ gameId: parsed.data.game_id, game: parsed.data, status, error: null });
       return true;
     },
@@ -160,7 +167,10 @@ export function createPlayStore(client: ApiClient = api) {
       if (!parsed.success || !game) return false;
       set((state) => ({
         game: { ...game, fen: parsed.data.fen, last_move: parsed.data.last_move },
-        status: state.status === 'submitting' ? 'submitting' : 'playing',
+        status:
+          state.status === 'loading' || state.status === 'submitting'
+            ? state.status
+            : 'playing',
       }));
       return true;
     },

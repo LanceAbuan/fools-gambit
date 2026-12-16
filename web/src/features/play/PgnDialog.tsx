@@ -16,7 +16,14 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
   const [copyError, setCopyError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPgn('');
+      setStatus('idle');
+      setError(null);
+      setCopied(false);
+      setCopyError(null);
+      return;
+    }
     let active = true;
     setStatus('loading');
     setError(null);

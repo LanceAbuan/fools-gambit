@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Health, type MetricsSnapshot } from '../../lib/api';
+import { isFreshActiveSlot } from '../../lib/live';
 import { useMetricsStore, type MetricsStatus } from '../../lib/stores/metrics';
 import { useSessionStore } from '../../lib/stores/session';
 import { useWatchStore, watchStore } from '../../lib/stores/watch';
@@ -33,6 +34,7 @@ export function useHomeTelemetry(): HomeTelemetry {
   const [healthError, setHealthError] = useState<string | null>(null);
   const [healthCheckedAt, setHealthCheckedAt] = useState<number | null>(null);
   const mounted = useRef(false);
+  const healthSeq = useRef(0);
 
   const metrics = useMetricsStore((state) => state.snapshot);
   const metricsStatus = useMetricsStore((state) => state.status);
@@ -41,32 +43,36 @@ export function useHomeTelemetry(): HomeTelemetry {
   const refreshMetrics = useMetricsStore((state) => state.refresh);
   const socketState = useSessionStore((state) => state.socketState);
   const activeLobbyGames = useWatchStore((state) => state.lobby.length);
-  const activeLiveGames = useWatchStore((state) => {
+  const liveActiveCount = useWatchStore((state) => {
+    const now = Date.now();
     let count = 0;
     for (const slot of Object.values(state.live.slots)) {
-      if (slot.endedAt === null) count += 1;
+      if (isFreshActiveSlot(slot, now)) count += 1;
     }
     return count;
   });
+  const activeLiveGames = socketState === 'open' ? liveActiveCount : 0;
   const runId = useWatchStore((state) => state.live.runId);
   const latestLogMessage = useWatchStore(
     (state) => state.logs[state.logs.length - 1]?.message ?? null,
   );
 
   const checkHealth = useCallback(async () => {
+    const seq = ++healthSeq.current;
+    setHealthState('checking');
     try {
       const result = await api.health({ timeoutMs: 6_000 });
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== healthSeq.current) return;
       setHealth(result);
       setHealthState(result.ok ? 'online' : 'degraded');
       setHealthError(null);
     } catch (error) {
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== healthSeq.current) return;
       setHealth(null);
       setHealthState('offline');
       setHealthError(error instanceof Error ? error.message : 'Health check failed');
     } finally {
-      if (mounted.current) setHealthCheckedAt(Date.now());
+      if (mounted.current && seq === healthSeq.current) setHealthCheckedAt(Date.now());
     }
   }, []);
 

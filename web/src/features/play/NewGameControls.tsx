@@ -90,19 +90,27 @@ export function NewGameControls({
   onRetryHealth,
   onStart,
 }: NewGameControlsProps) {
-  const offline = backend === 'offline';
+  const liveDisabled = backend !== 'online';
+  const liveHint =
+    backend === 'offline'
+      ? 'Live opponents unavailable while the backend is offline.'
+      : backend === 'degraded'
+        ? 'Live opponents unavailable while the backend is degraded.'
+        : backend === 'checking'
+          ? 'Checking backend availability…'
+          : undefined;
   const opponents: Array<Choice<Opponent>> = [
     { value: 'fool', label: 'The Fool' },
     {
       value: 'stockfish',
       label: 'Stockfish',
-      disabled: offline || !!unavailable.stockfish,
+      disabled: liveDisabled || !!unavailable.stockfish,
       title: unavailable.stockfish,
     },
     {
       value: 'nn',
       label: 'Neural net',
-      disabled: offline || !!unavailable.nn,
+      disabled: liveDisabled || !!unavailable.nn,
       title: unavailable.nn,
     },
   ];
@@ -119,22 +127,22 @@ export function NewGameControls({
           value={color}
           options={COLORS}
           onChange={onColorChange}
-          hint={offline ? 'Color also applies to the local demo.' : undefined}
+          hint={liveDisabled ? 'Color also applies to the local demo.' : undefined}
         />
         <ChoiceGroup
           legend="Opponent"
           value={opponent}
           options={opponents}
           onChange={onOpponentChange}
-          disabled={offline}
-          hint={offline ? 'Live opponents unavailable while the backend is offline.' : undefined}
+          disabled={liveDisabled}
+          hint={liveHint}
         />
         <ChoiceGroup
           legend="Strength"
           value={strength}
           options={STRENGTHS}
           onChange={onStrengthChange}
-          disabled={offline}
+          disabled={liveDisabled}
           hint="Strength is applied by Stockfish."
         />
         {unavailable.stockfish || unavailable.nn ? (
@@ -153,7 +161,7 @@ export function NewGameControls({
           size="lg"
           onClick={onStart}
           loading={loading}
-          disabled={offline || loading}
+          disabled={liveDisabled || loading}
         >
           Start game
         </Button>

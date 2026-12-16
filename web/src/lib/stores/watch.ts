@@ -51,7 +51,11 @@ export function createWatchStore() {
         const parsed = livePayloadSchema.safeParse(message.payload);
         if (parsed.success) {
           set((state) => ({
-            live: liveRunReducer(state.live, { type: 'live', payload: parsed.data }),
+            live: liveRunReducer(state.live, {
+              type: 'live',
+              payload: parsed.data,
+              receivedAt: Date.now(),
+            }),
           }));
         }
         return;
@@ -60,7 +64,11 @@ export function createWatchStore() {
         const parsed = gameEndPayloadSchema.safeParse(message.payload);
         if (parsed.success) {
           set((state) => ({
-            live: liveRunReducer(state.live, { type: 'game_end', payload: parsed.data }),
+            live: liveRunReducer(state.live, {
+              type: 'game_end',
+              payload: parsed.data,
+              receivedAt: Date.now(),
+            }),
           }));
         }
         return;

@@ -32,6 +32,7 @@ export interface BoardProps {
   lastMove?: LastMove | null;
   checkSquare?: string | null;
   interactive?: boolean;
+  readOnly?: boolean;
   onSquareSelect?: (square: string) => void;
   onMoveIntent?: (from: string, to: string) => void;
   onCancel?: () => void;
@@ -46,6 +47,7 @@ export function Board({
   lastMove = null,
   checkSquare = null,
   interactive = false,
+  readOnly = false,
   onSquareSelect,
   onMoveIntent,
   onCancel,
@@ -93,6 +95,49 @@ export function Board({
     if (from && from !== target) onMoveIntent?.(from, target);
   };
 
+  if (readOnly) {
+    return (
+      <div className="board-scroll">
+        <div
+          className="board board--readonly"
+          role="img"
+          aria-label={`Chess position. ${fen}`}
+          data-interactive={false}
+        >
+          {squares.map((entry, index) => {
+            const isLastMove =
+              entry.square === lastMove?.from || entry.square === lastMove?.to;
+            const isCheck = entry.square === checkSquare;
+            const showRank = index % 8 === 0;
+            const showFile = index >= 56;
+            return (
+              <div
+                key={entry.square}
+                className="board-square"
+                data-dark={entry.dark}
+                data-last-move={isLastMove || undefined}
+                data-check={isCheck || undefined}
+                aria-hidden="true"
+              >
+                {showRank ? (
+                  <span className="board-coord board-coord--rank">{entry.square[1]}</span>
+                ) : null}
+                {showFile ? (
+                  <span className="board-coord board-coord--file">{entry.square[0]}</span>
+                ) : null}
+                {entry.piece ? (
+                  <span className="board-piece" data-color={entry.piece.color}>
+                    {GLYPHS[entry.piece.color][entry.piece.type]}
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="board-scroll">
       <div className="board" role="group" aria-label="Chess board" data-interactive={interactive}>
@@ -131,12 +176,12 @@ export function Board({
               data-check={isCheck || undefined}
               data-drag-over={dragOver === entry.square || undefined}
               aria-label={label}
-              aria-pressed={isSelected}
-              tabIndex={entry.square === focusSquare ? 0 : -1}
+              aria-pressed={interactive ? isSelected : undefined}
+              tabIndex={interactive && entry.square === focusSquare ? 0 : -1}
               draggable={interactive && entry.piece?.color === playerColor}
               onFocus={() => setFocusSquare(entry.square)}
-              onKeyDown={(event) => moveFocus(event, index)}
-              onClick={() => onSquareSelect?.(entry.square)}
+              onKeyDown={interactive ? (event) => moveFocus(event, index) : undefined}
+              onClick={interactive ? () => onSquareSelect?.(entry.square) : undefined}
               onDragStart={(event) => {
                 if (!interactive || entry.piece?.color !== playerColor) {
                   event.preventDefault();

@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { liveRunReducer, selectLiveSlots, type LiveSlot } from '../../lib/live';
+import {
+  LIVE_STALE_MS,
+  isFreshActiveSlot,
+  liveRunReducer,
+  selectLiveSlots,
+  slotUpdatedAtMs,
+  type LiveSlot,
+} from '../../lib/live';
 import { watchStore, useWatchStore } from '../../lib/stores/watch';
 import { socket } from '../../lib/ws';
 import { useBoundedJournal } from './journal';
@@ -8,7 +15,7 @@ import { toEpochMs } from './time';
 export const MAX_LIVE_BOARDS = 32;
 export const MAX_LOBBY_ROWS = 8;
 export const MAX_FINISHES = 6;
-export const LIVE_STALE_MS = 120_000;
+export { LIVE_STALE_MS };
 
 export function useWatchFeed() {
   const connection = useWatchStore((state) => state.connection);
@@ -65,11 +72,7 @@ export function useWatchFeed() {
   const slots = useMemo(() => selectLiveSlots(live), [live]);
   const activeAll = useMemo(() => slots.filter((slot) => slot.endedAt === null), [slots]);
   const freshActive = useMemo(
-    () =>
-      activeAll.filter((slot) => {
-        const updatedAt = toEpochMs(slot.updatedAt);
-        return updatedAt === null || now - updatedAt <= LIVE_STALE_MS;
-      }),
+    () => activeAll.filter((slot) => isFreshActiveSlot(slot, now)),
     [activeAll, now],
   );
   const active = useMemo(() => freshActive.slice(0, MAX_LIVE_BOARDS), [freshActive]);
@@ -84,7 +87,7 @@ export function useWatchFeed() {
   );
   const lastLiveAt = useMemo(() => {
     const times = slots
-      .map((slot) => toEpochMs(slot.updatedAt))
+      .map((slot) => slotUpdatedAtMs(slot))
       .filter((value): value is number => value !== null);
     return times.length > 0 ? Math.max(...times) : null;
   }, [slots]);

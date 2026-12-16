@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Health, type Opponent } from '../../lib/api';
 
-export type BackendStatus = 'checking' | 'online' | 'offline';
+export type BackendStatus = 'checking' | 'online' | 'degraded' | 'offline';
 export type UnavailableOpponents = Partial<Record<Opponent, string>>;
 
 const NETWORK_PATTERN = /unreachable|timed out|failed to fetch|network/i;
@@ -15,13 +15,18 @@ function errorMessage(error: unknown): string {
 /** Honest capability discovery: health checks plus real API failures only. */
 export function useBackendAvailability() {
   const [backend, setBackend] = useState<BackendStatus>('checking');
+  const [checking, setChecking] = useState(false);
   const [unavailable, setUnavailable] = useState<UnavailableOpponents>({});
+  const requestSeq = useRef(0);
+  const mounted = useRef(true);
 
   const checkHealth = useCallback(async (): Promise<Health | null> => {
-    setBackend('checking');
+    const seq = ++requestSeq.current;
+    setChecking(true);
     try {
-      const health = await api.health();
-      setBackend('online');
+      const health = await api.health({ timeoutMs: 6_000 });
+      if (!mounted.current || seq !== requestSeq.current) return null;
+      setBackend(health.ok ? 'online' : 'degraded');
       setUnavailable((current) => {
         const next = { ...current };
         if (health.checks.champion) {
@@ -38,13 +43,21 @@ export function useBackendAvailability() {
       });
       return health;
     } catch {
+      if (!mounted.current || seq !== requestSeq.current) return null;
       setBackend('offline');
       return null;
+    } finally {
+      if (mounted.current && seq === requestSeq.current) setChecking(false);
     }
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void checkHealth();
+    return () => {
+      mounted.current = false;
+      requestSeq.current += 1;
+    };
   }, [checkHealth]);
 
   const noteError = useCallback((error: unknown) => {
@@ -63,5 +76,5 @@ export function useBackendAvailability() {
     }
   }, []);
 
-  return { backend, unavailable, checkHealth, noteError };
+  return { backend, checking, unavailable, checkHealth, noteError };
 }

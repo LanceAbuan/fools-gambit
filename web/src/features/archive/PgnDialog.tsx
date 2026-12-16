@@ -47,22 +47,30 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState<{ message: string; capability: boolean } | null>(null);
   const [tokenInput, setTokenInput] = useState('');
-  const [requestToken, setRequestToken] = useState<string | null>(null);
+  const [tokenOverride, setTokenOverride] = useState<{
+    target: PgnTarget;
+    token: string | null;
+  } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     setTokenInput(target?.token ?? '');
-    setRequestToken(target?.token ?? null);
     setPgn('');
     setError(null);
   }, [target]);
+
+  const effectiveToken = target
+    ? tokenOverride && tokenOverride.target === target
+      ? tokenOverride.token
+      : target.token
+    : null;
 
   useEffect(() => {
     if (!target) return;
     let active = true;
     setStatus('loading');
     setError(null);
-    api.getGamePgn(target.gameId, requestToken)
+    api.getGamePgn(target.gameId, effectiveToken)
       .then((text) => {
         if (!active) return;
         setPgn(text);
@@ -76,7 +84,7 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
     return () => {
       active = false;
     };
-  }, [target, requestToken, attempt]);
+  }, [target, effectiveToken, attempt]);
 
   const download = () => {
     if (!target || !pgn) return;
@@ -116,7 +124,7 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
               <Button
                 size="sm"
                 onClick={() => {
-                  setRequestToken(tokenInput.trim() || null);
+                  setTokenOverride({ target, token: tokenInput.trim() || null });
                   setAttempt((value) => value + 1);
                 }}
               >

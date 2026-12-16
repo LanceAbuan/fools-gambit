@@ -83,6 +83,7 @@ export function HomeStatus(telemetry: HomeTelemetry) {
           <Button
             variant="ghost"
             size="sm"
+            loading={telemetry.healthState === 'checking'}
             onClick={() => void telemetry.checkHealth()}
           >
             Retry health

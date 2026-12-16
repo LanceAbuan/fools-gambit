@@ -30,6 +30,10 @@ export function useBoundedJournal(logs: WatchLogLine[], limit = 100): WatchLogLi
     if (additions.length > 0) {
       setLines((current) => [...current, ...additions].slice(-limit));
     }
+    const keepCount = Math.max(limit * 2, 128);
+    if (seen.current.size > keepCount * 2) {
+      seen.current = new Set(Array.from(seen.current).slice(-keepCount));
+    }
   }, [logs, limit]);
 
   return lines;
