@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from starlette.datastructures import Headers
+
 from server import config
 from server.clientip import resolve_client_ip
 
@@ -40,3 +42,21 @@ def test_x_forwarded_for_walks_right_to_left_past_trusted_hops(monkeypatch):
         == "127.0.0.1"
     )
     assert resolve_client_ip("127.0.0.1", {"x-forwarded-for": "not-an-ip"}) == "127.0.0.1"
+
+
+def test_duplicate_forwarded_headers_fail_closed(monkeypatch):
+    monkeypatch.setattr(config, "TRUSTED_PROXIES", ["127.0.0.1"])
+    duplicate_xff = Headers(
+        raw=[
+            (b"x-forwarded-for", b"203.0.113.9"),
+            (b"x-forwarded-for", b"127.0.0.1"),
+        ]
+    )
+    assert resolve_client_ip("127.0.0.1", duplicate_xff) == "127.0.0.1"
+    duplicate_cf = Headers(
+        raw=[
+            (b"cf-connecting-ip", b"203.0.113.5"),
+            (b"cf-connecting-ip", b"203.0.113.6"),
+        ]
+    )
+    assert resolve_client_ip("127.0.0.1", duplicate_cf) == "127.0.0.1"

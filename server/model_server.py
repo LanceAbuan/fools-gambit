@@ -22,8 +22,12 @@ the import unless a model is actually used.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import pickle
 import threading
+import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -58,6 +62,19 @@ NN_SIMS: dict[str, int] = {"wandering": 32, "curious": 96, "enlightened": 256}
 # One GPU evaluator; cap concurrent searches so anonymous NN games cannot
 # queue unbounded worker threads behind the model.
 _NN_SLOTS = threading.BoundedSemaphore(2)
+# Bounded negative-cache lifetime: even without a stat change, a repaired
+# bundle is retried after this window.
+LOAD_FAILURE_TTL_S = 300.0
+
+
+def acquire_search_slot(timeout: float = 0.05) -> bool:
+    """Acquire one shared NN evaluator search slot (live games + analysis)."""
+    return _NN_SLOTS.acquire(timeout=timeout)
+
+
+def release_search_slot() -> None:
+    """Release a slot acquired with :func:`acquire_search_slot`."""
+    _NN_SLOTS.release()
 
 
 @dataclass(frozen=True)
@@ -74,6 +91,34 @@ class Champion:
     model_id: str = ""
     source: str = "legacy"
     generation: int | None = None
+
+
+@dataclass(frozen=True)
+class _LoadFailure:
+    """Negative-cache entry tied to legacy head, artifact stat, and TTL."""
+
+    legacy_top_id: str | None
+    fingerprint: tuple[object, ...]
+    expires_at: float
+
+    def matches(self, legacy_top_id: str | None, fingerprint: tuple[object, ...]) -> bool:
+        return (
+            time.monotonic() < self.expires_at
+            and self.legacy_top_id == legacy_top_id
+            and self.fingerprint == fingerprint
+        )
+
+
+@dataclass(frozen=True)
+class _FallbackEntry:
+    """Cached legacy fallback for a broken manifest, with sentinel + TTL."""
+
+    fallback_id: str
+    fingerprint: tuple[object, ...]
+    expires_at: float
+
+    def matches(self, fingerprint: tuple[object, ...]) -> bool:
+        return time.monotonic() < self.expires_at and self.fingerprint == fingerprint
 
 
 def _resolve_ckpt_path(raw: object) -> Path | None:
@@ -135,13 +180,15 @@ class ModelServer:
         self._champion: Champion | None = None
         self._champions: dict[str, Champion] = {}
         self._refs: dict[str, ModelRef] = {}
-        # Failed manifest model_id -> legacy fallback champion model_id. Once a
+        # Failed manifest model_id -> cached legacy fallback entry. Once a
         # manifest fails to load, repeated current()/pinned lookups reuse the
         # cached fallback instead of re-hashing/reloading the broken bundle.
-        self._fallback_ids: dict[str, str] = {}
-        # Failed model_id -> legacy top model_id at failure time. Only
-        # deterministic load failures are cached; transient errors retry.
-        self._failed_models: dict[str, str | None] = {}
+        # Entries carry an artifact/channel stat fingerprint and TTL so a
+        # repaired bundle or new publication is retried.
+        self._fallback_ids: dict[str, _FallbackEntry] = {}
+        # Failed model_id -> failure record. Only deterministic load failures
+        # are cached; transient errors retry immediately.
+        self._failed_models: dict[str, _LoadFailure] = {}
         self._current_id: str | None = None
 
     # -- resolution ---------------------------------------------------------
@@ -216,18 +263,77 @@ class ModelServer:
 
     @staticmethod
     def _permanent_load_error(error: BaseException) -> bool:
-        return isinstance(
+        if isinstance(
             error,
-            (ValueError, KeyError, TypeError, FileNotFoundError, EOFError),
+            (
+                ValueError,
+                KeyError,
+                TypeError,
+                FileNotFoundError,
+                EOFError,
+                RuntimeError,
+                zipfile.BadZipFile,
+                pickle.UnpicklingError,
+            ),
+        ):
+            return True
+        # Bare OSError (no errno) is treated as transient I/O; structural
+        # filesystem errors are deterministic and safe to cache.
+        return isinstance(error, OSError) and error.errno in (
+            errno.ENOENT,
+            errno.EISDIR,
+            errno.ENOTDIR,
+            errno.EINVAL,
+        )
+
+    @staticmethod
+    def _stat_token(path: Path | None) -> tuple[int, int] | None:
+        if path is None:
+            return None
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    @classmethod
+    def _ref_fingerprint(cls, ref: ModelRef) -> tuple[object, ...]:
+        manifest_path = ref.bundle_dir / "manifest.json" if ref.bundle_dir is not None else None
+        return (
+            ref.source,
+            ref.model_id,
+            ref.mtime,
+            ref.tag,
+            str(ref.bundle_dir) if ref.bundle_dir is not None else None,
+            cls._stat_token(manifest_path),
+            cls._stat_token(ref.checkpoint_path),
+            ref.manifest.created_at if ref.manifest is not None else None,
+        )
+
+    def _remember_failure(self, ref: ModelRef, legacy_top_id: str | None) -> None:
+        self._failed_models[ref.model_id] = _LoadFailure(
+            legacy_top_id=legacy_top_id,
+            fingerprint=self._ref_fingerprint(ref),
+            expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
         )
 
     def _failed_cache_matches(self, ref: ModelRef) -> bool:
-        if ref.model_id not in self._failed_models:
+        record = self._failed_models.get(ref.model_id)
+        if record is None:
             return False
-        if self._legacy_top_id() != self._failed_models[ref.model_id]:
+        if not record.matches(self._legacy_top_id(), self._ref_fingerprint(ref)):
             self._failed_models.pop(ref.model_id, None)
             return False
         return True
+
+    def _fallback_entry_matches(self, ref: ModelRef) -> _FallbackEntry | None:
+        entry = self._fallback_ids.get(ref.model_id)
+        if entry is None:
+            return None
+        if not entry.matches(self._ref_fingerprint(ref)):
+            self._fallback_ids.pop(ref.model_id, None)
+            return None
+        return entry
 
     @property
     def loaded(self) -> Champion | None:
@@ -251,8 +357,9 @@ class ModelServer:
             if ref is None:
                 return self._champion  # pointer/channel removed: keep serving memory
             self._refs[ref.model_id] = ref
-            fallback_id = self._fallback_ids.get(ref.model_id)
-            if fallback_id is not None:
+            fallback_entry = self._fallback_entry_matches(ref)
+            if fallback_entry is not None:
+                fallback_id = fallback_entry.fallback_id
                 legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
                 if legacy and legacy[0].model_id != fallback_id:
                     # A newer legacy champion was published while the manifest
@@ -298,27 +405,31 @@ class ModelServer:
                 self._champion = cached
                 self._current_id = cached.model_id
                 return cached
-            fallback_id = self._fallback_ids.get(model_id)
-            if fallback_id is not None:
-                legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
-                if legacy and legacy[0].model_id != fallback_id:
-                    ref = self._refs.get(model_id)
-                    if ref is not None and ref.source == "manifest":
-                        refreshed = self._legacy_fallback(ref)
-                        if refreshed is not None:
-                            self._champion = refreshed
-                            self._current_id = refreshed.model_id
-                            return refreshed
-                    self._fallback_ids.pop(model_id, None)
-                    fallback_id = None
-                else:
-                    fallback = self._champions.get(fallback_id)
-                    if fallback is not None:
-                        self._champion = fallback
-                        self._current_id = fallback.model_id
-                        return fallback
-                    self._fallback_ids.pop(model_id, None)
             ref = self._refs.get(model_id)
+            fallback_entry = self._fallback_ids.get(model_id)
+            if fallback_entry is not None:
+                if ref is None:
+                    ref = self.resolve_model_by_id(model_id)
+                if ref is None or not fallback_entry.matches(self._ref_fingerprint(ref)):
+                    self._fallback_ids.pop(model_id, None)
+                else:
+                    fallback_id = fallback_entry.fallback_id
+                    legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+                    if legacy and legacy[0].model_id != fallback_id:
+                        if ref.source == "manifest":
+                            refreshed = self._legacy_fallback(ref)
+                            if refreshed is not None:
+                                self._champion = refreshed
+                                self._current_id = refreshed.model_id
+                                return refreshed
+                        self._fallback_ids.pop(model_id, None)
+                    else:
+                        fallback = self._champions.get(fallback_id)
+                        if fallback is not None:
+                            self._champion = fallback
+                            self._current_id = fallback.model_id
+                            return fallback
+                        self._fallback_ids.pop(model_id, None)
             if ref is None:
                 ref = self.resolve_model_by_id(model_id)
             if ref is None:
@@ -331,13 +442,14 @@ class ModelServer:
                 log.exception("failed to load pinned model %s", model_id)
                 if ref.source != "manifest":
                     if self._permanent_load_error(exc):
-                        self._failed_models[ref.model_id] = self._legacy_top_id()
+                        self._remember_failure(ref, self._legacy_top_id())
                     return None
                 champion = self._legacy_fallback(ref, cause=exc)
                 if champion is None:
                     return None
             else:
                 self._failed_models.pop(model_id, None)
+                self._fallback_ids.pop(model_id, None)
                 self._champions[model_id] = champion
             self._champion = champion
             self._current_id = champion.model_id
@@ -367,7 +479,7 @@ class ModelServer:
         legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
         if not legacy:
             if cause is not None and self._permanent_load_error(cause):
-                self._failed_models[ref.model_id] = None
+                self._remember_failure(ref, None)
             self._fallback_ids.pop(ref.model_id, None)
             return None
         fallback = legacy[0]
@@ -381,11 +493,15 @@ class ModelServer:
                 if (cause is not None and self._permanent_load_error(cause)) or (
                     self._permanent_load_error(fallback_error)
                 ):
-                    self._failed_models[ref.model_id] = fallback.model_id
+                    self._remember_failure(ref, fallback.model_id)
                 self._fallback_ids.pop(ref.model_id, None)
                 return None
         self._failed_models.pop(ref.model_id, None)
-        self._fallback_ids[ref.model_id] = fallback.model_id
+        self._fallback_ids[ref.model_id] = _FallbackEntry(
+            fallback_id=fallback.model_id,
+            fingerprint=self._ref_fingerprint(ref),
+            expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
+        )
         return champion
 
     def _load_with_fallback(self, ref: ModelRef) -> Champion | None:
@@ -398,9 +514,10 @@ class ModelServer:
             if ref.source == "manifest":
                 return self._legacy_fallback(ref, cause=exc)
             if self._permanent_load_error(exc):
-                self._failed_models[ref.model_id] = self._legacy_top_id()
+                self._remember_failure(ref, self._legacy_top_id())
             return None
         self._failed_models.pop(ref.model_id, None)
+        self._fallback_ids.pop(ref.model_id, None)
         self._champions[ref.model_id] = champion
         return champion
 
@@ -424,7 +541,7 @@ class ModelServer:
         champion = self.champion_for_session(session)
         from training.selfplay import MCTSSearch, SearchConfig
 
-        if not _NN_SLOTS.acquire(timeout=0.05):
+        if not acquire_search_slot(timeout=0.05):
             raise RuntimeError("nn search capacity reached; try again shortly")
         try:
             sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
@@ -434,7 +551,7 @@ class ModelServer:
             )
             return search.search(board).chosen_move
         finally:
-            _NN_SLOTS.release()
+            release_search_slot()
 
     def shutdown(self) -> None:
         """Drop loaded models and free device memory (app shutdown / tests)."""

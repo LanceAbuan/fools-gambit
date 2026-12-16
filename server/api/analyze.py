@@ -92,6 +92,7 @@ QUEUE_FULL_ERROR = "analysis queue is full; retry shortly"
 ANALYSIS_TIME_LIMIT_S = 30.0
 ANALYSIS_HARD_TIMEOUT_S = 45.0
 SHUTDOWN_LOCK_TIMEOUT_S = 2.0
+FOOL_LOCK_TIMEOUT_S = ANALYSIS_TIME_LIMIT_S
 
 _analyze_semaphore: asyncio.Semaphore | None = None
 _ANALYZE_EXECUTOR: ThreadPoolExecutor | None = None
@@ -139,6 +140,10 @@ CacheKey = tuple[str, tuple[str, ...], int, int, int, str]
 
 class _NoChampionError(RuntimeError):
     """No trained champion is available for the Fool engine."""
+
+
+class _SearchCapacityError(RuntimeError):
+    """The shared evaluator is busy or the Fool search timed out."""
 
 
 class _StockfishUnavailableError(RuntimeError):
@@ -496,70 +501,82 @@ def _fool_analyze_sync(
     # Lazy: importing training pulls torch; API boot and non-NN games never pay it.
     from training.selfplay import MCTSSearch, SearchConfig, encode_move, terminal_value
 
-    with _FOOL_LOCK:
+    if not _FOOL_LOCK.acquire(timeout=FOOL_LOCK_TIMEOUT_S):
+        raise _SearchCapacityError("fool analysis busy; retry shortly")
+    try:
         if champion is None:
             champion = model_server.current()
         if champion is None:
             raise _NoChampionError(NO_CHAMPION_ERROR)
+        # Share model_server's evaluator search slots with live NN games so an
+        # analysis request and two game searches cannot over-subscribe the GPU.
+        if not model_server.acquire_search_slot(timeout=0.05):
+            raise _SearchCapacityError("fool analysis capacity reached; retry shortly")
+        try:
+            search = MCTSSearch(
+                champion.evaluator,
+                SearchConfig(num_simulations=visits, root_noise=False),
+            )
+            result = search.search(board)
 
-        search = MCTSSearch(
-            champion.evaluator,
-            SearchConfig(num_simulations=visits, root_noise=False),
-        )
-        result = search.search(board)
+            legal = list(board.legal_moves)
+            visits_by_move = {
+                move: float(result.visit_counts[encode_move(board, move)]) for move in legal
+            }
+            ranked = sorted(legal, key=lambda move: visits_by_move[move], reverse=True)[:multipv]
 
-        legal = list(board.legal_moves)
-        visits_by_move = {move: float(result.visit_counts[encode_move(board, move)]) for move in legal}
-        ranked = sorted(legal, key=lambda move: visits_by_move[move], reverse=True)[:multipv]
+            top: list[dict[str, Any]] = []
+            for move in ranked:
+                san = board.san(move)
+                child = board.copy(stack=False)
+                child.push(move)
+                if child.is_game_over(claim_draw=True):
+                    # Terminal children have exact values; never ask the value head.
+                    q = -terminal_value(child)
+                else:
+                    _logits, values = champion.evaluator.evaluate([child])
+                    q = -float(values[0])  # child is the opponent's turn: negate
+                top.append(
+                    {
+                        "uci": move.uci(),
+                        "san": san,
+                        "visits": int(visits_by_move[move]),
+                        "q": round(q, 4),
+                    }
+                )
 
-        top: list[dict[str, Any]] = []
-        for move in ranked:
-            san = board.san(move)
-            child = board.copy(stack=False)
-            child.push(move)
-            if child.is_game_over(claim_draw=True):
-                # Terminal children have exact values; never ask the value head.
-                q = -terminal_value(child)
-            else:
-                _logits, values = champion.evaluator.evaluate([child])
-                q = -float(values[0])  # child is the opponent's turn: negate
-            top.append(
-                {
-                    "uci": move.uci(),
-                    "san": san,
-                    "visits": int(visits_by_move[move]),
-                    "q": round(q, 4),
-                }
+            best = result.chosen_move
+            if best is None and ranked:
+                best = ranked[0]
+            best_san = board.san(best) if best is not None else None
+            best_uci = best.uci() if best is not None else None
+
+            root_value = float(result.root_value)
+            expected_white = (
+                (root_value + 1.0) / 2.0 if board.turn == chess.WHITE else (1.0 - root_value) / 2.0
             )
 
-        best = result.chosen_move
-        if best is None and ranked:
-            best = ranked[0]
-        best_san = board.san(best) if best is not None else None
-        best_uci = best.uci() if best is not None else None
-
-        root_value = float(result.root_value)
-        expected_white = (
-            (root_value + 1.0) / 2.0 if board.turn == chess.WHITE else (1.0 - root_value) / 2.0
-        )
-
-        return {
-            "available": True,
-            "label": FOOL_LABEL,
-            "checkpoint": str(champion.tag),
-            "elo": float(champion.elo),
-            "visits": visits,
-            "root_value": round(root_value, 4),
-            "score_cp": _cp_from_expected(expected_white),
-            "mate": None,
-            "expected_white": round(expected_white, 4),
-            "best_move": best_uci,
-            "best_san": best_san,
-            "pv": [best_san] if best_san else [],
-            "top": top,
-            "elapsed_ms": None,  # the async wrapper measures wall time
-            "error": None,
-        }
+            return {
+                "available": True,
+                "label": FOOL_LABEL,
+                "checkpoint": str(champion.tag),
+                "elo": float(champion.elo),
+                "visits": visits,
+                "root_value": round(root_value, 4),
+                "score_cp": _cp_from_expected(expected_white),
+                "mate": None,
+                "expected_white": round(expected_white, 4),
+                "best_move": best_uci,
+                "best_san": best_san,
+                "pv": [best_san] if best_san else [],
+                "top": top,
+                "elapsed_ms": None,  # the async wrapper measures wall time
+                "error": None,
+            }
+        finally:
+            model_server.release_search_slot()
+    finally:
+        _FOOL_LOCK.release()
 
 
 async def _fool_entry(
@@ -573,8 +590,16 @@ async def _fool_entry(
     if not await _admit():
         return _unavailable_fool(QUEUE_FULL_ERROR, _elapsed_ms(started))
     try:
-        payload = await _run_analysis(_fool_analyze_sync, board, visits, multipv, champion)
+        payload = await asyncio.wait_for(
+            _run_analysis(_fool_analyze_sync, board, visits, multipv, champion),
+            timeout=ANALYSIS_HARD_TIMEOUT_S,
+        )
+    except TimeoutError:
+        log.error("fool analysis timed out after %.1fs", ANALYSIS_HARD_TIMEOUT_S)
+        return _unavailable_fool("fool analysis timed out", _elapsed_ms(started))
     except _NoChampionError as exc:
+        return _unavailable_fool(str(exc), _elapsed_ms(started))
+    except _SearchCapacityError as exc:
         return _unavailable_fool(str(exc), _elapsed_ms(started))
     except Exception as exc:
         log.exception("fool analysis failed")
@@ -776,13 +801,21 @@ async def _stockfish_entry(board: chess.Board, depth: int, multipv: int) -> dict
 def _pop_engine(timeout: float = SHUTDOWN_LOCK_TIMEOUT_S) -> chess.engine.SimpleEngine | None:
     """Take the warm engine out of the registry (bounded wait for in-flight analysis)."""
     global _sf_engine
-    acquired = _SF_LOCK.acquire(timeout=timeout)
+    if not _SF_LOCK.acquire(timeout=timeout):
+        log.warning("analysis stockfish busy; leaving engine for process teardown")
+        return None
     try:
         proc, _sf_engine = _sf_engine, None
+        return proc
     finally:
-        if acquired:
-            _SF_LOCK.release()
-    return proc
+        _SF_LOCK.release()
+
+
+def startup() -> None:
+    """Reset lifespan-scoped state for a fresh application start."""
+    global _analyze_semaphore
+    _closing.clear()
+    _analyze_semaphore = None
 
 
 async def shutdown() -> bool:

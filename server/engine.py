@@ -54,6 +54,13 @@ def hash_play_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def client_key_for(client_ip: str | None) -> str | None:
+    """One-way client admission bucket persisted with the game row."""
+    if not client_ip:
+        return None
+    return hashlib.sha256(client_ip.encode("utf-8")).hexdigest()
+
+
 def verify_play_token(session: Session, token: str | None) -> bool:
     """Constant-time capability check.
 
@@ -143,9 +150,9 @@ class Session:
     mutation_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, repr=False, compare=False
     )
-    # Client identity for per-IP admission (not persisted; restored rows are
-    # already accounted for by the global cap).
-    client_ip: str | None = field(default=None, repr=False, compare=False)
+    # Hashed client identity for per-IP admission (persisted with the row so
+    # rehydrated active sessions still count against the client's cap).
+    client_key: str | None = field(default=None, repr=False, compare=False)
     # Monotonic per-session write version. Captured into PersistenceSnapshot
     # under ``lock`` so the DB can reject an older racing writer.
     persist_version: int = 0
@@ -219,6 +226,7 @@ class Session:
             version=self.persist_version,
             play_token_hash=self.play_token_hash,
             model_id=self.model_id,
+            client_key=self.client_key,
         )
 
     def persist_snapshot(self) -> PersistenceSnapshot:
@@ -419,13 +427,14 @@ def create_game(
         model_id = ref.model_id
     orientation = color if color != "random" else random.choice(["white", "black"])
     token = new_play_token()
+    client_key = client_key_for(client_ip)
     session = Session(
         id=uuid.uuid4().hex[:12],
         kind="play",
         orientation=orientation,
         opponent=opponent,
         strength=strength,
-        client_ip=client_ip,
+        client_key=client_key,
         play_token=token,
         play_token_hash=hash_play_token(token),
         model_id=model_id,
@@ -434,8 +443,8 @@ def create_game(
         active = [s for s in _sessions.values() if s.status == "active"]
         if len(active) >= MAX_ACTIVE_SESSIONS:
             raise EngineUnavailable("server is at active-game capacity")
-        if client_ip is not None:
-            same_client = sum(1 for s in active if s.client_ip == client_ip)
+        if client_key is not None:
+            same_client = sum(1 for s in active if s.client_key == client_key)
             if same_client >= MAX_ACTIVE_SESSIONS_PER_IP:
                 raise EngineUnavailable("too many active games for this client")
         if opponent == "stockfish":
@@ -780,6 +789,7 @@ def _session_from_row(row: dict[str, Any], ucis: list[str]) -> Session | None:
             str(row["play_token_hash"]) if row.get("play_token_hash") else None
         ),
         model_id=(str(row["model_id"]) if row.get("model_id") else None),
+        client_key=(str(row["client_key"]) if row.get("client_key") else None),
     )
 
 

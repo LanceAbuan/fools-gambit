@@ -688,6 +688,33 @@ def test_reconcile_detects_replacement_when_inode_is_reused(tmp_path: Path):
     assert journal_mod._reconciled_cursor(path, 10, stale_identity) == 0
 
 
+def test_identity_survives_transient_missing_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A vanished-file tick must keep the last identity so a later larger
+    replacement still restarts at its top instead of slicing mid-file."""
+    path = tmp_path / "train_log.jsonl"
+    monkeypatch.setattr(config, "TRAIN_LOG_PATH", path)
+    _write_journal(path, [json.dumps({"message": f"old-{i:02d}"}) for i in range(10)])
+    journal_mod.reset_cursor()
+    journal_mod.delta_from_cursor()
+    old_cursor = journal_mod._cursor
+    assert old_cursor > 0
+    assert journal_mod._identity is not None
+
+    path.unlink()
+    assert journal_mod.delta_from_cursor() == []
+    assert journal_mod._cursor == old_cursor
+    assert journal_mod._identity is not None
+
+    _write_journal(path, [json.dumps({"message": f"new-{i:03d}"}) for i in range(60)])
+    assert path.stat().st_size > old_cursor
+    events = journal_mod.delta_from_cursor()
+    assert [payload["message"] for _kind, payload in events] == [
+        f"new-{i:03d}" for i in range(60)
+    ]
+
+
 def test_reconcile_keeps_cursor_when_a_short_file_simply_grew(tmp_path: Path):
     """A journal shorter than the head window must not look rotated just
     because the 64-byte prefix now contains more bytes than when it was read.

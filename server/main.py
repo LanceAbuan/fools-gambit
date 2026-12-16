@@ -36,6 +36,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
     warmup: asyncio.Task[None] | None = None
     try:
+        analyze.startup()
         await asyncio.to_thread(db.migrate)
         backfilled = await asyncio.to_thread(db.backfill_arena)
         if backfilled:

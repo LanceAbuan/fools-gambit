@@ -54,6 +54,8 @@ async def game_pgn(gid: str, request: Request) -> PlainTextResponse:
         raise HTTPException(status_code=404, detail=f"game {gid} not found") from None
     require_play_token(session, request)
     async with session.mutation_lock:
+        if not engine.is_current_session(session):
+            raise HTTPException(status_code=409, detail="game state changed; retry")
         require_play_token(session, request)
         pgn = session.pgn
     return PlainTextResponse(pgn, media_type="text/pgn")
