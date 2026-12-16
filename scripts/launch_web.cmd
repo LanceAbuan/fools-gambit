@@ -65,7 +65,7 @@ if defined LAN_MODE (
 )
 
 set "PYTHONPATH=%ROOT%"
-"%PYTHON%" -m uvicorn server.main:app --host "%HOST%" --port 8000 ^
+"%PYTHON%" -m uvicorn server.main:app --host "%HOST%" --port 8000 --ws-max-size 65536 ^
   >> "%ROOT%\data\web.out.log" 2>> "%ROOT%\data\web.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"
 popd

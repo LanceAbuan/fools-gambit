@@ -68,6 +68,22 @@ _conn_lock = threading.Lock()
 _train_feed_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
     WeakKeyDictionary()
 )
+# One send lock per socket: multiple topic pumps and direct control frames
+# must not call ws.send_json concurrently on the same Starlette WebSocket.
+_send_locks: WeakKeyDictionary[WebSocket, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _send_lock(ws: WebSocket) -> asyncio.Lock:
+    lock = _send_locks.get(ws)
+    if lock is None:
+        lock = asyncio.Lock()
+        _send_locks[ws] = lock
+    return lock
+
+
+async def _ws_send_json(ws: WebSocket, payload: dict[str, Any]) -> None:
+    async with _send_lock(ws):
+        await ws.send_json(payload)
 
 
 def train_feed_lock() -> asyncio.Lock:
@@ -197,7 +213,7 @@ async def _pump(owner: Hub, topic: str, sub: _Subscriber) -> None:
         message = await sub.queue.get()
         started = time.perf_counter()
         try:
-            await sub.ws.send_json(message)
+            await _ws_send_json(sub.ws, message)
         except Exception:
             log.warning("hub: send failed on %s; dropping subscriber", topic, exc_info=True)
             await owner.unsubscribe(topic, sub.ws)
@@ -264,8 +280,13 @@ class Hub:
                 )
             seq = self._seq.get(topic, 0) + 1
             self._seq[topic] = seq
-            sub.queue.put_nowait(
-                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()}
+            # Route through _enqueue so a full queue drops the slow consumer
+            # (1013 + unsubscribe) instead of raising QueueFull out of the
+            # subscribe endpoint.
+            self._enqueue(
+                sub,
+                {"seq": seq, "topic": topic, "type": mtype, "payload": payload, "ts": _now()},
+                topic,
             )
             # Keep the task reference assignment inside the lock: a queue
             # overflow drop must never see a registered subscriber with no pump.
@@ -397,6 +418,23 @@ class Hub:
                 topic,
             )
 
+    async def revoke_topic(self, topic: str, *, code: int = 1008) -> int:
+        """Disconnect every subscriber of a topic (token rotation)."""
+        async with self._lock:
+            connections = self._subs.pop(topic, {})
+        if not connections:
+            return 0
+        for ws, sub in connections.items():
+            if sub.task is not None:
+                sub.task.cancel()
+            try:
+                await asyncio.wait_for(
+                    ws.close(code=code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                )
+            except Exception:
+                log.warning("hub: revoke close failed for %s", topic, exc_info=True)
+        return len(connections)
+
     async def close(self) -> None:
         """Drop every subscriber and cancel its pump (app shutdown).
 
@@ -424,8 +462,9 @@ hub = Hub()
 
 
 async def _reject(ws: WebSocket, message: str) -> None:
-    await ws.send_json(
-        {"seq": 0, "topic": "", "type": "error", "payload": {"message": message}, "ts": _now()}
+    await _ws_send_json(
+        ws,
+        {"seq": 0, "topic": "", "type": "error", "payload": {"message": message}, "ts": _now()},
     )
 
 
@@ -505,14 +544,15 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 if topic in joined:
                     await hub.unsubscribe(topic, ws)
                     joined.discard(topic)
-                await ws.send_json(
+                await _ws_send_json(
+                    ws,
                     {
                         "seq": 0,
                         "topic": topic,
                         "type": "unsubscribed",
                         "payload": {},
                         "ts": _now(),
-                    }
+                    },
                 )
                 continue
             if raw.get("type") != "subscribe":
@@ -539,22 +579,28 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 if not engine.verify_play_token(session, token):
                     await _reject(ws, "invalid play token")
                     continue
-            if topic.startswith("game:"):
-                # Serialize with the mutation/persist/broadcast critical
-                # section: the snapshot cannot be older than a live frame the
-                # client is about to receive, and a session evicted by a failed
-                # write is never subscribed in its detached state.
-                async with session.mutation_lock:
-                    if not engine.is_current_session(session):
-                        await _reject(ws, "game state changed; retry")
-                        continue
-                    await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
-            elif topic == "train":
-                await _subscribe_train(ws)
-            else:  # lobby
-                await hub.subscribe_snapshot(
-                    topic, ws, "lobby", {"active_games": lobby_state()}
-                )
+            try:
+                if topic.startswith("game:"):
+                    # Serialize with the mutation/persist/broadcast critical
+                    # section: the snapshot cannot be older than a live frame the
+                    # client is about to receive, and a session evicted by a failed
+                    # write is never subscribed in its detached state.
+                    async with session.mutation_lock:
+                        if not engine.is_current_session(session):
+                            await _reject(ws, "game state changed; retry")
+                            continue
+                        await hub.subscribe_snapshot(topic, ws, "state", session.snapshot())
+                elif topic == "train":
+                    await _subscribe_train(ws)
+                else:  # lobby
+                    await hub.subscribe_snapshot(
+                        topic, ws, "lobby", {"active_games": lobby_state()}
+                    )
+            except BaseException:
+                # A cancelled/failed subscribe (e.g. during train backlog send)
+                # must not leave an orphaned hub subscriber/pump behind.
+                await hub.unsubscribe(topic, ws)
+                raise
             joined.add(topic)
     except WebSocketDisconnect:
         pass

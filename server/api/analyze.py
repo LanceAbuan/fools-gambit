@@ -325,7 +325,11 @@ _CACHE = _ResponseCache()
 
 def _clamp_int(value: Any, low: int, high: int) -> int:
     """Coerce ``value`` to int and clamp it into ``[low, high]``."""
-    return max(low, min(high, int(value)))
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("must be an integer") from exc
+    return max(low, min(high, number))
 
 
 def _elapsed_ms(started: float) -> int:
@@ -465,7 +469,12 @@ def _terminal_entries(board: chess.Board, engines: list[EngineName], depth: int)
 # ---------------------------------------------------------------------------
 
 
-def _fool_analyze_sync(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+def _fool_analyze_sync(
+    board: chess.Board,
+    visits: int,
+    multipv: int,
+    champion: Any = None,
+) -> dict[str, Any]:
     """Blocking Fool analysis: one MCTS root, then mover-POV q for each top move.
 
     Runs on a worker thread under :data:`_FOOL_LOCK`. Values follow the training
@@ -476,7 +485,8 @@ def _fool_analyze_sync(board: chess.Board, visits: int, multipv: int) -> dict[st
     from training.selfplay import MCTSSearch, SearchConfig, encode_move, terminal_value
 
     with _FOOL_LOCK:
-        champion = model_server.current()
+        if champion is None:
+            champion = model_server.current()
         if champion is None:
             raise _NoChampionError(NO_CHAMPION_ERROR)
 
@@ -540,13 +550,18 @@ def _fool_analyze_sync(board: chess.Board, visits: int, multipv: int) -> dict[st
         }
 
 
-async def _fool_entry(board: chess.Board, visits: int, multipv: int) -> dict[str, Any]:
+async def _fool_entry(
+    board: chess.Board,
+    visits: int,
+    multipv: int,
+    champion: Any = None,
+) -> dict[str, Any]:
     """Fool report for one board; failures become an unavailable entry, never a 500."""
     started = time.perf_counter()
     if not await _admit():
         return _unavailable_fool(QUEUE_FULL_ERROR, _elapsed_ms(started))
     try:
-        payload = await _run_analysis(_fool_analyze_sync, board, visits, multipv)
+        payload = await _run_analysis(_fool_analyze_sync, board, visits, multipv, champion)
     except _NoChampionError as exc:
         return _unavailable_fool(str(exc), _elapsed_ms(started))
     except Exception as exc:
@@ -795,8 +810,11 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     # Fool analysis depends on the loaded champion, so a promotion must not
     # serve the previous champion's cached best moves/Elo for the TTL window.
     champion_token = "fool=none"
+    champion = None
     if "fool" in engines:
-        champion = model_server.current()
+        # Resolve/load off the event loop; a promotion can otherwise run
+        # torch.load + bundle hashing on the loop thread.
+        champion = await asyncio.to_thread(model_server.current)
         if champion is not None:
             champion_token = f"{champion.tag}:{champion.mtime}"
     cache_key: CacheKey = (
@@ -818,7 +836,7 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     else:
         tasks: dict[str, Any] = {}
         if "fool" in engines:
-            tasks["fool"] = _fool_entry(board, body.visits, body.multipv)
+            tasks["fool"] = _fool_entry(board, body.visits, body.multipv, champion)
         if "stockfish" in engines:
             tasks["stockfish"] = _stockfish_entry(board, body.depth, body.multipv)
         results = await asyncio.gather(*tasks.values())

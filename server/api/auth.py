@@ -34,7 +34,11 @@ def admin_token_valid(candidate: str | None) -> bool:
     """Constant-time admin check; an unconfigured admin surface is closed."""
     if not config.ADMIN_TOKEN or not candidate:
         return False
-    return secrets.compare_digest(candidate, config.ADMIN_TOKEN)
+    # compare_digest on str raises TypeError for non-ASCII header values;
+    # compare UTF-8 bytes so malformed tokens fail closed as 403.
+    return secrets.compare_digest(
+        candidate.encode("utf-8"), config.ADMIN_TOKEN.encode("utf-8")
+    )
 
 
 def require_admin(x_admin_token: str = Header(default="")) -> None:
