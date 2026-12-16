@@ -235,6 +235,11 @@ class ModelServer:
                 if legacy and legacy[0].model_id != fallback_id:
                     # A newer legacy champion was published while the manifest
                     # stayed broken; refresh instead of serving the stale one.
+                    refreshed = self._legacy_fallback(ref)
+                    if refreshed is not None:
+                        self._champion = refreshed
+                        self._current_id = refreshed.model_id
+                        return refreshed
                     self._fallback_ids.pop(ref.model_id, None)
                     fallback_id = None
                 else:
@@ -269,6 +274,13 @@ class ModelServer:
             if fallback_id is not None:
                 legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
                 if legacy and legacy[0].model_id != fallback_id:
+                    ref = self._refs.get(model_id)
+                    if ref is not None and ref.source == "manifest":
+                        refreshed = self._legacy_fallback(ref)
+                        if refreshed is not None:
+                            self._champion = refreshed
+                            self._current_id = refreshed.model_id
+                            return refreshed
                     self._fallback_ids.pop(model_id, None)
                     fallback_id = None
                 else:
