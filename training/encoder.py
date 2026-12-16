@@ -229,13 +229,17 @@ def encode_batch(
         prev_boards = [None] * len(boards)
     if len(prev_boards) != len(boards):
         raise ValueError("prev_boards length must match boards length")
-    if fastpath_enabled() and all(prev is None for prev in prev_boards):
-        # M3 fast path: one FFI call, bit-exact with the loop below for
-        # prev_board=None rows. The bridge FEN uses en_passant="fen" so the RAW
-        # ep square survives (python-chess's default "legal" mode drops ep
-        # squares with no legal capture, which would zero plane 28).
+    if fastpath_enabled():
+        # M3 fast path: one FFI call, bit-exact with the loop below (including
+        # previous-board history planes). The bridge FEN uses en_passant="fen"
+        # so the RAW ep square survives (python-chess's default "legal" mode
+        # drops ep squares with no legal capture, which would zero plane 28).
         gc = import_gambit_core()
-        return gc.encode_batch([b.fen(en_passant="fen") for b in boards])
+        fens = [b.fen(en_passant="fen") for b in boards]
+        if all(prev is None for prev in prev_boards):
+            return gc.encode_batch(fens)
+        prev_fens = [p.fen() if p is not None else None for p in prev_boards]
+        return gc.encode_batch(fens, prev_fens)
     return np.stack([encode_state(b, p) for b, p in zip(boards, prev_boards)])
 
 

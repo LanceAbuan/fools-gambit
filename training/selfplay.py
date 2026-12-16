@@ -373,7 +373,10 @@ class MCTS:
                 # Stockfish locked by another thread — use NN only
                 return nn_value
             try:
-                self.stockfish._engine.set_fen_position(board.fen())
+                # Keep StockfishPlayer's position cache coherent with direct
+                # engine calls; bypassing _sync_engine_to_fen made later
+                # get_move/get_evaluation calls skip a needed FEN reset.
+                self.stockfish._sync_engine_to_fen(board.fen())
                 info = self.stockfish._engine.get_evaluation()
                 sf_cp = 0
                 if info['type'] == 'cp':
@@ -940,6 +943,10 @@ class BatchNNEvaluator:
         # 104-plane (encoder v2) model is fed `encode_batch_v2`, everything
         # else keeps the v1 `encode_batch`.
         self._encoder_version = encoder_version_for_model(model)
+        self.encoder_version = self._encoder_version
+        # Both encoders encode move-history planes; leaf boards reconstructed
+        # from bare FENs (the Rust search bridge) would lose them.
+        self.requires_move_stack = True
 
     def evaluate(self, boards: Sequence[chess.Board]) -> tuple[np.ndarray, np.ndarray]:
         if not boards:
@@ -980,6 +987,18 @@ def build_search(
     if config.search_backend == "rust":
         from .rust_search import RustMCTSSearch  # deferred: the wheel is optional
 
+        encoder_version = getattr(
+            evaluator, "encoder_version", getattr(evaluator, "_encoder_version", 1)
+        )
+        if getattr(evaluator, "requires_move_stack", False) and encoder_version == 1:
+            # The Rust bridge sends leaf FENs without a move stack, so a v1
+            # evaluator's previous-board planes would be zeroed. Reroute to the
+            # python search, which preserves the move stack end to end.
+            log.warning(
+                "[SEARCH] search_backend='rust' cannot preserve v1 previous-board "
+                "history on FEN leaves; using python search instead"
+            )
+            return MCTSSearch(evaluator, config, rng=rng)
         return RustMCTSSearch(evaluator, config, rng=rng)
     return MCTSSearch(evaluator, config, rng=rng)
 
@@ -1706,14 +1725,27 @@ def parallel_self_play(
     if parallel_games <= 1 or num_games <= 1:
         sequential: list[SelfPlayResult] = []
         for index in range(num_games):
-            sequential.append(
-                self_play_game(
-                    evaluator,
-                    config,
-                    rng,
-                    stream=stream.for_game(index) if stream is not None else None,
+            game_stream = stream.for_game(index) if stream is not None else None
+            try:
+                sequential.append(
+                    self_play_game(
+                        evaluator,
+                        config,
+                        rng,
+                        stream=game_stream,
+                    )
                 )
-            )
+            except Exception:
+                if game_stream is not None:
+                    try:
+                        game_stream.end("*", 0)
+                    except Exception:
+                        log.debug(
+                            "could not close failed sequential game slot %d",
+                            index,
+                            exc_info=True,
+                        )
+                raise
             if stream is not None:
                 stream.progress()
         return sequential
@@ -1788,8 +1820,9 @@ class ArenaConfig:
     # games in completion order — the decision math is unchanged.
     parallel: int = 1
     # Search backend for the gate games: "python" (legacy MCTSSearch) or
-    # "rust" (gambit_core, ~10x faster). Rust leaf evaluation is history-free
-    # exactly like the python arena path, so gate fidelity is unchanged.
+    # "rust" (gambit_core, ~10x faster). History-dependent evaluators are
+    # rerouted to the python search (Rust leaves carry bare FENs), so model
+    # gate fidelity is unchanged; stub/history-free evaluators use Rust.
     search_backend: str = "python"
     sprt_early_stop: bool = False
     sprt_elo0: float = 0.0

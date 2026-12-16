@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from collections.abc import Mapping
@@ -88,8 +89,13 @@ class TrainingJournal:
         if self.path.exists():
             self.path.replace(self._rotated(1))
 
-    def append(self, event: Mapping[str, Any]) -> None:
-        """Append one event line; `ts` is stamped here when absent."""
+    def append(self, event: Mapping[str, Any], *, durable: bool = False) -> None:
+        """Append one event line; `ts` is stamped here when absent.
+
+        ``durable=True`` fsyncs the line before returning. Live move frames stay
+        flush-only (per-ply fsync would dominate game throughput); gate events
+        that back a committed transaction use durable appends.
+        """
         record = dict(event)
         record.setdefault("ts", time.time())
         line = json.dumps(record, sort_keys=True, default=str)
@@ -104,6 +110,8 @@ class TrainingJournal:
                 handle = self._open_locked()
             handle.write(line + "\n")
             handle.flush()
+            if durable:
+                os.fsync(handle.fileno())
         log.debug("[JOURNAL] %s: %s", self.path, record.get("kind"))
 
     def close(self) -> None:

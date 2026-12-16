@@ -5,7 +5,7 @@
 //!   bitboard engine): `legal_moves()`, `make_move(uci)`, `in_check()`,
 //!   `is_terminal()`, `fen()`, `perft(d)`, `encode()`, `legal_mask()`
 //! - `perft(fen, depth)` — perft harness
-//! - `encode_batch(fens) -> (N, 29, 8, 8) float32` — bit-exact port of
+//! - `encode_batch(fens, prev_fens=None) -> (N, 29, 8, 8) float32` — bit-exact port of
 //!   `training/encoder.py` (`encode_batch(boards, prev_boards=None)`)
 //! - `legal_masks(fens) -> (N, 4672) float32` — bit-exact `legal_mask`
 //! - `legal_moves(fen)`, `make_move(fen, uci)`, `step_batch(fens, ucis)`,
@@ -168,18 +168,35 @@ fn perft(fen: &str, depth: u32) -> PyResult<u64> {
     position::perft_fen(fen, depth).map_err(PyValueError::new_err)
 }
 
-/// `encode_batch(fens) -> (N, 29, 8, 8) float32` — bit-exact port of
-/// `training.encoder.encode_batch(boards, prev_boards=None)` (history planes
-/// are zero; the FEN-based API carries no history).
+/// `encode_batch(fens, prev_fens=None) -> (N, 29, 8, 8) float32` — bit-exact port of
+/// `training.encoder.encode_batch(boards, prev_boards)`: each optional
+/// `prev_fens[i]` fills history planes 12-23; None keeps them zero.
 #[pyfunction]
-fn encode_batch<'py>(py: Python<'py>, fens: Vec<String>) -> PyResult<Bound<'py, PyArray4<f32>>> {
+#[pyo3(signature = (fens, prev_fens=None))]
+fn encode_batch<'py>(
+    py: Python<'py>,
+    fens: Vec<String>,
+    prev_fens: Option<Vec<Option<String>>>,
+) -> PyResult<Bound<'py, PyArray4<f32>>> {
     let n = fens.len();
+    if prev_fens.as_ref().is_some_and(|prev| prev.len() != n) {
+        return Err(PyValueError::new_err(
+            "prev_fens length must match fens length",
+        ));
+    }
     let mut data = vec![0f32; n * encoder::NUM_PLANES * 64];
     let block = encoder::NUM_PLANES * 64;
     let parsed: Result<Vec<[f32; encoder::NUM_PLANES * 64]>, String> = py.detach(|| {
-        fens.iter()
-            .map(|fen| Position::from_fen(fen).map(|pos| encoder::encode_planes(&pos)))
-            .collect()
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let pos = Position::from_fen(&fens[i])?;
+            let prev = match prev_fens.as_ref().and_then(|list| list[i].as_deref()) {
+                Some(prev_fen) => Some(Position::from_fen(prev_fen)?),
+                None => None,
+            };
+            rows.push(encoder::encode_planes_with_prev(&pos, prev.as_ref()));
+        }
+        Ok(rows)
     });
     for (i, planes) in parsed.map_err(PyValueError::new_err)?.into_iter().enumerate() {
         data[i * block..(i + 1) * block].copy_from_slice(&planes);

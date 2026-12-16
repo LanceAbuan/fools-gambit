@@ -216,7 +216,7 @@ class TestEncodeBatchBridge:
         assert fast.shape == slow.shape
         assert np.array_equal(fast, slow), "encode_batch fast path diverged (ep bridge?)"
 
-    def test_bridge_skipped_when_history_present(self):
+    def test_bridge_with_history_present_matches_slow(self):
         boards = [chess.Board(), chess.Board()]
         prevs = [None, chess.Board()]
         fp.enable_fastpath()
@@ -224,6 +224,20 @@ class TestEncodeBatchBridge:
         fp.disable_fastpath()
         slow = encode_batch(boards, prev_boards=prevs)
         assert np.array_equal(fast, slow)
+
+    def test_bridge_distinct_previous_position_matches_slow(self):
+        prev = chess.Board()
+        after = chess.Board()
+        after.push_uci("e2e4")
+        boards = [after, after.copy()]
+        prevs = [prev, None]
+        fp.enable_fastpath()
+        fast = encode_batch(boards, prev_boards=prevs)
+        fp.disable_fastpath()
+        slow = encode_batch(boards, prev_boards=prevs)
+        assert np.array_equal(fast, slow)
+        assert float(np.abs(fast[0, 12:24]).sum()) > 0.0
+        assert float(np.abs(fast[1, 12:24]).sum()) == 0.0
 
 
 # ---------------------------------------------------------------------------

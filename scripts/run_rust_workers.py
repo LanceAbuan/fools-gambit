@@ -155,8 +155,14 @@ def main() -> int:
                     code = proc.returncode
                     print(f"[fleet] w{entry['slot']} exited code={code}", flush=True)
                     entry["proc"] = None
+                    if code == 0 and deadline is not None and now >= deadline:
+                        continue  # clean shutdown at the supervisor deadline
                     if code == 0:
-                        continue  # clean shutdown (deadline) - do not restart
+                        print(
+                            f"[fleet] w{entry['slot']} exited cleanly before deadline; "
+                            "treating as unexpected and restarting",
+                            flush=True,
+                        )
                     entry["restarts"] += 1
                     if entry["restarts"] > args.max_restarts:
                         print(
@@ -190,6 +196,11 @@ def main() -> int:
                 e["restarts"] > args.max_restarts for e in slots
             ):
                 print("[fleet] all slots exhausted; supervisor exiting", flush=True)
+                return 1
+            if alive == 0 and all(
+                e["proc"] is None and e["restarts"] > args.max_restarts for e in slots
+            ):
+                print("[fleet] no live workers remain; supervisor exiting", flush=True)
                 return 1
             time.sleep(POLL_SECONDS)
     except KeyboardInterrupt:

@@ -308,6 +308,40 @@ class TestLiveStreaming:
         ends = [e for e in journal.read() if e["kind"] == "game_end"]
         assert any(e["game"] == 1 and e["result"] == "*" for e in ends)
 
+    def test_failed_sequential_game_closes_its_live_slot(self, tmp_path, monkeypatch):
+        import training.selfplay as selfplay_mod
+
+        journal = TrainingJournal(tmp_path / "seq-fail.jsonl")
+        stream = StreamContext(journal=journal, run_id="live-run", regime="scratch")
+
+        def fake_self_play(evaluator, config, rng, stream=None):
+            del evaluator, config, rng, stream
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(selfplay_mod, "self_play_game", fake_self_play)
+        with pytest.raises(RuntimeError, match="boom"):
+            parallel_self_play(
+                tiny_model_evaluator(), 1, STREAM_CONFIG, parallel_games=1, stream=stream
+            )
+        ends = [e for e in journal.read() if e["kind"] == "game_end"]
+        assert any(e["game"] == 0 and e["result"] == "*" for e in ends)
+
+    def test_journal_max_game_slot_scans_active_and_backups(self, tmp_path):
+        from training.pipeline import _journal_max_game_slot
+
+        journal = TrainingJournal(tmp_path / "slots.jsonl", max_bytes=600, backup_count=2)
+        try:
+            journal.append({"kind": "live", "run_id": "run-a", "game": 7, "ply": 1})
+            for i in range(12):
+                journal.append(
+                    {"kind": "live", "run_id": "run-b", "game": 100 + i, "ply": 1}
+                )
+            assert _journal_max_game_slot(journal, "run-a") == 7
+            assert _journal_max_game_slot(journal, "run-b") == 111
+            assert _journal_max_game_slot(journal, "missing") == -1
+        finally:
+            journal.close()
+
     def test_streaming_disabled_emits_nothing(self, tmp_path):
         journal = TrainingJournal(tmp_path / "quiet.jsonl")
         stream = StreamContext(journal=journal, run_id="r", regime="scratch", enabled=False)

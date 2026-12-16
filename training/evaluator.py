@@ -84,6 +84,9 @@ class QueuedNNEvaluator:
                 raise ValueError("either model or forward_fn is required")
             self._forward = _model_forward(model, device)
             self.encoder_version = encoder_version_for_model(model)
+        # Both encoders need move-stack history planes; the Rust search bridge
+        # reconstructs leaf boards from bare FENs.
+        self.requires_move_stack = True
         self._max_batch_size = int(max_batch_size)
         self._collect_window_seconds = float(collect_window_seconds)
         self._queue: queue.Queue[_EvalRequest] = queue.Queue()

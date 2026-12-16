@@ -82,6 +82,15 @@ fn to_perspective(sq: usize, flip: bool) -> usize {
 /// (index = (plane * 8 + rank) * 8 + file). Bit-exact with
 /// `training.encoder.encode_state(board, prev_board=None)`.
 pub fn encode_planes(pos: &Position) -> [f32; NUM_PLANES * 64] {
+    encode_planes_with_prev(pos, None)
+}
+
+/// Encode one position with an optional previous position for planes 12-23.
+/// Bit-exact with `training.encoder.encode_state(board, prev_board)`.
+pub fn encode_planes_with_prev(
+    pos: &Position,
+    prev: Option<&Position>,
+) -> [f32; NUM_PLANES * 64] {
     let mut tensor = [0f32; NUM_PLANES * 64];
     let board = pos.board();
     let flip = board.side_to_move() == Color::Black;
@@ -91,7 +100,11 @@ pub fn encode_planes(pos: &Position) -> [f32; NUM_PLANES * 64] {
     // training.encoder.PIECE_ORDER and the chess crate's Piece::to_index().
     write_piece_planes(pos, flip, stm, 0, &mut tensor);
 
-    // Planes 12-23: history planes stay zero (no prev_board in this API).
+    // Planes 12-23: previous-position pieces classified by the CURRENT side to
+    // move, matching python `_piece_planes(prev_board, flip, 12, tensor, turn)`.
+    if let Some(previous) = prev {
+        write_piece_planes(previous, flip, stm, 12, &mut tensor);
+    }
 
     // Planes 24-27: castling rights (cleaned like python-chess), all at [0, 0].
     let (our_ks, our_qs) = pos.clean_castling_rights(stm);
