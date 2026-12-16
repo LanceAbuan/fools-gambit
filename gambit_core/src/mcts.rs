@@ -109,6 +109,11 @@ pub trait Evaluator {
     ) -> (Vec<f32>, Vec<f32>) {
         self.evaluate(batch)
     }
+
+    /// True once the evaluator captured a fatal error; searches abort early.
+    fn has_error(&self) -> bool {
+        false
+    }
 }
 
 /// Outcome of one root search — the python `MCTSResult` contract.
@@ -478,7 +483,7 @@ fn search_impl(
     // Simulations in waves.
     let mut remaining = cfg.num_simulations;
     let batch = cfg.batch_size.max(1);
-    while remaining > 0 {
+    while remaining > 0 && !evaluator.has_error() {
         let wave = (remaining as usize).min(batch);
         // (path, leaf position, node, history path) per in-wave leaf;
         // terminals are backed up immediately.

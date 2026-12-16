@@ -3,7 +3,7 @@ from __future__ import annotations
 from starlette.datastructures import Headers
 
 from server import config
-from server.clientip import resolve_client_ip
+from server.clientip import resolve_client_ip, resolve_scheme
 
 
 def test_forwarded_headers_only_trusted_from_trusted_proxy(monkeypatch):
@@ -60,3 +60,21 @@ def test_duplicate_forwarded_headers_fail_closed(monkeypatch):
         ]
     )
     assert resolve_client_ip("127.0.0.1", duplicate_cf) == "127.0.0.1"
+
+
+def test_forwarded_proto_only_trusted_single_header(monkeypatch):
+    monkeypatch.setattr(config, "TRUSTED_PROXIES", ["127.0.0.1"])
+    assert resolve_scheme("127.0.0.1", {"x-forwarded-proto": "https"}) == "https"
+    assert (
+        resolve_scheme("127.0.0.1", {"x-forwarded-proto": "http, https"}) == "https"
+    )
+    assert resolve_scheme("127.0.0.1", {"x-forwarded-proto": "javascript"}) == "http"
+    # Direct public clients cannot spoof the scheme.
+    assert resolve_scheme("198.51.100.7", {"x-forwarded-proto": "https"}) == "http"
+    duplicate = Headers(
+        raw=[
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-proto", b"http"),
+        ]
+    )
+    assert resolve_scheme("127.0.0.1", duplicate) == "http"

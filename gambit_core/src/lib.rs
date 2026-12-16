@@ -707,6 +707,10 @@ impl PyBatchCallback {
 }
 
 impl Evaluator for PyBatchCallback {
+    fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
     fn evaluate(&mut self, batch: &[Position]) -> (Vec<f32>, Vec<f32>) {
         let n = batch.len();
         if self.error.is_some() {

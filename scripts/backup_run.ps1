@@ -114,15 +114,22 @@ try {
     }
 
     # Champion pointers: keep the regime-level and run-level files distinct.
+    # Resolve checkpoints from the EXACT pointer snapshot that was copied so a
+    # concurrent promotion cannot pair an old pointer with a new checkpoint.
     $regimeChampion = Join-Path $Root 'runs\scratch\champion.json'
     $runChampion = Join-Path $Run 'champion.json'
-    if (Test-Path $regimeChampion) {
-        $entry = Copy-Verified $regimeChampion (Join-Path $Dest 'champion-regime.json')
+    $championPointers = @()
+    if (Test-Path -LiteralPath $regimeChampion -PathType Leaf) {
+        $backupPointer = Join-Path $Dest 'champion-regime.json'
+        $entry = Copy-Verified $regimeChampion $backupPointer
         if ($entry) { $manifest.files += $entry }
+        $championPointers += @{ Source = $regimeChampion; Backup = $backupPointer }
     }
-    if (Test-Path $runChampion) {
-        $entry = Copy-Verified $runChampion (Join-Path $Dest 'champion-run.json')
+    if (Test-Path -LiteralPath $runChampion -PathType Leaf) {
+        $backupPointer = Join-Path $Dest 'champion-run.json'
+        $entry = Copy-Verified $runChampion $backupPointer
         if ($entry) { $manifest.files += $entry }
+        $championPointers += @{ Source = $runChampion; Backup = $backupPointer }
     }
 
     # Small data files.
@@ -150,19 +157,24 @@ try {
             Sort-Object Name | Select-Object -Last 8 |
             ForEach-Object { $checkpointFiles[$_.FullName] = $_ }
     }
-    foreach ($pointerPath in @($regimeChampion, $runChampion)) {
-        if (-not (Test-Path $pointerPath)) { continue }
+    foreach ($pointerInfo in $championPointers) {
+        $pointerPath = if ($DryRun) { $pointerInfo.Source } else { $pointerInfo.Backup }
+        if (-not (Test-Path -LiteralPath $pointerPath -PathType Leaf)) {
+            throw ("champion pointer snapshot missing: {0}" -f $pointerPath)
+        }
         try {
-            $pointer = Get-Content $pointerPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            $pointer = Get-Content -LiteralPath $pointerPath -Raw -ErrorAction Stop | ConvertFrom-Json
             $raw = [string]$pointer.checkpoint_path
-            if ($raw) {
-                $champPath = if ([System.IO.Path]::IsPathRooted($raw)) { $raw } else { Join-Path $Root $raw }
-                if (Test-Path $champPath) {
-                    $champItem = Get-Item $champPath
-                    $checkpointFiles[$champItem.FullName] = $champItem
-                    $protectedCheckpointNames += $champItem.Name
-                }
+            if (-not $raw) {
+                throw "pointer has no checkpoint_path"
             }
+            $champPath = if ([System.IO.Path]::IsPathRooted($raw)) { $raw } else { Join-Path $Root $raw }
+            if (-not (Test-Path -LiteralPath $champPath -PathType Leaf)) {
+                throw ("champion checkpoint missing: {0}" -f $champPath)
+            }
+            $champItem = Get-Item -LiteralPath $champPath
+            $checkpointFiles[$champItem.FullName] = $champItem
+            $protectedCheckpointNames += $champItem.Name
         }
         catch {
             throw ("could not resolve champion checkpoint from {0}: {1}" -f $pointerPath, $_.Exception.Message)
@@ -174,49 +186,62 @@ try {
     }
 
     # SQLite archive: use SQLite's online backup API so WAL state is consistent.
-    # Resolve FSG_ARCHIVE_DB override or the run's effective archive path first.
+    # Fail closed on an explicitly configured path that is missing/unreadable;
+    # only fall back to data\gambit.db when no archive path was configured.
     $dbSource = $null
     if ($env:FSG_ARCHIVE_DB) {
         $candidate = [string]$env:FSG_ARCHIVE_DB
         if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $Root $candidate }
-        if (Test-Path $candidate) { $dbSource = (Get-Item $candidate).FullName }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw ("configured FSG_ARCHIVE_DB not found: {0}" -f $candidate)
+        }
+        $dbSource = (Get-Item -LiteralPath $candidate).FullName
     }
-    if (-not $dbSource -and (Test-Path $runMeta)) {
+    if (-not $dbSource -and (Test-Path -LiteralPath $runMeta -PathType Leaf)) {
         try {
-            $runMetaJson = Get-Content $runMeta -Raw -ErrorAction Stop | ConvertFrom-Json
-            $configured = [string]$runMetaJson.effective_profile.archive_db_path
-            if ($configured) {
-                $candidate = if ([System.IO.Path]::IsPathRooted($configured)) { $configured } else { Join-Path $Root $configured }
-                if (Test-Path $candidate) { $dbSource = (Get-Item $candidate).FullName }
-            }
+            $runMetaJson = Get-Content -LiteralPath $runMeta -Raw -ErrorAction Stop | ConvertFrom-Json
         }
-        catch { }
+        catch {
+            throw ("could not read run metadata {0}: {1}" -f $runMeta, $_.Exception.Message)
+        }
+        $configured = [string]$runMetaJson.effective_profile.archive_db_path
+        if ($configured) {
+            $candidate = if ([System.IO.Path]::IsPathRooted($configured)) { $configured } else { Join-Path $Root $configured }
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                throw ("configured archive_db_path not found: {0}" -f $candidate)
+            }
+            $dbSource = (Get-Item -LiteralPath $candidate).FullName
+        }
     }
-    if (-not $dbSource) { $dbSource = Join-Path $Root 'data\gambit.db' }
-    if (Test-Path $dbSource) {
-        if ($DryRun) {
-            Write-Log ("DRYRUN sqlite backup {0} -> {1}" -f $dbSource, (Join-Path $Dest 'data\gambit.db'))
+    if (-not $dbSource) {
+        $defaultDb = Join-Path $Root 'data\gambit.db'
+        if (-not (Test-Path -LiteralPath $defaultDb -PathType Leaf)) {
+            throw ("archive database not found: {0}" -f $defaultDb)
         }
-        else {
-            $python = Join-Path $Root '.venv\Scripts\python.exe'
-            if (-not (Test-Path $python)) {
-                throw "python environment missing; cannot back up gambit.db consistently"
-            }
-            $dbTarget = Join-Path $Dest 'data\gambit.db'
-            $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
-            try {
-                & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); row=dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close(); sys.exit(0 if row and str(row[0]).lower()=='ok' else 1)" $dbSource $dbTemp
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dbTemp)) {
-                    throw "sqlite backup failed for $dbSource"
-                }
-                Move-Atomic $dbTemp $dbTarget
-            }
-            finally {
-                if (Test-Path $dbTemp) { Remove-Item $dbTemp -Force -ErrorAction SilentlyContinue }
-            }
-            $dbDst = Get-Item $dbTarget
-            $manifest.files += @{ name = 'gambit.db'; bytes = $dbDst.Length; sha256 = (Get-Sha256 $dbTarget) }
+        $dbSource = (Get-Item -LiteralPath $defaultDb).FullName
+    }
+    if ($DryRun) {
+        Write-Log ("DRYRUN sqlite backup {0} -> {1}" -f $dbSource, (Join-Path $Dest 'data\gambit.db'))
+    }
+    else {
+        $python = Join-Path $Root '.venv\Scripts\python.exe'
+        if (-not (Test-Path $python)) {
+            throw "python environment missing; cannot back up gambit.db consistently"
         }
+        $dbTarget = Join-Path $Dest 'data\gambit.db'
+        $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
+        try {
+            & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); row=dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close(); sys.exit(0 if row and str(row[0]).lower()=='ok' else 1)" $dbSource $dbTemp
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dbTemp)) {
+                throw "sqlite backup failed for $dbSource"
+            }
+            Move-Atomic $dbTemp $dbTarget
+        }
+        finally {
+            if (Test-Path $dbTemp) { Remove-Item $dbTemp -Force -ErrorAction SilentlyContinue }
+        }
+        $dbDst = Get-Item $dbTarget
+        $manifest.files += @{ name = 'gambit.db'; bytes = $dbDst.Length; sha256 = (Get-Sha256 $dbTarget) }
     }
 
     # Newest resume states (~0.7 GB each) - enough to resume from.

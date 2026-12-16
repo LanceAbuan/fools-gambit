@@ -422,6 +422,10 @@ impl Evaluator for OrtMctsEvaluator {
         }
         self.run_forward(&flat, n)
     }
+
+    fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------

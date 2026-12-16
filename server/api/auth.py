@@ -12,6 +12,7 @@ import secrets
 from fastapi import Header, HTTPException, Request
 
 from .. import config
+from ..clientip import resolve_scheme
 from ..engine import Session, verify_play_token
 
 
@@ -71,4 +72,11 @@ def cookie_secure(request: Request) -> bool:
         return True
     if setting == "never":
         return False
-    return request.url.scheme == "https"
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", None) if client is not None else None
+    scheme = resolve_scheme(
+        peer,
+        getattr(request, "headers", None),
+        default=request.url.scheme,
+    )
+    return scheme == "https"

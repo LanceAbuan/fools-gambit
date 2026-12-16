@@ -54,6 +54,21 @@ def test_cookie_secure_policy(monkeypatch):
     monkeypatch.setattr(config, "COOKIE_SECURE", "auto")
     assert cookie_secure(https) is True
     assert cookie_secure(http) is False
+    # Behind the trusted loopback tunnel, X-Forwarded-Proto: https makes the
+    # capability cookie Secure even though uvicorn sees plain HTTP.
+    monkeypatch.setattr(config, "TRUSTED_PROXIES", ["127.0.0.1"])
+    tunneled = SimpleNamespace(
+        url=SimpleNamespace(scheme="http"),
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert cookie_secure(tunneled) is True
+    secret = SimpleNamespace(
+        url=SimpleNamespace(scheme="http"),
+        client=SimpleNamespace(host="198.51.100.7"),
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert cookie_secure(secret) is False
     monkeypatch.setattr(config, "COOKIE_SECURE", "always")
     assert cookie_secure(http) is True
     monkeypatch.setattr(config, "COOKIE_SECURE", "never")

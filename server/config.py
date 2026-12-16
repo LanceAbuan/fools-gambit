@@ -38,7 +38,7 @@ GAME_TTL_MIN: float = float(os.environ.get("FSG_GAME_TTL_MIN", "30"))
 RATE_LIMIT_CAPACITY: int = int(os.environ.get("FSG_RATE_CAPACITY", "20"))
 RATE_LIMIT_REFILL: float = float(os.environ.get("FSG_RATE_REFILL", "2.0"))
 # Secure-cookie policy for per-game capability cookies:
-#   auto   -> Secure on HTTPS requests (default; local HTTP keeps working)
+#   auto   -> Secure on HTTPS (including trusted-proxy X-Forwarded-Proto)
 #   always -> Secure unconditionally (production behind a TLS terminator)
 #   never  -> never Secure (isolated local development only)
 COOKIE_SECURE: str = os.environ.get("FSG_COOKIE_SECURE", "auto").strip().lower()
