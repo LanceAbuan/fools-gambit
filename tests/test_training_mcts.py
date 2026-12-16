@@ -181,9 +181,13 @@ class TestMCTSSearch:
         board = chess.Board(SINGLE_MOVE_FEN)
         legal = list(board.legal_moves)
         assert len(legal) == 1
-        result = MCTSSearch(StubEvaluator(), SearchConfig(num_simulations=10)).search(board)
+        result = MCTSSearch(
+            StubEvaluator(value=0.42), SearchConfig(num_simulations=10)
+        ).search(board)
         assert result.chosen_move == legal[0]
         assert result.visit_counts[encode_move(board, legal[0])] == 10.0
+        # Forced move returns the root NN evaluation, not unvisited 0.0.
+        assert result.root_value == pytest.approx(0.42)
 
 
 class TestTemperatureSampling:
@@ -684,11 +688,18 @@ class TestRustBackendWrapper:
         assert np.array_equal(one.visit_counts, two.visit_counts)
 
     def test_wrapper_forced_move_and_terminal_root(self):
+        board = chess.Board(SINGLE_MOVE_FEN)
+        expected_root_value = _keyed_logits_values(_canon_key(board))[1]
         rust = RustMCTSSearch(KeyedStubEvaluator(), SearchConfig(num_simulations=10))
-        forced = rust.search(chess.Board(SINGLE_MOVE_FEN))
+        forced = rust.search(board)
         assert forced.chosen_move == chess.Move.from_uci("h8h7")
         assert forced.visit_counts.sum() == 10.0
         assert forced.visited_root is True
+        py_forced = MCTSSearch(
+            KeyedStubEvaluator(), SearchConfig(num_simulations=10)
+        ).search(board.copy())
+        assert py_forced.root_value == pytest.approx(expected_root_value, abs=1e-6)
+        assert forced.root_value == pytest.approx(py_forced.root_value, abs=1e-6)
         mated = rust.search(chess.Board(MATED_FEN))
         assert mated.chosen_move is None
         assert mated.visited_root is False

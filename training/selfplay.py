@@ -1019,15 +1019,16 @@ class MCTSSearch:
             return self._search_gumbel(board, sims)
 
         root = _Node(move=None, prior=0.0)
-        self._evaluate_and_expand(root, board, add_root_noise=self.config.root_noise)
+        root_eval, _ = self._evaluate_and_expand(root, board, add_root_noise=self.config.root_noise)
         if root.terminal:
             return MCTSResult(np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32), root.terminal_value, None, False)
 
         if len(legal) == 1:
-            # Forced move: no search needed; value is the root eval.
+            # Forced move: no search needed; value is the root eval (the root
+            # is never visited, so root.value_mean would be 0.0).
             visits = np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32)
             visits[encode_move(board, legal[0])] = float(sims)
-            return MCTSResult(visits, root.value_mean, legal[0], True)
+            return MCTSResult(visits, root_eval, legal[0], True)
 
         for _ in range(sims):
             self._simulate(root, board.copy())
@@ -1206,7 +1207,7 @@ class MCTSSearch:
             visit_counts[encode_move(board, legal_children[0].move)] = float(sims)
             one_hot = np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32)
             one_hot[encode_move(board, legal_children[0].move)] = 1.0
-            return MCTSResult(visit_counts, root.value_mean, legal_children[0].move, True, one_hot)
+            return MCTSResult(visit_counts, root_value, legal_children[0].move, True, one_hot)
 
         rng = self._rng if self._rng is not None else np.random.default_rng()
         # Prior logits (post-noise when root_noise is on - the mctx pattern).
