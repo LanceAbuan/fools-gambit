@@ -98,6 +98,54 @@ class _FakeEngine:
         self.closed = True
 
 
+def test_ensure_does_not_hold_registry_lock_during_spawn(monkeypatch: pytest.MonkeyPatch):
+    """A slow UCI spawn must not block other registry operations."""
+    import threading
+
+    stockfish.reset_for_tests()
+    started = threading.Event()
+    release = threading.Event()
+
+    class _OkEngine:
+        transport = _FakeTransport(pid=5151)
+        closed = False
+
+        def configure(self, options: dict[str, int]) -> None:
+            del options
+
+        def close(self) -> None:
+            self.closed = True
+
+    proc = _OkEngine()
+
+    def fake_popen(cls: type, path: str, *, timeout: float | None = None) -> _OkEngine:
+        del cls, path, timeout
+        started.set()
+        assert release.wait(2.0)
+        return proc
+
+    monkeypatch.setattr(stockfish, "resolve_binary", lambda: "stockfish")
+    monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", classmethod(fake_popen))
+    session = engine.Session(id="spawn-lock", kind="play", orientation="white", opponent="stockfish")
+    result: dict[str, Any] = {}
+    thread = threading.Thread(target=lambda: result.setdefault("proc", stockfish.ensure(session)))
+    try:
+        thread.start()
+        assert started.wait(2.0)
+        acquired = stockfish._process_lock.acquire(timeout=0.2)
+        assert acquired, "ensure held the registry lock across spawn"
+        stockfish._process_lock.release()
+        release.set()
+        thread.join(2.0)
+        assert not thread.is_alive()
+        assert result["proc"] is proc
+        assert stockfish.live_count() == 1
+    finally:
+        release.set()
+        thread.join(2.0)
+        stockfish.reset_for_tests()
+
+
 def test_configure_failure_kills_spawned_process(monkeypatch: pytest.MonkeyPatch):
     """A failed UCI configure must not leak the freshly spawned engine process."""
     stockfish.reset_for_tests()
