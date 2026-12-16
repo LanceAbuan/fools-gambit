@@ -738,6 +738,69 @@ def test_run_training_disables_fastpath_for_python_profile(tmp_path):
         disable_fastpath()
 
 
+def test_apply_gate_pending_is_idempotent(tmp_path):
+    import torch
+
+    from training.journal import TrainingJournal
+    from training.ledger import ArenaLedger, LedgerEntry, MetricsWriter
+    from training.model import GambitNet
+    from training.pipeline import _apply_gate_pending, _save_checkpoint
+
+    checkpoint = tmp_path / "ckpt-1.pt"
+    _save_checkpoint(GambitNet(MODEL_TINY), checkpoint, "ckpt-1", "scratch", "run", 1, 1)
+    ledger = ArenaLedger(tmp_path / "arena.jsonl")
+    metrics = MetricsWriter(tmp_path / "metrics.json")
+    journal = TrainingJournal(tmp_path / "journal.jsonl")
+    champion_file = tmp_path / "champion.json"
+    entry = LedgerEntry(
+        run_id="run",
+        regime="scratch",
+        checkpoint="ckpt-1",
+        opponent="none",
+        games=0,
+        wins=0,
+        draws=0,
+        elo=800.0,
+        kind="baseline",
+        promoted=True,
+    )
+    pending = {
+        "iteration": 0,
+        "run_id": "run",
+        "ledger_entry": entry.to_dict(),
+        "journal_event": {
+            "kind": "arena",
+            "run_id": "run",
+            "regime": "scratch",
+            "iteration": 0,
+            "checkpoint": "ckpt-1",
+            "opponent": "none",
+        },
+        "champion": {
+            "tag": "ckpt-1",
+            "checkpoint_path": str(checkpoint),
+            "elo": 800.0,
+            "glicko": None,
+            "run_id": "run",
+        },
+        "metrics": {"elo": 800.0, "games_played": 1, "champion": "ckpt-1"},
+    }
+    for _ in range(2):
+        _apply_gate_pending(
+            pending,
+            ledger=ledger,
+            metrics=metrics,
+            journal=journal,
+            champion_file=champion_file,
+            device=torch.device("cpu"),
+        )
+    assert len(ledger.read()) == 1
+    assert len([e for e in journal.read() if e.get("kind") == "arena"]) == 1
+    assert metrics.read()["champion"] == "ckpt-1"
+    assert champion_file.is_file()
+    journal.close()
+
+
 def test_unique_checkpoint_tag_never_overwrites_existing(tmp_path):
     from training.pipeline import _unique_checkpoint_tag
 
