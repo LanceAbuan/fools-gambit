@@ -197,11 +197,10 @@ class TestWithinRunPromotion:
 
         ledger_elos = recompute_elos(rows, 800.0, 32.0)
         assert summary.elo == pytest.approx(ledger_elos[summary.champion])
-        assert float(pointer["elo"]) == pytest.approx(ledger_elos[summary.champion])
         metrics = json.loads((data / "metrics.json").read_text(encoding="utf-8"))
         assert float(metrics["elo"]) == pytest.approx(summary.elo)
         pointer = json.loads((runs / "scratch" / "champion.json").read_text(encoding="utf-8"))
-        assert float(pointer["elo"]) == pytest.approx(summary.elo)
+        assert float(pointer["elo"]) == pytest.approx(ledger_elos[summary.champion])
 
 
 class _UniformStub:
