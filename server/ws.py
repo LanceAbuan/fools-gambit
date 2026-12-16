@@ -554,7 +554,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             window_frames += 1
             if window_frames > config.WS_MAX_INBOUND_FRAMES:
                 await _reject(ws, "rate limit exceeded")
-                await ws.close(code=1008)
+                try:
+                    await asyncio.wait_for(
+                        _ws_close(ws, 1008), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                    )
+                except Exception:
+                    log.debug("ws: rate-limit close failed", exc_info=True)
                 return
             try:
                 raw = await _receive_json(ws)
@@ -649,6 +654,16 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        for topic in joined:
-            await hub.unsubscribe(topic, ws)
-        _release_connection(ip)
+        async def _cleanup() -> None:
+            for topic in list(joined):
+                try:
+                    await hub.unsubscribe(topic, ws)
+                except Exception:
+                    log.warning("ws cleanup: unsubscribe %s failed", topic, exc_info=True)
+
+        try:
+            # Shield cleanup so cancellation/shutdown still removes every
+            # subscription and releases the connection admission counters.
+            await asyncio.shield(_cleanup())
+        finally:
+            _release_connection(ip)

@@ -50,32 +50,64 @@ def _is_trusted(value: object) -> bool:
     return normalized in {_normalize(item) for item in config.TRUSTED_PROXIES}
 
 
+def _header_values(headers: Mapping[str, Any], name: str) -> list[str] | None:
+    """All values for one header, preserving duplicate header lines.
+
+    ASGI headers expose duplicates via ``getlist``; a plain mapping fallback
+    treats sequence values as duplicate lines for tests/adapters.
+    """
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        return [str(value) for value in getlist(name)]
+    matches: list[str] = []
+    found = False
+    for key, value in headers.items():
+        if str(key).lower() != name:
+            continue
+        found = True
+        if isinstance(value, (list, tuple)):
+            matches.extend(str(item) for item in value)
+        else:
+            matches.append(str(value))
+    return matches if found else None
+
+
 def resolve_client_ip(peer: str | None, headers: Mapping[str, Any] | None) -> str:
     """Return the canonical client IP for rate limits and admission."""
     peer_norm = _normalize(peer) or (str(peer) if peer else "unknown")
     if headers is None or not _is_trusted(peer):
         return peer_norm
 
-    cf_raw = headers.get("cf-connecting-ip")
-    if cf_raw is not None and str(cf_raw).strip():
-        cf_ip = _normalize(cf_raw)
+    cf_values = _header_values(headers, "cf-connecting-ip")
+    if cf_values is not None and any(value.strip() for value in cf_values):
+        # A trusted proxy overwrites CF-Connecting-IP as a single header line;
+        # duplicates indicate smuggling/appending ambiguity -> fail closed.
+        if len(cf_values) != 1:
+            return peer_norm
+        cf_ip = _normalize(cf_values[0])
         if cf_ip is None:
             return peer_norm  # fail closed on a malformed trusted header
         return cf_ip
 
-    forwarded = headers.get("x-forwarded-for")
-    if forwarded:
-        candidates = [part.strip() for part in str(forwarded).split(",") if part.strip()]
-        for raw in reversed(candidates):
-            candidate = _normalize(raw)
-            if candidate is None:
-                # Never skip a malformed right-side hop and fall back to a
-                # possibly attacker-controlled leftmost entry.
-                return peer_norm
-            if not _is_trusted(candidate):
-                return candidate
-        for raw in candidates:
-            candidate = _normalize(raw)
-            if candidate is not None:
-                return candidate
+    forwarded_values = _header_values(headers, "x-forwarded-for")
+    if forwarded_values is not None:
+        if len(forwarded_values) > 1:
+            # Multiple header lines can hide a client-supplied first line from
+            # ``headers.get()``; fail closed instead of trusting an ambiguous chain.
+            return peer_norm
+        forwarded = forwarded_values[0]
+        if forwarded:
+            candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+            for raw in reversed(candidates):
+                candidate = _normalize(raw)
+                if candidate is None:
+                    # Never skip a malformed right-side hop and fall back to a
+                    # possibly attacker-controlled leftmost entry.
+                    return peer_norm
+                if not _is_trusted(candidate):
+                    return candidate
+            for raw in candidates:
+                candidate = _normalize(raw)
+                if candidate is not None:
+                    return candidate
     return peer_norm

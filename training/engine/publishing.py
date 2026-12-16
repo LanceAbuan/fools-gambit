@@ -290,6 +290,6 @@ def read_onnx_pointer(models_dir: str | Path) -> OnnxPointer | None:
             sha256=str(data["sha256"]),
             exported_at=float(data.get("exported_at", 0.0)),
         )
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         log.warning("ignoring corrupt onnx pointer %s: %s", pointer_path, exc)
         return None

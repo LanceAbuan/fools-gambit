@@ -414,7 +414,12 @@ def _file_identity(path: Path, st: os.stat_result | None = None) -> tuple[int, i
             st = path.stat()
         except OSError:
             return None
-    return (st.st_dev, st.st_ino, _head_prefix(path))
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(_HEAD_BYTES)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, head)
 
 
 def _reconciled_cursor(
@@ -452,15 +457,25 @@ def cursor() -> int:
     return _cursor
 
 
+def _refresh_identity(path: Path) -> None:
+    """Remember the current file identity; keep the last one when absent mid-tick.
+
+    A transient OSError (rotator between unlink and recreate, Windows sharing
+    hiccup) must not erase the identity the cursor was reconciled against; the
+    next tick needs it to detect a larger replacement at the old offset.
+    """
+    global _identity
+    identity = _file_identity(path)
+    if identity is not None:
+        _identity = identity
+
+
 def reset_cursor() -> None:
     """Re-anchor the tail cursor to EOF (tail-loop start), refreshing file identity."""
     global _cursor, _identity
     target = config.TRAIN_LOG_PATH
     _cursor = size(target)
-    try:
-        _identity = _file_identity(target)
-    except OSError:
-        _identity = None  # loop start with no file yet: nothing to reconcile against
+    _identity = _file_identity(target)
 
 
 def seek_to_now() -> None:
@@ -472,13 +487,10 @@ def seek_to_now() -> None:
     a truncated/replaced journal re-anchors at the NEW file's EOF, never at a
     stale offset into its middle.
     """
-    global _cursor, _identity
+    global _cursor
     target = config.TRAIN_LOG_PATH
     _cursor = max(_reconciled_cursor(target, _cursor, _identity), size(target))
-    try:
-        _identity = _file_identity(target)
-    except OSError:
-        pass  # vanished mid-tick: keep the last known identity for reconciliation
+    _refresh_identity(target)
 
 
 def delta_from_cursor(path: Path | None = None) -> list[tuple[str, dict[str, Any]]]:
@@ -489,12 +501,9 @@ def delta_from_cursor(path: Path | None = None) -> list[tuple[str, dict[str, Any
     file's lines flow as fresh events and a stale offset can never slice
     garbage from a replacement's middle.
     """
-    global _cursor, _identity
+    global _cursor
     target = path or config.TRAIN_LOG_PATH
     _cursor = _reconciled_cursor(target, _cursor, _identity)
     _cursor, events = delta(target, _cursor)
-    try:
-        _identity = _file_identity(target)
-    except OSError:
-        pass  # vanished mid-tick: keep the last known identity for reconciliation
+    _refresh_identity(target)
     return events

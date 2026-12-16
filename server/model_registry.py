@@ -356,13 +356,26 @@ def _all_bundle_dirs(root: Path) -> Iterator[Path]:
             directory = base / dirname
             if not directory.is_dir():
                 continue
-            for child in sorted(directory.iterdir()):
+            try:
+                children = sorted(directory.iterdir())
+            except OSError as exc:
+                log.warning("registry: skipping unreadable bundle root %s (%s)", directory, exc)
+                continue
+            for child in children:
                 candidate = child / "manifest.json"
-                resolved = candidate.resolve()
+                try:
+                    resolved = candidate.resolve()
+                except OSError as exc:
+                    log.warning("registry: skipping unreadable bundle %s (%s)", child, exc)
+                    continue
                 if resolved in seen:
                     continue
                 seen.add(resolved)
-                if candidate.is_file():
+                try:
+                    is_file = candidate.is_file()
+                except OSError:
+                    is_file = False
+                if is_file:
                     yield child
 
 
@@ -432,7 +445,11 @@ def resolve_onnx_export(
         return None
     from training.engine.publishing import read_onnx_pointer
 
-    pointer = read_onnx_pointer(models_dir)
+    try:
+        pointer = read_onnx_pointer(models_dir)
+    except OSError as exc:
+        log.warning("onnx pointer unreadable in %s: %s", models_dir, exc)
+        return None
     if pointer is None:
         return None
     try:

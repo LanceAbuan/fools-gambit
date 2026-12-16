@@ -508,6 +508,56 @@ def test_stockfish_entry_releases_admission_slot_on_failure(monkeypatch: pytest.
 # ---------------------------------------------------------------------------
 
 
+def test_fool_entry_times_out(monkeypatch: pytest.MonkeyPatch):
+    analyze.reset_for_tests()
+    monkeypatch.setattr(analyze, "ANALYSIS_HARD_TIMEOUT_S", 0.05)
+    done = threading.Event()
+
+    def slow_fool(
+        board: chess.Board, visits: int, multipv: int, champion: Any = None
+    ) -> dict[str, Any]:
+        done.wait(0.5)
+        return {"available": True}
+
+    monkeypatch.setattr(analyze, "_fool_analyze_sync", slow_fool)
+
+    async def scenario() -> dict[str, Any]:
+        entry = await analyze._fool_entry(chess.Board(), 8, 1)
+        await asyncio.to_thread(done.wait, 1.0)
+        return entry
+
+    try:
+        entry = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert entry["available"] is False
+    assert entry["error"] == "fool analysis timed out"
+
+
+def test_pop_engine_leaves_engine_when_lock_is_busy(monkeypatch: pytest.MonkeyPatch):
+    analyze.reset_for_tests()
+    marker = object()
+    monkeypatch.setattr(analyze, "_sf_engine", marker)
+    assert analyze._SF_LOCK.acquire(timeout=0.1)
+    try:
+        assert analyze._pop_engine(timeout=0.01) is None
+        assert analyze._sf_engine is marker
+    finally:
+        analyze._SF_LOCK.release()
+
+
+def test_startup_clears_shutdown_flag_and_semaphore():
+    analyze.reset_for_tests()
+    analyze._closing.set()
+    analyze._analyze_semaphore = asyncio.Semaphore(1)
+    try:
+        analyze.startup()
+        assert not analyze._closing.is_set()
+        assert analyze._analyze_semaphore is None
+    finally:
+        analyze.reset_for_tests()
+
+
 def test_clamping_and_key_helpers():
     """The pinned clamps and cp conversion hold at their boundaries."""
     assert analyze._clamp_int(1, 8, 400) == 8

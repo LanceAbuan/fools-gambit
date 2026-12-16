@@ -7,6 +7,7 @@ and pinned lookups for that failed manifest id must reuse the same fallback.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -153,6 +154,59 @@ def test_transient_manifest_failure_is_not_negatively_cached(monkeypatch):
     assert server.current() is None
     served = server.current()
     assert served is not None and served.tag == "transient-manifest"
+    assert attempts["n"] == 2
+
+
+def test_runtime_error_manifest_is_negatively_cached(monkeypatch):
+    manifest = _ref("e" * 64, "manifest", "corrupt-manifest")
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        raise RuntimeError("PytorchStreamReader failed reading zip archive")
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [])
+
+    server = model_server.ModelServer()
+    assert server.current() is None
+    assert server.current() is None
+    assert server.for_model(manifest.model_id) is None
+    assert loads == [manifest.model_id]
+
+
+def test_failed_manifest_cache_invalidates_on_artifact_change(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    checkpoint = bundle / "model.pt"
+    checkpoint.write_bytes(b"corrupt")
+    manifest = replace(
+        _ref("f" * 64, "manifest", "repaired-manifest"),
+        checkpoint_path=checkpoint,
+        bundle_dir=bundle,
+        mtime=10.0,
+    )
+    attempts = {"n": 0}
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ValueError("sha256 mismatch")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [])
+
+    server = model_server.ModelServer()
+    assert server.current() is None
+    assert server.current() is None
+    assert attempts["n"] == 1
+
+    checkpoint.write_bytes(b"repaired weights with new size")
+    served = server.current()
+    assert served is not None and served.tag == "repaired-manifest"
     assert attempts["n"] == 2
 
 

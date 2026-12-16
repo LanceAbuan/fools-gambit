@@ -41,6 +41,9 @@ class PersistenceSnapshot:
     version: int = 0
     play_token_hash: str | None = None
     model_id: str | None = None
+    # One-way client bucket used to enforce per-IP active-game admission after
+    # a restart; never a raw address.
+    client_key: str | None = None
     # Opening position for training/replay rows. None means the standard
     # initial position; live play sessions leave it unset.
     initial_fen: str | None = None

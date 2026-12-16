@@ -515,6 +515,19 @@ def test_lazy_restore_evicts_finished_sessions_before_active(
         assert done not in engine._sessions  # the finished cache entry was evicted
 
 
+def test_rehydrated_active_games_keep_per_client_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Restored active rows keep their client bucket so per-IP caps survive a restart."""
+    monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS_PER_IP", 1)
+    with _boot(tmp_path, monkeypatch, "admit.db") as client:
+        assert client.post("/api/play/new", json={"color": "white"}).status_code == 200
+    with _boot(tmp_path, monkeypatch, "admit.db") as client:
+        rejected = client.post("/api/play/new", json={"color": "white"})
+        assert rejected.status_code == 503
+        assert "this client" in rejected.json()["detail"]
+
+
 def test_async_get_session_offloads_cache_miss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Cache-miss restore/migration runs off the event loop thread."""
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "async-get.db")

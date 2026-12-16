@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS games (
   pgn TEXT,
   play_token_hash TEXT,
   model_id TEXT,
+  client_key TEXT,
   initial_fen TEXT NOT NULL DEFAULT 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 );
 CREATE TABLE IF NOT EXISTS moves (
@@ -82,7 +84,8 @@ _lock = threading.Lock()
 # Highest snapshot version written per game in this process. Guarded by
 # ``_lock`` (the same lock as every tx) so a stale snapshot can never land
 # after a newer one has committed.
-_persist_versions: dict[str, int] = {}
+_persist_versions: OrderedDict[str, int] = OrderedDict()
+_MAX_PERSIST_VERSIONS = 4096
 
 
 def _iso(ts: float) -> str:
@@ -163,8 +166,9 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
     conn.execute(
         "INSERT INTO games"
         " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-        " status, winner, reason, pgn, play_token_hash, model_id, initial_fen)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " status, winner, reason, pgn, play_token_hash, model_id, client_key,"
+        " initial_fen)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT DO UPDATE SET"
         " kind = excluded.kind,"
         " created_at = excluded.created_at,"
@@ -178,6 +182,7 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
         " pgn = excluded.pgn,"
         " play_token_hash = excluded.play_token_hash,"
         " model_id = excluded.model_id,"
+        " client_key = excluded.client_key,"
         " initial_fen = excluded.initial_fen",
         (
             snap.game_id,
@@ -193,6 +198,7 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
             snap.pgn,
             snap.play_token_hash,
             snap.model_id,
+            snap.client_key,
             snap.initial_fen or DEFAULT_INITIAL_FEN,
         ),
     )
@@ -265,6 +271,9 @@ def persist_session(session: PersistenceSnapshot | _SnapshotSource) -> bool:
     def _committed(applied: bool) -> None:
         if applied:
             _persist_versions[snapshot.game_id] = snapshot.version
+            _persist_versions.move_to_end(snapshot.game_id)
+            while len(_persist_versions) > _MAX_PERSIST_VERSIONS:
+                _persist_versions.popitem(last=False)
 
     return bool(tx(_op, on_commit=_committed))
 
@@ -458,6 +467,8 @@ def _ensure_game_columns(conn: sqlite3.Connection) -> None:
             "initial_fen",
             f"initial_fen TEXT NOT NULL DEFAULT '{DEFAULT_INITIAL_FEN}'",
         )
+    if "client_key" not in columns:
+        _add_game_column(conn, "client_key", "client_key TEXT")
 
 
 def migrate() -> None:
@@ -604,7 +615,7 @@ RestoreSource = tuple[dict[str, Any], list[str]]  # (games row, ordered UCIs)
 
 _GAME_COLUMNS = (
     "id, kind, created_at, updated_at, orientation, opponent, strength, status, winner, reason,"
-    " play_token_hash, model_id"
+    " play_token_hash, model_id, client_key"
 )
 
 
