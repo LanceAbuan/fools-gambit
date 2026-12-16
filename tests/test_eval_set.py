@@ -12,7 +12,9 @@ from training.eval_set import (
     EVAL_SET_FILENAME,
     build_eval_set,
     build_from_run,
+    eval_set_manifest_path,
     load_eval_set,
+    load_eval_set_manifest,
     score,
 )
 from training.model import GambitNet, ModelConfig
@@ -53,6 +55,53 @@ def test_build_is_deterministic_and_strided(tmp_path):
     a = build_eval_set(examples, tmp_path / "a.npz", count=5, seed=7)
     b = build_eval_set(examples, tmp_path / "b.npz", count=5, seed=7)
     assert np.array_equal(load_eval_set(a)["planes"], load_eval_set(b)["planes"])
+
+
+def test_build_writes_provenance_manifest(tmp_path):
+    import hashlib
+
+    examples = [_example(i) for i in range(10)]
+    examples[0]["policy"][:] = 0.0
+    examples[0]["policy_mask"] = 0.0
+    path = build_eval_set(
+        examples,
+        tmp_path / "e.npz",
+        count=8,
+        seed=7,
+        metadata={"source": "unit-test", "run_id": "run-a"},
+    )
+    manifest = load_eval_set_manifest(path)
+    assert manifest is not None
+    assert manifest["schema_version"] == 1
+    assert manifest["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert manifest["seed"] == 7
+    assert manifest["count"] == 8
+    assert manifest["planes_shape"] == [8, 104, 8, 8]
+    assert manifest["policy_size"] == 4672
+    assert manifest["provenance"] == {"source": "unit-test", "run_id": "run-a"}
+    assert eval_set_manifest_path(path).is_file()
+    # A set with no metadata still writes a valid manifest.
+    plain = build_eval_set(examples, tmp_path / "plain.npz", count=4)
+    assert load_eval_set_manifest(plain)["count"] == 4
+
+
+def test_build_supports_v1_plane_sets(tmp_path):
+    v1_examples = []
+    for i in range(4):
+        rng = np.random.default_rng(i)
+        policy = rng.random(4672).astype(np.float32)
+        policy /= policy.sum()
+        v1_examples.append(
+            {
+                "board_tensor": rng.random((29, 8, 8)).astype(np.float32),
+                "policy": policy,
+                "value": 0.0,
+            }
+        )
+    path = build_eval_set(v1_examples, tmp_path / "v1.npz", count=4)
+    data = load_eval_set(path)
+    assert data["planes"].shape == (4, 29, 8, 8)
+    assert load_eval_set_manifest(path)["planes_shape"] == [4, 29, 8, 8]
 
 
 def test_build_rejects_empty():

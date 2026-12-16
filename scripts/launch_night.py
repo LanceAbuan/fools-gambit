@@ -3,7 +3,7 @@
 Environment overrides:
   FSG_RUN_ID            run id (default: night-v2-2026-12-09d)
   FSG_SIMS              self-play MCTS simulations (default: 100)
-  FSG_PARALLEL_GAMES    concurrent self-play games (default: 64)
+  FSG_PARALLEL_GAMES    concurrent self-play games (default: 32)
   FSG_ARCHIVE_GAMES     1/0, public training-game archive (default: 1)
   FSG_ARCHIVE_DB        optional explicit archive DB path
 """
@@ -45,7 +45,7 @@ def main() -> int:
         NIGHT_V2_PROFILE,
         selfplay_backend="python",
         sims=_int_env("FSG_SIMS", 100),
-        parallel_games=_int_env("FSG_PARALLEL_GAMES", 64),
+        parallel_games=_int_env("FSG_PARALLEL_GAMES", 32),
         archive_games=_bool_env("FSG_ARCHIVE_GAMES", True),
         archive_db_path=archive_db,
     )

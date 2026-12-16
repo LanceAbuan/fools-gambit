@@ -23,8 +23,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -225,11 +226,30 @@ class RunPaths:
         return self.root / "state"
 
 
-def create_run(config: RegimeConfig, run_id: str, base_dir: Path | str = "runs") -> RunPaths:
+def _write_run_meta(meta_path: Path, meta: Mapping[str, object]) -> None:
+    """Atomic run.json write (temp sibling + replace)."""
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(dict(meta), indent=2), encoding="utf-8")
+        os.replace(tmp, meta_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def create_run(
+    config: RegimeConfig,
+    run_id: str,
+    base_dir: Path | str = "runs",
+    *,
+    extra_meta: Mapping[str, object] | None = None,
+) -> RunPaths:
     """Create the on-disk lineage for a run and stamp its metadata file.
 
     Idempotent for an existing run id (resume): the original ``created_at``
     survives and a config-hash mismatch is logged, never silently accepted.
+    ``extra_meta`` (e.g. the effective training profile + runtime overrides)
+    is merged into run.json on creation and updated on resume without
+    clobbering the lineage's original creation fields.
     """
     root = Path(base_dir) / config.name / run_id
     checkpoints = root / "checkpoints"
@@ -244,6 +264,8 @@ def create_run(config: RegimeConfig, run_id: str, base_dir: Path | str = "runs")
             existing = json.loads(meta_path.read_text(encoding="utf-8"))
         except ValueError:
             existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
         if existing.get("config_hash") != config_hash(config):
             log.warning(
                 "[REGIME] run %s resumed with a different config hash (%s != %s)",
@@ -251,6 +273,14 @@ def create_run(config: RegimeConfig, run_id: str, base_dir: Path | str = "runs")
                 config_hash(config),
                 existing.get("config_hash"),
             )
+        if extra_meta:
+            changed = False
+            for key, value in extra_meta.items():
+                if existing.get(key) != value:
+                    existing[key] = value
+                    changed = True
+            if changed:
+                _write_run_meta(meta_path, existing)
         log.info("[REGIME] resuming existing lineage: %s", root)
         return RunPaths(
             regime=config.name,
@@ -260,14 +290,16 @@ def create_run(config: RegimeConfig, run_id: str, base_dir: Path | str = "runs")
             games=games,
             meta_path=meta_path,
         )
-    meta = {
+    meta: dict[str, object] = {
         "regime": config.name,
         "run_id": run_id,
         "config_hash": config_hash(config),
         "config": config.to_dict(),
         "created_at": datetime.now(UTC).isoformat(),
     }
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if extra_meta:
+        meta.update(extra_meta)
+    _write_run_meta(meta_path, meta)
     log.info("[REGIME] run lineage created: %s (hash %s)", root, meta["config_hash"])
     return RunPaths(
         regime=config.name,
