@@ -170,7 +170,17 @@ else {
     }
 
     if ($heartbeat -and $heartbeat.ts) {
-        $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds([int64]$heartbeat.ts).LocalDateTime
+        # The background heartbeat thread refreshes `ts` every minute so a live
+        # process is easy to see, but that must not mask a wedged main thread.
+        # Prefer `progress_ts` (updated by real game/train/gate progress) and
+        # fall back to `ts` for heartbeats written before progress tracking.
+        $progressTs = if ($null -ne $heartbeat.progress_ts) {
+            [int64]$heartbeat.progress_ts
+        }
+        else {
+            [int64]$heartbeat.ts
+        }
+        $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds($progressTs).LocalDateTime
         $heartbeatAge = ((Get-Date) - $heartbeatTime).TotalMinutes
         $currentIteration = if ($heartbeat.iteration) { [int]$heartbeat.iteration } else { 0 }
         if ($heartbeatAge -le 5) {

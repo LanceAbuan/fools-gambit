@@ -55,7 +55,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -671,6 +671,7 @@ def collect_from_spool(
     timeout_s: float = 600.0,
     poll_s: float = 1.0,
     min_weight_version: int | None = None,
+    on_poll: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Claim up to ``want`` finished games from the spool, NEWEST FIRST.
 
@@ -695,6 +696,11 @@ def collect_from_spool(
     games: list[dict[str, Any]] = []
     deadline = time.monotonic() + timeout_s
     while len(games) < want:
+        if on_poll is not None:
+            try:
+                on_poll()
+            except Exception:  # progress hooks are best-effort
+                log.debug("spool poll progress hook failed", exc_info=True)
         candidates: list[tuple[Path, float]] = []
         for path in inbox.glob("game-*.jsonl"):
             try:

@@ -14,7 +14,7 @@ import math
 import queue
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -843,6 +843,7 @@ class GameStream:
     run_id: str
     regime: str
     game: int
+    on_progress: Callable[[], None] | None = None
 
     def move(self, ply: int, move_uci: str, fen: str) -> None:
         """Stream one played move (ply is 1-based, fen is AFTER the move)."""
@@ -858,6 +859,7 @@ class GameStream:
                 "ts": time.time(),
             }
         )
+        self._progress()
 
     def end(self, result: str, plies: int) -> None:
         """Stream game completion so the UI can clear the slot."""
@@ -872,6 +874,14 @@ class GameStream:
                 "ts": time.time(),
             }
         )
+        self._progress()
+
+    def _progress(self) -> None:
+        if self.on_progress is not None:
+            try:
+                self.on_progress()
+            except Exception:  # progress hooks are best-effort
+                log.debug("progress hook failed", exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -888,12 +898,27 @@ class StreamContext:
     regime: str = ""
     enabled: bool = True
     game_offset: int = 0
+    on_progress: Callable[[], None] | None = None
 
     def for_game(self, game_index: int) -> GameStream | None:
         """Per-game writer; None when streaming is off (zero events)."""
         if self.journal is None or not self.enabled:
             return None
-        return GameStream(self.journal, self.run_id, self.regime, self.game_offset + game_index)
+        return GameStream(
+            self.journal,
+            self.run_id,
+            self.regime,
+            self.game_offset + game_index,
+            on_progress=self.on_progress,
+        )
+
+    def progress(self) -> None:
+        """Report real forward progress even when move streaming is disabled."""
+        if self.on_progress is not None:
+            try:
+                self.on_progress()
+            except Exception:  # progress hooks are best-effort
+                log.debug("progress hook failed", exc_info=True)
 
     def shifted(self, count: int) -> "StreamContext":
         """A context whose game indices continue after `count` earlier games."""
@@ -1671,15 +1696,19 @@ def parallel_self_play(
     if parallel_games < 1:
         raise ValueError("parallel_games must be >= 1")
     if parallel_games <= 1 or num_games <= 1:
-        return [
-            self_play_game(
-                evaluator,
-                config,
-                rng,
-                stream=stream.for_game(index) if stream is not None else None,
+        sequential: list[SelfPlayResult] = []
+        for index in range(num_games):
+            sequential.append(
+                self_play_game(
+                    evaluator,
+                    config,
+                    rng,
+                    stream=stream.for_game(index) if stream is not None else None,
+                )
             )
-            for index in range(num_games)
-        ]
+            if stream is not None:
+                stream.progress()
+        return sequential
 
     game_rngs: list[np.random.Generator | None]
     if rng is not None:
@@ -1698,6 +1727,8 @@ def parallel_self_play(
                 game_rngs[index],
                 stream=stream.for_game(index) if stream is not None else None,
             )
+            if stream is not None:
+                stream.progress()
         except Exception as exc:
             failures.append((index, exc))
             log.exception("[SELFPLAY] parallel game %d failed", index)

@@ -1093,16 +1093,41 @@ def run_training(
         resumed=state is not None,
     )
     heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
-    heartbeat_state = {"stage": "starting", "iteration": iteration_start}
+    heartbeat_state: dict[str, object] = {
+        "stage": "starting",
+        "iteration": iteration_start,
+        "progress_ts": time.time(),
+        "progress_seq": 0,
+    }
     heartbeat_lock = threading.Lock()
     heartbeat_stop = threading.Event()
 
-    def _beat(stage: str, *, iteration: int = 0, **extra: object) -> None:
+    def mark_progress() -> None:
+        """Record real forward progress (called by game streams / spool polls)."""
+        with heartbeat_lock:
+            heartbeat_state["progress_ts"] = time.time()
+            heartbeat_state["progress_seq"] = int(heartbeat_state["progress_seq"]) + 1
+
+    def _beat(
+        stage: str,
+        *,
+        iteration: int = 0,
+        progress: bool = True,
+        **extra: object,
+    ) -> None:
         """Best-effort liveness heartbeat; a full disk must not kill training."""
-        heartbeat_state["stage"] = stage
-        heartbeat_state["iteration"] = iteration
         try:
             with heartbeat_lock:
+                heartbeat_state["stage"] = stage
+                heartbeat_state["iteration"] = iteration
+                if progress:
+                    heartbeat_state["progress_ts"] = time.time()
+                    heartbeat_state["progress_seq"] = (
+                        int(heartbeat_state["progress_seq"]) + 1
+                    )
+                payload_extra = dict(extra)
+                payload_extra["progress_ts"] = heartbeat_state["progress_ts"]
+                payload_extra["progress_seq"] = heartbeat_state["progress_seq"]
                 write_heartbeat(
                     heartbeat_path,
                     run_id=resolved_run_id,
@@ -1110,7 +1135,7 @@ def run_training(
                     iteration=iteration,
                     step=summary.steps,
                     games=summary.games_played,
-                    extra=dict(extra),
+                    extra=payload_extra,
                 )
         except Exception:
             log.warning("[HEARTBEAT] could not write %s", heartbeat_path, exc_info=True)
@@ -1119,11 +1144,13 @@ def run_training(
         # Stage boundaries alone are not enough: a rust-worker collection can
         # block for spool_timeout_s and a gate can run for tens of minutes.
         # Refresh the timestamp so the watchdog sees a live process while the
-        # stage label continues to describe the current phase.
+        # stage label continues to describe the current phase. Progress is
+        # carried separately so a hung main thread cannot look alive forever.
         while not heartbeat_stop.wait(HEARTBEAT_INTERVAL_SECONDS):
             _beat(
                 str(heartbeat_state["stage"]),
                 iteration=int(heartbeat_state["iteration"]),
+                progress=False,
             )
 
     _beat("starting", iteration=iteration_start)
@@ -1267,6 +1294,7 @@ def run_training(
                 # ids when the per-iteration count is tuned across a
                 # resume (e.g. 4 -> 2), corrupting live/game_end identity.
                 game_offset=summary.games_played,
+                on_progress=mark_progress,
             )
             games_this_iter: list[SelfPlayResult]
             if rust_backend:
@@ -1300,6 +1328,7 @@ def run_training(
                     timeout_s=profile.spool_timeout_s,
                     poll_s=1.0,
                     min_weight_version=staleness_horizon,
+                    on_poll=mark_progress,
                 )
                 # Top up with whatever else is already waiting - never wait for
                 # it (a short non-blocking-ish poll keeps iterations tight).
@@ -1311,6 +1340,7 @@ def run_training(
                             timeout_s=min(5.0, profile.spool_timeout_s),
                             poll_s=0.5,
                             min_weight_version=staleness_horizon,
+                            on_poll=mark_progress,
                         )
                     )
                 else:
@@ -1438,6 +1468,7 @@ def run_training(
                     step_batch = replay_batch_from_legacy(*batch)
                 step_metrics = learner.train_step(step_batch)
                 summary.steps += 1
+                mark_progress()
                 last_loss = step_metrics["loss"]
                 last_policy_loss = step_metrics["policy_loss"]
                 last_value_loss = step_metrics["value_loss"]
