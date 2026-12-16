@@ -880,7 +880,7 @@ class GameStream:
         if self.on_progress is not None:
             try:
                 self.on_progress()
-            except Exception:  # noqa: BLE001 - progress hooks are best-effort
+            except Exception:  # progress hooks are best-effort
                 log.debug("progress hook failed", exc_info=True)
 
 
@@ -917,7 +917,7 @@ class StreamContext:
         if self.on_progress is not None:
             try:
                 self.on_progress()
-            except Exception:  # noqa: BLE001 - progress hooks are best-effort
+            except Exception:  # progress hooks are best-effort
                 log.debug("progress hook failed", exc_info=True)
 
     def shifted(self, count: int) -> "StreamContext":

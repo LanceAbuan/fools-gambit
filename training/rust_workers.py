@@ -699,7 +699,7 @@ def collect_from_spool(
         if on_poll is not None:
             try:
                 on_poll()
-            except Exception:  # noqa: BLE001 - progress hooks are best-effort
+            except Exception:  # progress hooks are best-effort
                 log.debug("spool poll progress hook failed", exc_info=True)
         candidates: list[tuple[Path, float]] = []
         for path in inbox.glob("game-*.jsonl"):
