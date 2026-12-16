@@ -69,15 +69,35 @@ def load_eval_set_manifest(path: pathlib.Path | str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def verify_eval_set_file(path: pathlib.Path | str) -> None:
+    """Verify a set against its sidecar manifest when one is present.
+
+    Legacy sets without a sidecar remain readable; a present manifest whose
+    sha256 does not match the file is rejected as corrupted/tampered.
+    """
+    manifest = load_eval_set_manifest(path)
+    if manifest is None:
+        return
+    expected = manifest.get("sha256")
+    if not isinstance(expected, str) or not expected:
+        raise ValueError(f"eval set manifest missing sha256 for {path}")
+    if _file_sha256(pathlib.Path(path)) != expected:
+        raise ValueError(f"eval set sha256 mismatch for {path}")
+
+
 def _example_to_arrays(
     example: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    planes = np.asarray(example["board_tensor"], dtype=np.float16)
+    raw_planes = np.asarray(example["board_tensor"])
+    if raw_planes.ndim != 3 or raw_planes.shape[1:] != (8, 8):
+        raise ValueError(f"plane shape {raw_planes.shape} is not (channels, 8, 8)")
+    if raw_planes.shape[0] not in (29, 104):
+        raise ValueError(f"unsupported encoder plane count {raw_planes.shape[0]}")
+    # v2 repetition planes contain 1/3 and 2/3 (not fp16-exact); persist them
+    # at fp32 just like resume state. v1 binary planes stay compact fp16.
+    plane_dtype = np.float32 if raw_planes.shape[0] == 104 else np.float16
+    planes = raw_planes.astype(plane_dtype, copy=False)
     policy = np.asarray(example["policy"], dtype=np.float16)
-    if planes.ndim != 3 or planes.shape[1:] != (8, 8):
-        raise ValueError(f"plane shape {planes.shape} is not (channels, 8, 8)")
-    if planes.shape[0] not in (29, 104):
-        raise ValueError(f"unsupported encoder plane count {planes.shape[0]}")
     if policy.shape != (POLICY_SIZE,):
         raise ValueError(f"policy shape {policy.shape} != ({POLICY_SIZE},)")
     # PCR fast rows carry an all-zero policy and mask 0.0: they must not
@@ -120,13 +140,21 @@ def build_eval_set(
 
     out = pathlib.Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out,
-        planes=planes,
-        policies=policies,
-        values=values,
-        policy_masks=policy_masks,
-    )
+    tmp_npz = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        with tmp_npz.open("wb") as handle:
+            np.savez_compressed(
+                handle,
+                planes=planes,
+                policies=policies,
+                values=values,
+                policy_masks=policy_masks,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_npz, out)
+    finally:
+        tmp_npz.unlink(missing_ok=True)
     manifest: dict[str, Any] = {
         "schema_version": EVAL_SET_MANIFEST_VERSION,
         "file": out.name,
@@ -266,6 +294,7 @@ def build_from_run(
     run_root: pathlib.Path | str,
     count: int = 2048,
     seed: int = 0,
+    out_path: pathlib.Path | str | None = None,
 ) -> pathlib.Path:
     """Build the eval set from a run's newest state file (its replay buffer)."""
     import torch
@@ -286,7 +315,7 @@ def build_from_run(
     examples = _examples_from_npz(bytes(blob))
     return build_eval_set(
         examples,
-        root / EVAL_SET_FILENAME,
+        pathlib.Path(out_path) if out_path else root / EVAL_SET_FILENAME,
         count=count,
         seed=seed,
         metadata={
@@ -313,14 +342,17 @@ def build_from_spool(
     from .rust_workers import INBOX_DIRNAME, PROCESSED_DIRNAME, RecordError, read_game_record
 
     inbox = pathlib.Path(spool_dir) / INBOX_DIRNAME
-    candidates: list[pathlib.Path] = []
+    candidates: list[tuple[float, pathlib.Path]] = []
     for directory in (inbox / PROCESSED_DIRNAME, inbox):
-        if directory.is_dir():
-            candidates.extend(sorted(directory.glob("game-*.jsonl")))
-    if worker_prefix:
-        candidates = [
-            p for p in candidates if p.stem.split("-")[1:2] == [worker_prefix]
-        ]
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("game-*.jsonl"):
+            if worker_prefix and path.stem.split("-")[1:2] != [worker_prefix]:
+                continue
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
     if not candidates:
         raise FileNotFoundError(
             f"no spool games under {inbox}"
@@ -328,8 +360,10 @@ def build_from_spool(
         )
 
     examples: list[dict[str, Any]] = []
-    # Newest first so a bounded read still covers recent play.
-    for path in reversed(candidates[-max(count * 4, 32):]):
+    # Newest first (mtime, not filename/UUID order) so a bounded read covers
+    # recent play.
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, path in candidates[:max(count * 4, 32)]:
         try:
             record = read_game_record(path)
         except RecordError:
@@ -370,8 +404,13 @@ def main() -> int:
     root = pathlib.Path(args.run_root)
     out = pathlib.Path(args.out) if args.out else root / EVAL_SET_FILENAME
     if args.command == "build":
-        path = build_from_run(root, count=args.count, seed=args.seed)
-        data = load_eval_set(out if args.out is None else path)
+        path = build_from_run(
+            root,
+            count=args.count,
+            seed=args.seed,
+            out_path=out if args.out else None,
+        )
+        data = load_eval_set(path)
         print(f"[eval-set] wrote {path} with {data['planes'].shape[0]} positions")
         return 0
     if args.command == "build-sf":
