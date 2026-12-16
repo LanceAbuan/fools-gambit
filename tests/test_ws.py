@@ -139,6 +139,33 @@ def test_topic_cap_frees_slot_on_unsubscribe(client, monkeypatch):
         assert ws.receive_json()["type"] == "metrics"
 
 
+def test_duplicate_subscribe_is_a_noop(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "lobby"
+        # A remounting view re-sends subscribe; it must not flush another
+        # snapshot/backlog. The next frame is the response to the bad message.
+        ws.send_json({"seq": 2, "type": "subscribe", "topic": "lobby"})
+        ws.send_json({"seq": 3, "type": "bogus"})
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert "unsupported" in msg["payload"]["message"]
+
+
+def test_inbound_frame_rate_limit_closes_spamming_socket(client, monkeypatch):
+    monkeypatch.setattr(config, "WS_MAX_INBOUND_FRAMES", 2)
+    monkeypatch.setattr(config, "WS_INBOUND_WINDOW_SECONDS", 60.0)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "lobby"
+        ws.send_json({"seq": 2, "type": "unsubscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "unsubscribed"
+        ws.send_json({"seq": 3, "type": "subscribe", "topic": "lobby"})
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert "rate limit" in msg["payload"]["message"]
+
+
 def test_origin_allowlist_and_same_origin(monkeypatch):
     class _FakeWS:
         def __init__(self, headers):
