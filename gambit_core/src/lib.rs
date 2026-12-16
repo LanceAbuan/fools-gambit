@@ -386,7 +386,11 @@ fn selfplay_game<'py>(
                 soft_resign,
                 search_batch,
             };
-            Ok((selfplay::play_game(&mut evaluator, &root, &params), used_cuda))
+            let game = selfplay::play_game(&mut evaluator, &root, &params);
+            if let Some(error) = evaluator.take_error() {
+                return Err(error);
+            }
+            Ok((game, used_cuda))
         })
         .map_err(PyValueError::new_err)?;
     let (game, used_cuda) = game;
