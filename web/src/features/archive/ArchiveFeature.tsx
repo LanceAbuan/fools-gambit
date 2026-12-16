@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Button, EmptyState, Skeleton, StatusPill } from '../../components/ui';
 import type { NormalizedArchiveEntry } from '../../lib/api';
+import { sessionStore } from '../../lib/stores';
 import { ArchiveResults } from './ArchiveResults';
 import { PgnDialog, type PgnTarget } from './PgnDialog';
 import { ReplayDialog } from './ReplayDialog';
@@ -24,7 +25,11 @@ export function ArchiveFeature() {
   const [replayId, setReplayId] = useState<string | null>(null);
 
   const openPgn = (entry: NormalizedArchiveEntry) => {
-    setTarget({ gameId: entry.game_id, token: null });
+    const session = sessionStore.getState();
+    // Reuse the in-memory capability for the player's own current game; other
+    // games fall back to the explicit token prompt.
+    const token = session.gameId === entry.game_id ? session.playToken : null;
+    setTarget({ gameId: entry.game_id, token });
   };
   const openReplay = (entry: NormalizedArchiveEntry) => {
     setReplayId(entry.game_id);
