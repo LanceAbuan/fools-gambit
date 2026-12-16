@@ -881,7 +881,7 @@ class GameStream:
             try:
                 self.on_progress()
             except Exception:  # noqa: BLE001 - progress hooks are best-effort
-                pass
+                log.debug("progress hook failed", exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -918,7 +918,7 @@ class StreamContext:
             try:
                 self.on_progress()
             except Exception:  # noqa: BLE001 - progress hooks are best-effort
-                pass
+                log.debug("progress hook failed", exc_info=True)
 
     def shifted(self, count: int) -> "StreamContext":
         """A context whose game indices continue after `count` earlier games."""
