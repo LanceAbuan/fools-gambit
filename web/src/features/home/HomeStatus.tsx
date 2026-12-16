@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { StatusPill, type StatusTone } from '../../components/ui';
+import { Button, StatusPill, type StatusTone } from '../../components/ui';
 import type { SocketState } from '../../lib/ws';
 import type { HealthState, HomeTelemetry } from './useHomeTelemetry';
 
@@ -78,7 +78,16 @@ export function HomeStatus(telemetry: HomeTelemetry) {
     <aside className="home-status" aria-label="Live system status">
       <div className="home-status__header">
         <h2 className="label">System status</h2>
-        <span className="label muted">{formatTime(telemetry.healthCheckedAt)}</span>
+        <div className="home-status__header-actions">
+          <span className="label muted">{formatTime(telemetry.healthCheckedAt)}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void telemetry.checkHealth()}
+          >
+            Retry health
+          </Button>
+        </div>
       </div>
       <dl className="home-status__list">
         <StatusRow label="Backend">

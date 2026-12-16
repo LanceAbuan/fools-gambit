@@ -13,6 +13,7 @@ export const healthSchema = z
         db: z.boolean(),
         disk_free_gb: z.number(),
         champion: z.boolean(),
+        stockfish: z.boolean().optional(),
       })
       .passthrough(),
   })
