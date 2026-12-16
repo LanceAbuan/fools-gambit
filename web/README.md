@@ -15,6 +15,8 @@ npm run dev        # Vite on 127.0.0.1:5173, proxying /api and /ws
 npm run typecheck  # tsc --noEmit
 npm test           # Vitest
 npm run build      # typecheck + production build + React manifest
+npx playwright install chromium
+npm run test:e2e   # Playwright browser suite (mocked API/WS)
 ```
 
 Node 22.12+ is required. The repository has an `.nvmrc`; CI uses Node 22.
@@ -24,16 +26,17 @@ Node 22.12+ is required. The repository has an `.nvmrc`; CI uses Node 22.
 The client uses the FastAPI REST API and `/ws` WebSocket endpoint. In dev, Vite
 proxies both to `127.0.0.1:8000`.
 
-For a real-data local run, point the backend at the canonical checkout's data
-without copying it:
+For a real-data local run from the repository root, point the backend at the
+canonical checkout's data without copying it:
 
 ```powershell
-$env:FSG_DB = 'D:\github repos\TheFoolsGambitPython\data\gambit.db'
-$env:FSG_METRICS = 'D:\github repos\TheFoolsGambitPython\data\metrics.json'
-$env:FSG_TRAIN_LOG = 'D:\github repos\TheFoolsGambitPython\data\train_log.jsonl'
-$env:FSG_ARENA_LEDGER = 'D:\github repos\TheFoolsGambitPython\data\arena.jsonl'
-$env:FSG_RUNS = 'D:\github repos\TheFoolsGambitPython\runs'
-$env:FSG_WEB_DIST = "$PWD\dist"
+$env:FSG_DB = 'D:\github repos\fools-gambit-auto\data\gambit.db'
+$env:FSG_METRICS = 'D:\github repos\fools-gambit-auto\data\metrics.json'
+$env:FSG_TRAIN_LOG = 'D:\github repos\fools-gambit-auto\data\train_log.jsonl'
+$env:FSG_ARENA_LEDGER = 'D:\github repos\fools-gambit-auto\data\arena.jsonl'
+$env:FSG_RUNS = 'D:\github repos\fools-gambit-auto\runs'
+$env:FSG_ARTIFACTS = 'D:\github repos\fools-gambit-auto\artifacts'
+$env:FSG_WEB_DIST = "$PWD\web\dist"
 ```
 
 Then run the FastAPI server from the repository root and open its origin. The
