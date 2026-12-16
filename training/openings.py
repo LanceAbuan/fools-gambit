@@ -80,7 +80,7 @@ def random_openings(count: int, seed: int, plies: int = OPENING_PLIES) -> list[s
                 terminated_early = True
                 break
             board.push(moves[int(rng.integers(len(moves)))])
-        if terminated_early:
+        if terminated_early or board.is_game_over(claim_draw=True):
             continue
         fen = board.fen()
         if fen not in seen:

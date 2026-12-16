@@ -34,7 +34,12 @@ import chess
 import numpy as np
 import torch
 
-from .encoder import encode_batch, encode_batch_v2, encoder_version_for_model
+from .encoder import (
+    encode_batch,
+    encode_batch_v2,
+    encoder_version_for_model,
+    previous_board_from_stack,
+)
 from .model import value_head_scalar
 
 log = logging.getLogger(__name__)
@@ -180,7 +185,9 @@ def _model_forward(model: torch.nn.Module, device: torch.device | None) -> Forwa
 
     def forward(boards: Sequence[chess.Board]) -> tuple[np.ndarray, np.ndarray]:
         batch = (
-            encode_batch_v2(boards) if encoder_version == 2 else encode_batch(boards)
+            encode_batch_v2(boards)
+            if encoder_version == 2
+            else encode_batch(boards, [previous_board_from_stack(b) for b in boards])
         )
         with torch.inference_mode():
             logits, values = model(torch.from_numpy(batch).to(resolved))

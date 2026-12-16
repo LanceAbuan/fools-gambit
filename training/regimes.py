@@ -383,16 +383,35 @@ def _map_games(
     play_one: Callable[[int], SelfPlayResult],
     num_games: int,
     parallel_games: int,
+    stream: StreamContext | None = None,
 ) -> list[SelfPlayResult]:
     """Run game closures across threads; results keep game order."""
+    def _close_slot(index: int) -> None:
+        if stream is None:
+            return
+        try:
+            game_stream = stream.for_game(index)
+            if game_stream is not None:
+                game_stream.end("*", 0)
+        except Exception:
+            log.debug("[PROVIDER] could not close failed game slot %d", index, exc_info=True)
+
     if parallel_games <= 1 or num_games <= 1:
-        return [play_one(index) for index in range(num_games)]
+        sequential: list[SelfPlayResult] = []
+        for index in range(num_games):
+            try:
+                sequential.append(play_one(index))
+            except Exception:
+                _close_slot(index)
+                raise
+        return sequential
     results: list[SelfPlayResult | None] = [None] * num_games
 
     def _run(index: int) -> None:
         try:
             results[index] = play_one(index)
         except Exception:
+            _close_slot(index)
             log.exception("[PROVIDER] game %d failed and was skipped", index)
 
     with ThreadPoolExecutor(max_workers=min(parallel_games, num_games), thread_name_prefix="games") as pool:
@@ -600,6 +619,7 @@ class SFDistillProvider(_StockfishBackedProvider):
             ),
             num_games,
             parallel_games,
+            stream=stream,
         )
 
 

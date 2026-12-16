@@ -66,13 +66,21 @@ class GlickoRating:
 
     @classmethod
     def from_dict(cls, data: dict[str, object] | None) -> GlickoRating:
-        """Rebuild from a payload dict; tolerates missing keys and None."""
+        """Rebuild from a payload dict; tolerates missing/invalid keys and None."""
         if not isinstance(data, dict):
             return cls()
+
+        def _field(key: str, default: float) -> float:
+            try:
+                value = float(data.get(key, default))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return default
+            return value if math.isfinite(value) else default
+
         return cls(
-            r=float(data.get("r", DEFAULT_RATING)),  # type: ignore[arg-type]
-            rd=float(data.get("rd", DEFAULT_RD)),  # type: ignore[arg-type]
-            sigma=float(data.get("sigma", DEFAULT_SIGMA)),  # type: ignore[arg-type]
+            r=_field("r", DEFAULT_RATING),
+            rd=_field("rd", DEFAULT_RD),
+            sigma=_field("sigma", DEFAULT_SIGMA),
         )
 
 

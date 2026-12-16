@@ -243,6 +243,8 @@ class TrainingProfile:
     base_lr: float | None = None    # override the regime learning rate
     # WP8: directory with Syzygy 3-4-5 WDL tables. When set, <=5-man rows
     # get perfect tablebase value targets. None = disabled.
+    # Syzygy tablebase correction is currently applied on Rust spool intake
+    # only (record_to_selfplay_result); Python providers ignore this override.
     tb_path: str | None = None
     # Public training-game archive (self-play + champion gate games). Off by
     # default so smoke/tests stay isolated; the night launcher enables it.
@@ -261,6 +263,11 @@ class TrainingProfile:
             raise ValueError(
                 f"selfplay_backend must be 'python' or 'rust_workers', "
                 f"got {self.selfplay_backend!r}"
+            )
+        if self.selfplay_backend == "rust_workers" and self.model.in_channels != NUM_PLANES_V2:
+            raise ValueError(
+                "selfplay_backend='rust_workers' requires the 104-plane v2 "
+                f"encoder model, got in_channels={self.model.in_channels}"
             )
         if self.model.in_channels == NUM_PLANES_V2:
             # The Rust search bridge passes leaf FENs without move history, so
@@ -689,14 +696,27 @@ def _load_champion_pointer(champion_file: Path) -> tuple[Path, float, dict[str, 
     """
     try:
         data = json.loads(champion_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    path = Path(str(data.get("checkpoint_path", "")))
+    if not isinstance(data, dict):
+        log.warning("[CHAMPION] pointer %s is not a JSON object; ignoring", champion_file)
+        return None
+    raw_path = data.get("checkpoint_path")
+    if not isinstance(raw_path, str) or not raw_path:
+        log.warning("[CHAMPION] pointer %s has no checkpoint_path; ignoring", champion_file)
+        return None
+    path = Path(raw_path)
     if not path.exists():
         log.warning("[CHAMPION] pointer %s missing checkpoint %s", champion_file, path)
         return None
+    raw_elo = data.get("elo", 800.0)
+    try:
+        elo = 800.0 if raw_elo is None else float(raw_elo)
+    except (TypeError, ValueError):
+        log.warning("[CHAMPION] pointer %s has invalid elo; ignoring", champion_file)
+        return None
     glicko = data.get("glicko")
-    return path, float(data.get("elo", 800.0)), glicko if isinstance(glicko, dict) else None
+    return path, elo, glicko if isinstance(glicko, dict) else None
 
 
 def _apply_warmstart(
@@ -976,9 +996,11 @@ def run_training(
     state = load_latest_run_state(paths) if is_resume else None
     if state is not None:
         saved_backend = state.get("replay_backend")
-        if saved_backend is None and state.get("replay_rng_state") is not None:
-            # Pre-binding state written by the engine backend.
-            saved_backend = "engine"
+        if saved_backend is None:
+            # Pre-binding state: engine states carried replay_rng_state; those
+            # without it came from the legacy buffer and must not silently
+            # switch to a fresh engine RNG stream.
+            saved_backend = "engine" if state.get("replay_rng_state") is not None else "legacy"
         if saved_backend is not None and saved_backend != replay_backend:
             raise ValueError(
                 f"cannot resume run {resolved_run_id!r}: replay_backend "
@@ -989,7 +1011,7 @@ def run_training(
             log.warning("[INIT] --init-checkpoint ignored on a resumed run (state rebuild wins)")
         saved_signature = state.get("profile_signature")
         if isinstance(saved_signature, dict):
-            validate_profile_signature(saved_signature, profile_signature(profile))
+            validate_profile_signature(saved_signature, profile_signature(profile, regime))
         restored = restore_run_state(
             state, model=model, optimizer=optimizer, buffer=buffer, play_rng=play_rng
         )
@@ -1013,8 +1035,10 @@ def run_training(
             restored.steps,
             restored.games_played,
         )
+        restored_journal_slots = restored.journal_slots
     else:
         iteration_start = 0
+        restored_journal_slots = 0
         if is_resume:
             log.warning(
                 "[RESUME] no persisted state for run %s â€” starting from iteration 0", resolved_run_id
@@ -1037,7 +1061,7 @@ def run_training(
                 effective_stream=effective_stream,
                 eval_set_path=eval_set_file,
             ),
-            "profile_signature": profile_signature(profile),
+            "profile_signature": profile_signature(profile, regime),
         },
     )
 
@@ -1077,6 +1101,22 @@ def run_training(
         if loaded is None and pointer is not None:
             loaded = _load_champion(pointer[0], device)
             loaded_from = pointer[0]
+            if loaded is not None and pointer[0].stem != champion_tag:
+                # Never pair the restored tag with a different checkpoint
+                # filename (FB-2); adopt the loaded pointer's identity as one
+                # consistent (tag, path, elo, glicko) tuple.
+                log.warning(
+                    "[CHAMPION] restored tag %s missing; adopting pointer %s",
+                    champion_tag,
+                    pointer[0].name,
+                )
+                champion_tag = pointer[0].stem
+                champion_elo = pointer[1]
+                champion_glicko = (
+                    GlickoRating.from_dict(pointer[2])
+                    if pointer[2] is not None
+                    else None
+                )
         if loaded is not None:
             champion_model = loaded[0]
             champion_ckpt_path = loaded_from
@@ -1119,6 +1159,7 @@ def run_training(
         games_played=0 if state is None else int(state.get("games_played", 0) or 0),
         resumed=state is not None,
     )
+    journal_slots = max(restored_journal_slots, summary.games_played)
     # Reconcile a gate whose resumable state was saved but whose side effects
     # (ledger/journal/champion pointer/metrics) were interrupted. A marker
     # whose state never advanced is discarded: no side effects were applied
@@ -1311,7 +1352,8 @@ def run_training(
             device=device,
         )
 
-        for iteration in range(iteration_start, profile.iterations):
+        iteration = iteration_start
+        while iteration < profile.iterations:
             # --- collect (provider-driven, Â§5.2) ----------------------------
             _beat("collect", iteration=iteration)
             model.eval()
@@ -1351,14 +1393,14 @@ def run_training(
                 run_id=resolved_run_id,
                 regime=regime.name,
                 enabled=effective_stream,
-                # Use lifetime self-play games, not iteration *
-                # games_per_iteration: the latter reuses journal game-slot
-                # ids when the per-iteration count is tuned across a
-                # resume (e.g. 4 -> 2), corrupting live/game_end identity.
-                game_offset=summary.games_played,
+                # Monotonic slot cursor persisted in the run state and advanced
+                # by planned attempts (including failed parallel games), so
+                # journal slot ids are never reused within a run.
+                game_offset=journal_slots,
                 on_progress=mark_progress,
             )
             games_this_iter: list[SelfPlayResult]
+            starved = False
             if rust_backend:
                 # WP-H H4: block for worker games (up to spool_timeout_s);
                 # a shortfall proceeds with fewer games - the min_examples
@@ -1406,9 +1448,11 @@ def run_training(
                         )
                     )
                 else:
+                    starved = True
                     log.warning(
                         "[RUST-SPOOL] starved: only %d/%d fresh games after "
-                        "waiting (trainer v%d) - training on the shortfall",
+                        "waiting (trainer v%d) - keeping claimed games and "
+                        "retrying collection without optimizing/exporting",
                         len(spool_records),
                         profile.games_per_iteration,
                         current_weight_version,
@@ -1455,6 +1499,7 @@ def run_training(
                     rng=play_rng,  # FS-5: the run's play stream, restored on resume
                     stream=stream_context,  # FS-6b: live per-move journal events
                 )
+                journal_slots += profile.games_per_iteration
             collect_seconds = time.monotonic() - collect_started
             collect_seconds_total += collect_seconds
             _archive_selfplay_games(
@@ -1487,6 +1532,51 @@ def run_training(
                 len(buffer),
                 [r.result for r in games_this_iter],
             )
+            if starved:
+                # Never optimize/export a new weight version the fleet has not
+                # played: persist any claimed games already added, then retry
+                # the same iteration without advancing the iteration counter.
+                if games_this_iter or pending_claims:
+                    save_run_state(
+                        paths,
+                        iterations_completed=iteration,
+                        model=model,
+                        optimizer=optimizer,
+                        buffer=buffer,
+                        play_rng=play_rng,
+                        steps=summary.steps,
+                        games_played=summary.games_played,
+                        champion_tag=champion_tag,
+                        champion_elo=champion_elo,
+                        profile=profile,
+                        champion_glicko=(
+                            champion_glicko.to_dict() if champion_glicko is not None else None
+                        ),
+                        ema_state=ema.state_dict() if ema is not None else None,
+                        spool_claims=pending_claims,
+                        replay_rng_state=(
+                            buffer.rng_state() if replay_backend == "engine" else None
+                        ),
+                        replay_backend=replay_backend,
+                        arena_games_total=arena_games_total,
+                        last_snapshot_minute=last_snapshot_minute,
+                        elapsed_minutes=elapsed_minutes,
+                        journal_slots=journal_slots,
+                        regime=regime,
+                    )
+                    _moved, failed_claims = ack_spool_claims_status(
+                        spool_dir, pending_claims
+                    )
+                    if failed_claims:
+                        log.error(
+                            "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                            len(failed_claims),
+                        )
+                        pending_claims = failed_claims
+                    else:
+                        pending_claims.clear()
+                _beat("collect", iteration=iteration, shortfall=True)
+                continue
             _beat("train", iteration=iteration, collected=len(games_this_iter))
 
             # --- optimize ---------------------------------------------------
@@ -1813,6 +1903,8 @@ def run_training(
                         arena_games_total=arena_games_total,
                         last_snapshot_minute=last_snapshot_minute,
                         elapsed_minutes=elapsed_minutes,
+                        journal_slots=journal_slots,
+                        regime=regime,
                     )
                     _moved, failed_claims = ack_spool_claims_status(
                         spool_dir, pending_claims
@@ -1830,6 +1922,7 @@ def run_training(
                         tag,
                         every,
                     )
+                iteration += 1
                 continue
             last_snapshot_minute = max([elapsed_minutes, *due_markers])
 
@@ -2207,6 +2300,8 @@ def run_training(
                 arena_games_total=arena_games_total,
                 last_snapshot_minute=last_snapshot_minute,
                 elapsed_minutes=elapsed_minutes,
+                journal_slots=journal_slots,
+                regime=regime,
             )
             _apply_gate_pending(
                 pending_gate_payload,
@@ -2245,12 +2340,15 @@ def run_training(
                         "config_hash": regime.to_dict(),
                     },
                 )
+            iteration += 1
     finally:
         heartbeat_stop.set()
         if heartbeat_thread is not None and heartbeat_thread.ident is not None:
             heartbeat_thread.join(timeout=5.0)
         if queued_evaluator is not None:
             queued_evaluator.close()
+        if tb_corrector is not None:
+            tb_corrector.close()
         provider.close()
         journal.close()  # FS-6b: release the persistent stream handle
 

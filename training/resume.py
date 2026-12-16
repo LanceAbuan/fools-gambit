@@ -88,13 +88,22 @@ class RunState:
     last_snapshot_minute: float = 0.0
     # Cumulative run minutes across resumes (hybrid distill/ladder clocks).
     elapsed_minutes: float = 0.0
+    # Monotonic journal/live-stream game-slot cursor (advances by planned
+    # attempts, including failed/skipped parallel games, so slots are never
+    # reused within a run).
+    journal_slots: int = 0
 
 
-def profile_signature(profile: object) -> dict[str, object]:
+def profile_signature(profile: object, regime: object | None = None) -> dict[str, object]:
     """Serializable profile snapshot saved with every state (mismatch guard)."""
     from .pipeline import TrainingProfile  # local import avoids a cycle
+    from .regimes import RegimeConfig, get_regime
 
     assert isinstance(profile, TrainingProfile)
+    effective_regime = regime
+    if effective_regime is None:
+        effective_regime = get_regime(profile.regime)
+    assert isinstance(effective_regime, RegimeConfig)
     return {
         "name": profile.name,
         "regime": profile.regime,
@@ -137,6 +146,14 @@ def profile_signature(profile: object) -> dict[str, object]:
         "archive_selfplay": profile.archive_selfplay,
         "archive_decisive_only": profile.archive_decisive_only,
         "archive_db_path": profile.archive_db_path,
+        # Effective search/playout regime knobs (including CLI overrides);
+        # resume must not silently change tree-search semantics.
+        "search_kind": effective_regime.search_kind,
+        "gumbel_candidates": effective_regime.gumbel_candidates,
+        "playout_randomization": effective_regime.playout_randomization,
+        "playout_cap_full_prob": effective_regime.playout_cap_full_prob,
+        "playout_cap_fast_fraction": effective_regime.playout_cap_fast_fraction,
+        "playout_cap_start_ply": effective_regime.playout_cap_start_ply,
         # WP-A: the LR schedule rides in the signature as a NON-strict key —
         # a changed schedule warns (it changes optimization dynamics) but old
         # state files without the key resume silently (additive key).
@@ -365,6 +382,8 @@ def save_run_state(
     arena_games_total: int = 0,
     last_snapshot_minute: float = 0.0,
     elapsed_minutes: float = 0.0,
+    journal_slots: int = 0,
+    regime: object | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -420,7 +439,7 @@ def save_run_state(
         # resume, claimed/ files named here are committed to processed/;
         # all other claims are re-queued.
         "spool_claims": list(spool_claims or ()),
-        "profile_signature": profile_signature(profile),
+        "profile_signature": profile_signature(profile, regime),
         # Which replay stream replay_rng_state belongs to. Resume refuses
         # to silently drop an engine stream by restoring into the legacy
         # backend (or vice versa).
@@ -428,6 +447,7 @@ def save_run_state(
         "arena_games_total": int(arena_games_total),
         "last_snapshot_minute": float(last_snapshot_minute),
         "elapsed_minutes": float(elapsed_minutes),
+        "journal_slots": int(journal_slots),
         "regime": paths.regime,
         "run_id": paths.run_id,
         "ts": time.time(),
@@ -554,6 +574,7 @@ def restore_run_state(
         arena_games_total=int(state.get("arena_games_total", 0) or 0),
         last_snapshot_minute=float(state.get("last_snapshot_minute", 0.0) or 0.0),
         elapsed_minutes=float(state.get("elapsed_minutes", 0.0) or 0.0),
+        journal_slots=int(state.get("journal_slots", 0) or 0),
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",
@@ -584,8 +605,12 @@ def _newest_champion_pointer(base_dir: Path) -> Path | None:
         if pointer is None:
             continue
         try:
-            updated = float(json.loads(pointer.read_text(encoding="utf-8")).get("updated_at", 0.0))
-        except (OSError, ValueError):
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            raw_updated = data.get("updated_at", 0.0)
+            updated = float(raw_updated) if raw_updated is not None else 0.0
+        except (OSError, ValueError, TypeError):
             continue
         if best is None or updated > best[0]:
             best = (updated, pointer)
@@ -597,7 +622,12 @@ def _checkpoint_from_pointer(pointer: Path) -> Path | None:
         data = json.loads(pointer.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    checkpoint = Path(str(data.get("checkpoint_path", "")))
+    if not isinstance(data, dict):
+        return None
+    raw_path = data.get("checkpoint_path", "")
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    checkpoint = Path(raw_path)
     return checkpoint if checkpoint.is_file() else None
 
 

@@ -183,6 +183,15 @@ def _move_from_uci_memo(uci: str) -> chess.Move:
     return move
 
 
+def previous_board_from_stack(board: chess.Board) -> chess.Board | None:
+    """Position immediately before the last move, derived from ``move_stack``."""
+    if not board.move_stack:
+        return None
+    prev = board.copy()
+    prev.pop()
+    return prev
+
+
 def encode_state(board: chess.Board, prev_board: chess.Board | None = None) -> np.ndarray:
     """Encode one position into a (29, 8, 8) float32 tensor.
 
