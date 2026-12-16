@@ -26,9 +26,13 @@ export function useBackendAvailability() {
         const next = { ...current };
         if (health.checks.champion) {
           delete next.nn;
-          delete next.stockfish;
         } else {
           next.nn = current.nn ?? 'No trained champion is available on this server.';
+        }
+        if (health.checks.stockfish === true) {
+          delete next.stockfish;
+        } else if (health.checks.stockfish === false) {
+          next.stockfish = current.stockfish ?? 'Stockfish is not installed or unavailable on this server.';
         }
         return next;
       });

@@ -42,6 +42,7 @@ test('shell renders the hero, primary navigation, and backend telemetry', async 
   ).toBeVisible();
   await expect(page.getByRole('link', { name: /Watch training/ })).toBeVisible();
   await expect(page.getByText('API online')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Retry health' })).toBeVisible();
   await expect(page.getByText('812', { exact: true })).toBeVisible();
   await expect(page.getByText('58.0%', { exact: true })).toBeVisible();
   await expect(page.getByText('second-light', { exact: true })).toBeVisible();

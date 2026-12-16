@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import backfill, config, db, engine, model_server, reaper, telemetry
+from . import backfill, config, db, engine, model_server, reaper, stockfish, telemetry
 from .api import analyze, games, play, train
 from .config import ALLOWED_ORIGINS
 from .ratelimit import TokenBucketRateLimit
@@ -134,6 +134,7 @@ def create_app() -> FastAPI:
             "db": db.ping(),
             "disk_free_gb": round(shutil.disk_usage(config.ROOT).free / (1024**3), 1),
             "champion": model_server.available(),
+            "stockfish": stockfish.resolve_binary() is not None,
         }
         ok = bool(checks["db"]) and float(checks["disk_free_gb"]) >= 1.0
         return {"ok": ok, "checks": checks}

@@ -107,6 +107,7 @@ export function PlayView() {
             onColorChange={controller.setColor}
             onOpponentChange={controller.setOpponent}
             onStrengthChange={controller.setStrength}
+            onRetryHealth={() => void controller.retryHealth()}
             onStart={() => void controller.startLive()}
           />
           <GameActions

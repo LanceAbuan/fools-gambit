@@ -116,6 +116,8 @@ test('unavailable opponents are disabled from health and API errors', async ({ p
   await expect(page.getByRole('button', { name: 'Neural net' })).toBeDisabled();
   await page.unroute('**/api/health');
   await mockHealth(page, true);
+  await page.getByRole('button', { name: 'Retry health' }).click();
+  await expect(page.getByRole('button', { name: 'Neural net' })).toBeEnabled();
   await page.route('**/api/play/new', (route) =>
     route.fulfill({ status: 503, json: { detail: 'stockfish binary not found' } }),
   );

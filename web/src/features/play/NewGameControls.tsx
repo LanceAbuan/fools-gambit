@@ -73,6 +73,7 @@ export interface NewGameControlsProps {
   onColorChange: (color: ColorOrRandom) => void;
   onOpponentChange: (opponent: Opponent) => void;
   onStrengthChange: (strength: Strength) => void;
+  onRetryHealth: () => void;
   onStart: () => void;
 }
 
@@ -86,6 +87,7 @@ export function NewGameControls({
   onColorChange,
   onOpponentChange,
   onStrengthChange,
+  onRetryHealth,
   onStart,
 }: NewGameControlsProps) {
   const offline = backend === 'offline';
@@ -136,10 +138,15 @@ export function NewGameControls({
           hint="Strength is applied by Stockfish."
         />
         {unavailable.stockfish || unavailable.nn ? (
-          <ul className="play-availability" aria-label="Opponent availability">
-            {unavailable.stockfish ? <li>Stockfish: {unavailable.stockfish}</li> : null}
-            {unavailable.nn ? <li>Neural net: {unavailable.nn}</li> : null}
-          </ul>
+          <div className="play-availability-block">
+            <ul className="play-availability" aria-label="Opponent availability">
+              {unavailable.stockfish ? <li>Stockfish: {unavailable.stockfish}</li> : null}
+              {unavailable.nn ? <li>Neural net: {unavailable.nn}</li> : null}
+            </ul>
+            <Button variant="ghost" size="sm" onClick={onRetryHealth}>
+              Retry health
+            </Button>
+          </div>
         ) : null}
         <Button
           variant="primary"
