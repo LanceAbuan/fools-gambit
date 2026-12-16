@@ -38,7 +38,14 @@ set "RUN_ID=%FSG_RUN_ID%"
 REM A new process must not inherit the previous run's terminal heartbeat:
 REM publish a fresh "launching" beat so the watchdog can distinguish a new
 REM start from a completed run or a process that failed before its first beat.
-"%PYTHON%" -c "import json,time,pathlib; pathlib.Path(r'%ROOT%\data\trainer_heartbeat.json').write_text(json.dumps({'ts': time.time(), 'run_id': '%RUN_ID%', 'stage': 'launching', 'iteration': 0, 'step': 0, 'games': 0}))"
+REM Pass paths/run id through env and use the atomic heartbeat helper.
+set "FSG_HEARTBEAT_PATH=%ROOT%\data\trainer_heartbeat.json"
+"%PYTHON%" -c "import os; from pathlib import Path; from training.heartbeat import write_heartbeat; write_heartbeat(Path(os.environ['FSG_HEARTBEAT_PATH']), run_id=os.environ['RUN_ID'], stage='launching', iteration=0, step=0, games=0)"
+if errorlevel 1 (
+    echo [trainer] ERROR: could not publish launching heartbeat.
+    popd
+    exit /b 1
+)
 "%PYTHON%" "%ROOT%\scripts\launch_night.py" ^
   >> "%ROOT%\data\train.out.log" 2>> "%ROOT%\data\train.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"

@@ -22,10 +22,12 @@ def test_web_launcher_defaults_to_loopback_with_explicit_lan_opt_in() -> None:
 def test_trainer_launcher_publishes_a_launching_heartbeat() -> None:
     text = (ROOT / "scripts" / "launch_trainer.cmd").read_text(encoding="utf-8")
     assert "trainer_heartbeat.json" in text
-    assert "'stage': 'launching'" in text
+    assert "stage='launching'" in text
+    assert "FSG_HEARTBEAT_PATH" in text
     assert 'FSG_RUN_ID' in text
     assert 'set "RUN_ID=%FSG_RUN_ID%"' in text
     assert "scripts\\launch_night.py" in text
+    assert "if errorlevel 1" in text
     night = (ROOT / "scripts" / "launch_night.py").read_text(encoding="utf-8")
     assert 'os.environ.get("FSG_RUN_ID"' in night
     assert "resume=True" in night
@@ -37,11 +39,23 @@ def test_backup_covers_checkpoints_and_sqlite_archive() -> None:
     assert "checkpoints" in text
     assert "gambit.db" in text
     assert "src.backup(dst)" in text
+    assert "PRAGMA quick_check" in text
+    assert "FSG_ARCHIVE_DB" in text
+    assert "FSG_RUN_ID" in text
     # Champion checkpoints from both pointers are copied and exempt from the
     # rolling checkpoint retention prune.
     assert "protectedCheckpointNames" in text
     assert "keepCheckpointNames" in text
     assert "run.json" in text
+
+
+def test_watchdog_logs_off_the_return_stream_and_skips_python_fleet() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "Write-Host $line" in text
+    assert "Write-Output $line" not in text
+    assert "useRustFleet" in text
+    assert "selfplay_backend" in text
+    assert "import sys; from training.rust_workers import prune_processed_games" in text
 
 
 def test_watchdog_supervises_current_and_legacy_trainer_entrypoints() -> None:

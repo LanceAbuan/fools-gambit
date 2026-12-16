@@ -18,6 +18,7 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
+if ($env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
 $Root = Split-Path -Parent $PSScriptRoot
 $Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
 $Dest = $Destination
@@ -83,6 +84,9 @@ function Copy-Verified([string]$Source, [string]$Target) {
 }
 
 try {
+    if (-not (Test-Path $Run)) {
+        throw ("run directory not found: {0}" -f $Run)
+    }
     $destinationRoot = Split-Path -Path $Dest -Qualifier
     if ($destinationRoot -and -not (Test-Path ($destinationRoot + '\'))) {
         throw ("backup destination {0} is not available" -f $destinationRoot)
@@ -157,7 +161,7 @@ try {
             }
         }
         catch {
-            Write-Log ("NOTE could not resolve champion checkpoint from {0}: {1}" -f $pointerPath, $_.Exception.Message)
+            throw ("could not resolve champion checkpoint from {0}: {1}" -f $pointerPath, $_.Exception.Message)
         }
     }
     foreach ($ckpt in $checkpointFiles.Values) {
@@ -166,7 +170,25 @@ try {
     }
 
     # SQLite archive: use SQLite's online backup API so WAL state is consistent.
-    $dbSource = Join-Path $Root 'data\gambit.db'
+    # Resolve FSG_ARCHIVE_DB override or the run's effective archive path first.
+    $dbSource = $null
+    if ($env:FSG_ARCHIVE_DB) {
+        $candidate = [string]$env:FSG_ARCHIVE_DB
+        if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $Root $candidate }
+        if (Test-Path $candidate) { $dbSource = (Get-Item $candidate).FullName }
+    }
+    if (-not $dbSource -and (Test-Path $runMeta)) {
+        try {
+            $runMetaJson = Get-Content $runMeta -Raw -ErrorAction Stop | ConvertFrom-Json
+            $configured = [string]$runMetaJson.effective_profile.archive_db_path
+            if ($configured) {
+                $candidate = if ([System.IO.Path]::IsPathRooted($configured)) { $configured } else { Join-Path $Root $configured }
+                if (Test-Path $candidate) { $dbSource = (Get-Item $candidate).FullName }
+            }
+        }
+        catch { }
+    }
+    if (-not $dbSource) { $dbSource = Join-Path $Root 'data\gambit.db' }
     if (Test-Path $dbSource) {
         if ($DryRun) {
             Write-Log ("DRYRUN sqlite backup {0} -> {1}" -f $dbSource, (Join-Path $Dest 'data\gambit.db'))
@@ -179,7 +201,7 @@ try {
             $dbTarget = Join-Path $Dest 'data\gambit.db'
             $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
             try {
-                & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close()" $dbSource $dbTemp
+                & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); row=dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close(); sys.exit(0 if row and str(row[0]).lower()=='ok' else 1)" $dbSource $dbTemp
                 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dbTemp)) {
                     throw "sqlite backup failed for $dbSource"
                 }
