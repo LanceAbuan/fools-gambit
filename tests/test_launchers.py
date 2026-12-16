@@ -23,8 +23,34 @@ def test_trainer_launcher_publishes_a_launching_heartbeat() -> None:
     text = (ROOT / "scripts" / "launch_trainer.cmd").read_text(encoding="utf-8")
     assert "trainer_heartbeat.json" in text
     assert "'stage': 'launching'" in text
-    assert '--run-id "%RUN_ID%"' in text
-    assert '--resume "%RUN_ID%"' in text
+    assert 'FSG_RUN_ID' in text
+    assert 'set "RUN_ID=%FSG_RUN_ID%"' in text
+    assert "scripts\\launch_night.py" in text
+    night = (ROOT / "scripts" / "launch_night.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("FSG_RUN_ID"' in night
+    assert "resume=True" in night
+
+
+def test_backup_covers_checkpoints_and_sqlite_archive() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "'night-v2-2026-12-09d'" in text
+    assert "checkpoints" in text
+    assert "gambit.db" in text
+    assert "src.backup(dst)" in text
+
+
+def test_watchdog_supervises_current_and_legacy_trainer_entrypoints() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "*launch_night.py*" in text
+    assert "*train.py*" in text
+
+
+def test_fleet_and_feeder_launchers_use_configurable_run_id() -> None:
+    for name in ("launch_fleet.cmd", "launch_feeder.cmd"):
+        text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        assert "FSG_RUN_ID" in text
+        assert "runs\\scratch\\%FSG_RUN_ID%" in text
+        assert "second-light-v2" not in text
 
 
 def test_backup_script_verifies_copies_and_fails_closed() -> None:

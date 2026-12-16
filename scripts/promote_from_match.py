@@ -7,8 +7,8 @@ the scheduler -- and inventing an Elo for a pointer is exactly the fabrication
 the review flagged, so the Elo comes from the ledger's own update rule.
 
     python scripts/promote_from_match.py \
-        --candidate runs/scratch/second-light-v2/checkpoints/ckpt-093504-29892.pt \
-        --champion  runs/scratch/second-light-v2/checkpoints/ckpt-002016-0642.pt \
+        --candidate runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
+        --champion  runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
         --games 64 --wins 64 --draws 0 --losses 0
 """
 
@@ -33,7 +33,7 @@ def main() -> int:
     parser.add_argument("--wins", type=int, required=True)
     parser.add_argument("--draws", type=int, required=True)
     parser.add_argument("--losses", type=int, required=True)
-    parser.add_argument("--run-id", default="second-light-v2")
+    parser.add_argument("--run-id", default="night-v2-2026-12-09d")
     parser.add_argument("--regime", default="scratch")
     parser.add_argument("--min-score", type=float, default=0.55)
     parser.add_argument("--dry-run", action="store_true")

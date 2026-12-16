@@ -5,8 +5,8 @@ use, so a gate can be validated in a few minutes instead of discovered dead
 inside a training loop:
 
     python scripts/verify_gate.py \
-        --candidate runs/scratch/second-light-v2/checkpoints/ckpt-093504-29892.pt \
-        --champion  runs/scratch/second-light-v2/checkpoints/ckpt-002016-0642.pt \
+        --candidate runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
+        --champion  runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
         --games 32 --sims 96 --parallel 8
 
 What it checks (and why each has failed before):

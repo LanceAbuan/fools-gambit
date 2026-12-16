@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-REM Web server launcher (FastAPI + built Svelte client).
+REM Web server launcher (FastAPI + built React client).
 REM Binds to localhost by default; pass --lan to expose all interfaces.
 set "ROOT=%~dp0.."
 pushd "%ROOT%" || (
@@ -36,7 +36,7 @@ if not exist "%ROOT%\server\main.py" (
 set "WEB_DIST=%ROOT%\web\dist"
 if defined FSG_WEB_DIST set "WEB_DIST=%FSG_WEB_DIST%"
 if not exist "%WEB_DIST%\index.html" (
-    echo [web] ERROR: built Svelte client not found at "%WEB_DIST%\index.html".
+    echo [web] ERROR: built React client not found at "%WEB_DIST%\index.html".
     echo [web] Run "npm --prefix web ci" then "npm --prefix web run build" from "%ROOT%".
     echo [web] For API-only development, use "uv run python scripts/serve.py" instead.
     popd

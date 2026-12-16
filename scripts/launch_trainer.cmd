@@ -25,23 +25,21 @@ if not exist "%PYTHON%" (
     popd
     exit /b 1
 )
-if not exist "%ROOT%\scripts\train.py" (
-    echo [trainer] ERROR: training entrypoint missing: "%ROOT%\scripts\train.py".
+if not exist "%ROOT%\scripts\launch_night.py" (
+    echo [trainer] ERROR: training entrypoint missing: "%ROOT%\scripts\launch_night.py".
     echo [trainer] Restore the training sources or update this launcher.
     popd
     exit /b 1
 )
 
 set "PYTHONPATH=%ROOT%"
-set "RUN_ID=second-light-v2"
+if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
+set "RUN_ID=%FSG_RUN_ID%"
 REM A new process must not inherit the previous run's terminal heartbeat:
 REM publish a fresh "launching" beat so the watchdog can distinguish a new
 REM start from a completed run or a process that failed before its first beat.
 "%PYTHON%" -c "import json,time,pathlib; pathlib.Path(r'%ROOT%\data\trainer_heartbeat.json').write_text(json.dumps({'ts': time.time(), 'run_id': '%RUN_ID%', 'stage': 'launching', 'iteration': 0, 'step': 0, 'games': 0}))"
-"%PYTHON%" "%ROOT%\scripts\train.py" ^
-  --profile night-v2 --regime scratch ^
-  --run-id "%RUN_ID%" --resume "%RUN_ID%" ^
-  --runs-dir "%ROOT%\runs" --data-dir "%ROOT%\data" ^
+"%PYTHON%" "%ROOT%\scripts\launch_night.py" ^
   >> "%ROOT%\data\train.out.log" 2>> "%ROOT%\data\train.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"
 popd

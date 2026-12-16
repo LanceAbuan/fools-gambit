@@ -19,8 +19,8 @@ rules:
 
 Usage (build once per run, then it is scored automatically each iteration):
 
-    python -m training.eval_set build --run-root runs/scratch/second-light-v2 \
-        --out runs/scratch/second-light-v2/eval_set.npz --count 2048
+    python -m training.eval_set build --run-root runs/scratch/night-v2-2026-12-09d \
+        --out runs/scratch/night-v2-2026-12-09d/eval_set.npz --count 2048
 """
 
 from __future__ import annotations
@@ -264,7 +264,7 @@ def build_from_spool(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["build", "build-sf", "score"])
-    parser.add_argument("--run-root", default="runs/scratch/second-light-v2")
+    parser.add_argument("--run-root", default="runs/scratch/night-v2-2026-12-09d")
     parser.add_argument("--out", default=None)
     parser.add_argument("--count", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=0)

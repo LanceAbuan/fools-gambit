@@ -38,7 +38,8 @@ if not exist "%ROOT%\scripts\rust_worker.py" (
     exit /b 1
 )
 
-set "RUN_ROOT=%ROOT%\runs\scratch\second-light-v2"
+if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
+set "RUN_ROOT=%ROOT%\runs\scratch\%FSG_RUN_ID%"
 set "MODELS_DIR=%RUN_ROOT%\onnx"
 set "SPOOL_DIR=%RUN_ROOT%\spool"
 if not exist "%MODELS_DIR%\" (

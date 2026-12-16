@@ -25,7 +25,7 @@ import time
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MODEL_GLOB = "runs/scratch/second-light-v2/onnx/model-*.onnx"
+MODEL_GLOB = "runs/scratch/night-v2-2026-12-09d/onnx/model-*.onnx"
 
 
 def _register_cuda_dlls() -> str:

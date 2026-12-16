@@ -102,7 +102,7 @@ def main() -> int:
     from training.selfplay import BatchNNEvaluator, MCTSSearch, SearchConfig
 
     ckpt_path = args.checkpoint or str(
-        ROOT / "runs" / "scratch" / "second-light-v2" / "checkpoints"
+        ROOT / "runs" / "scratch" / "night-v2-2026-12-09d" / "checkpoints"
     )
     if Path(ckpt_path).is_dir():
         files = sorted(Path(ckpt_path).glob("ckpt-*.pt"))

@@ -32,7 +32,8 @@ if not exist "%ROOT%\scripts\replay_latest_game.py" (
     exit /b 1
 )
 
-set "RUN_ROOT=%ROOT%\runs\scratch\second-light-v2"
+if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
+set "RUN_ROOT=%ROOT%\runs\scratch\%FSG_RUN_ID%"
 set "PROCESSED_DIR=%RUN_ROOT%\spool\inbox\processed"
 if not exist "%PROCESSED_DIR%\" (
     echo [feeder] ERROR: processed spool directory not found: "%PROCESSED_DIR%".
@@ -45,7 +46,7 @@ set "PYTHONPATH=%ROOT%"
 "%PYTHON%" "%ROOT%\scripts\replay_latest_game.py" ^
   --processed "%PROCESSED_DIR%" ^
   --journal "%ROOT%\data\train_log.jsonl" ^
-  --run-id second-light-v2 ^
+  --run-id "%FSG_RUN_ID%" ^
   >> "%ROOT%\data\feeder.out.log" 2>> "%ROOT%\data\feeder.err.log"
 set "EXIT_CODE=%ERRORLEVEL%"
 popd
