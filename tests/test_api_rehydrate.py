@@ -520,7 +520,6 @@ def test_async_get_session_offloads_cache_miss(tmp_path: Path, monkeypatch: pyte
 
     def fake_restore_one(gid: str) -> None:
         threads.append(threading.current_thread().name)
-        return None
 
     monkeypatch.setattr(db, "restore_one", fake_restore_one)
 
