@@ -235,7 +235,11 @@ def test_confirmation_stage_replay_from_ledger(tmp_path, monkeypatch):
         for line in (tmp_path / "data" / "train_log.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    arena_event = next(event for event in events if event.get("kind") == "arena")
+    arena_event = next(
+        event
+        for event in events
+        if event.get("kind") == "arena" and event.get("arena_result") is not None
+    )
     assert arena_event["confirmation"]["games"] == 2
     assert arena_event["confirmation"]["wins"] == 2
     assert arena_event["confirmation"]["losses"] == 0
