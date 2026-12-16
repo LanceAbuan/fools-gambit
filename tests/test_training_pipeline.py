@@ -292,6 +292,19 @@ class TestWPAThroughputKnobs:
         # round-trips through from_dict
         schedule = LRStepSchedule.from_dict(sig["lr_schedule"])  # type: ignore[arg-type]
         assert schedule == NIGHT_V2_PROFILE.lr_schedule
+        # Measurement/search identity rides in the signature (additive keys).
+        assert sig["search_backend"] == "python"
+        assert sig["selfplay_backend"] == "rust_workers"
+        assert sig["eval_every"] == 1
+        assert sig["eval_set_path"] is None
+        ladder_sig = sig["ladder"]
+        assert ladder_sig["screen_games"] == 0
+        assert ladder_sig["confirm_games"] == 0
+        assert ladder_sig["sprt_alpha"] == pytest.approx(0.05)
+        assert ladder_sig["promote_rd_cap"] == 150.0
+        assert ladder_sig["arena_num_simulations"] == 96
+        assert ladder_sig["arena_search_backend"] == "python"
+        assert ladder_sig["arena_sprt_early_stop"] is False
 
     def test_cli_night_v2_profile_builds(self):
         """`--profile night-v2` is launchable: the CLI builds the v2 profile."""

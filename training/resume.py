@@ -111,6 +111,12 @@ def profile_signature(profile: object) -> dict[str, object]:
         "buffer_size": profile.buffer_size,
         "parallel_games": profile.parallel_games,
         "use_fastpath": profile.use_fastpath,
+        # Measurement / search settings (additive non-strict keys: old state
+        # files without them still resume; a mid-run change warns).
+        "search_backend": profile.search_backend,
+        "selfplay_backend": profile.selfplay_backend,
+        "eval_every": profile.eval_every,
+        "eval_set_path": profile.eval_set_path,
         # Optimization dynamics: changing these mid-run must at least warn
         # (resume used to silently load optimizer state into a different
         # optimizer class or change clipping/EMA behavior).
@@ -131,6 +137,22 @@ def profile_signature(profile: object) -> dict[str, object]:
             "arena_games": profile.ladder.arena.games,
             "min_games": profile.ladder.min_games,
             "min_decisive_games": profile.ladder.min_decisive_games,
+            "screen_games": profile.ladder.screen_games,
+            "screen_threshold": profile.ladder.screen_threshold,
+            "confirm_games": profile.ladder.confirm_games,
+            "confirm_lower_bound": profile.ladder.confirm_lower_bound,
+            "base_elo": profile.ladder.base_elo,
+            "k_factor": profile.ladder.k_factor,
+            "sprt_elo0": profile.ladder.sprt_elo0,
+            "sprt_elo1": profile.ladder.sprt_elo1,
+            "sprt_alpha": profile.ladder.sprt_alpha,
+            "sprt_beta": profile.ladder.sprt_beta,
+            "promote_rd_cap": profile.ladder.promote_rd_cap,
+            "arena_num_simulations": profile.ladder.arena.num_simulations,
+            "arena_max_plies": profile.ladder.arena.max_plies,
+            "arena_parallel": profile.ladder.arena.parallel,
+            "arena_search_backend": profile.ladder.arena.search_backend,
+            "arena_sprt_early_stop": profile.ladder.arena.sprt_early_stop,
         },
     }
 

@@ -1774,6 +1774,10 @@ def run_training(
                     champion_model = _champion_snapshot(ckpt_path, device, model)
                     champion_tag = tag
                     champion_ckpt_path = ckpt_path  # FB-2: tag/path as one pair
+                    # The live champion's rating identity moves with the tag:
+                    # ledger replay assigns the promoted candidate its
+                    # candidate_glicko record, so live state must match it.
+                    champion_glicko = candidate_glicko
                     log.info(
                         "[GATE] %s promoted (%s: score %.3f, llr %.3f in [%.3f, %.3f], rd %.1f)",
                         tag,
