@@ -62,6 +62,10 @@ _CANDIDATE_NAMES = ("stockfish.exe", "stockfish") if os.name == "nt" else ("stoc
 
 _processes: dict[str, chess.engine.SimpleEngine] = {}
 _process_lock = threading.Lock()
+_process_cond = threading.Condition(_process_lock)
+# Sessions currently spawning/configureing outside the registry lock. Counted
+# against MAX_PROCESSES so concurrent spawns cannot oversubscribe the box.
+_spawning: set[str] = set()
 
 
 def resolve_binary() -> str | None:
@@ -110,39 +114,71 @@ def ensure(session: Session) -> chess.engine.SimpleEngine:
 
     Blocking (process spawn + UCI handshake) — call from a worker thread.
     Raises :class:`chess.engine.EngineError` when no binary resolves.
+
+    The registry lock is NOT held across the process spawn/configure; a slot
+    is reserved while spawning so capacity stays bounded and other sessions
+    (and shutdown/drop) do not block for seconds behind a slow UCI start.
     """
-    with _process_lock:
-        existing = _processes.get(session.id)
-        if existing is not None:
-            return existing
-        if len(_processes) >= MAX_PROCESSES:
-            raise chess.engine.EngineError("stockfish process capacity reached")
-        path = resolve_binary()
-        if path is None:
-            raise chess.engine.EngineError("stockfish binary not found")
+    path = resolve_binary()
+    with _process_cond:
+        while True:
+            existing = _processes.get(session.id)
+            if existing is not None:
+                return existing
+            if session.id not in _spawning:
+                if len(_processes) + len(_spawning) >= MAX_PROCESSES:
+                    raise chess.engine.EngineError("stockfish process capacity reached")
+                if path is None:
+                    raise chess.engine.EngineError("stockfish binary not found")
+                _spawning.add(session.id)
+                break
+            # Same-session concurrent ensure: wait for the winner, then reuse.
+            _process_cond.wait(timeout=PROCESS_TIMEOUT_S)
+
+    proc: chess.engine.SimpleEngine | None = None
+    try:
         proc = chess.engine.SimpleEngine.popen_uci(path, timeout=PROCESS_TIMEOUT_S)
         options = {**CONFIG_OPTIONS, "Skill Level": preset(session.strength)["skill"]}
-        try:
-            proc.configure(options)
-        except Exception:
-            # A half-configured engine never reaches the registry; kill it now or
-            # its OS process leaks for the lifetime of the server.
-            log.warning("stockfish configure failed for game %s; killing", session.id, exc_info=True)
+        proc.configure(options)
+    except Exception:
+        if proc is not None:
+            # A half-configured engine never reaches the registry; kill it now
+            # or its OS process leaks for the lifetime of the server.
+            log.warning(
+                "stockfish configure failed for game %s; killing", session.id, exc_info=True
+            )
             _kill_hard(proc)
             try:
                 proc.close()
             except Exception:
                 log.debug("stockfish close after configure failure failed", exc_info=True)
-            raise
-        _processes[session.id] = proc
-        session.sf = proc
-        log.info(
-            "stockfish spawned for game %s (pid %s, strength %r)",
-            session.id,
-            pid_for(session.id),
-            session.strength,
-        )
-        return proc
+        with _process_cond:
+            _spawning.discard(session.id)
+            _process_cond.notify_all()
+        raise
+
+    with _process_cond:
+        _spawning.discard(session.id)
+        existing = _processes.get(session.id)
+        if existing is None:
+            _processes[session.id] = proc
+            session.sf = proc
+        _process_cond.notify_all()
+    if existing is not None:
+        # A racing registrar won (defensive: _spawning normally prevents it).
+        _kill_hard(proc)
+        try:
+            proc.close()
+        except Exception:
+            log.debug("stockfish close of duplicate spawn failed", exc_info=True)
+        return existing
+    log.info(
+        "stockfish spawned for game %s (pid %s, strength %r)",
+        session.id,
+        pid_for(session.id),
+        session.strength,
+    )
+    return proc
 
 
 def best_move(session: Session) -> chess.Move | None:
@@ -180,8 +216,7 @@ async def stop(session: Session) -> bool:
 
     Returns True when a registered process was stopped.
     """
-    # Pop on a worker thread: ensure() holds _process_lock across spawn/configure
-    # (seconds); waiting for it must not block the event loop.
+    # Pop on a worker thread: registry access must not block the event loop.
     proc = await asyncio.to_thread(_pop_process, session.id)
     if proc is None:
         return False
@@ -211,9 +246,11 @@ async def stop(session: Session) -> bool:
 
 def reset_for_tests() -> None:
     """Force-stop every registered engine (test isolation only, not for production)."""
-    with _process_lock:
+    with _process_cond:
         procs = list(_processes.items())
         _processes.clear()
+        _spawning.clear()
+        _process_cond.notify_all()
     for session_id, proc in procs:
         try:
             proc.close()
