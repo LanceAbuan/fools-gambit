@@ -18,6 +18,7 @@ CFG = LadderConfig()
 def _reference_inline(i: GateEventInputs) -> dict[str, object]:
     """Verbatim pre-extraction journal event (pipeline.py ~1679-1730)."""
     last_match = i.match
+    confirm = i.confirm_match
     return {
         "kind": "arena",
         "iteration": i.iteration,
@@ -29,6 +30,18 @@ def _reference_inline(i: GateEventInputs) -> dict[str, object]:
         "losses": last_match.losses if last_match is not None else 0,
         "gate_index": i.iteration,
         "openings": list(last_match.openings) if last_match is not None else [],
+        "confirmation": (
+            {
+                "games": confirm.games,
+                "wins": confirm.wins,
+                "draws": confirm.draws,
+                "losses": confirm.losses,
+                "win_rate": confirm.win_rate,
+                "openings": list(confirm.openings),
+            }
+            if confirm is not None
+            else None
+        ),
         "arena_result": {
             "win_rate": last_match.win_rate,
             "promoted": i.promote,
@@ -108,6 +121,7 @@ def _inputs(**overrides) -> GateEventInputs:
         "encoder_version": "v2",
         "regime": "scratch",
         "run_id": "night-v2",
+        "confirm_match": None,
     }
     defaults.update(overrides)
     return GateEventInputs(**defaults)
@@ -141,10 +155,12 @@ def test_event_keys_and_rounding():
     event = build_gate_journal_event(inputs)
     assert set(event) == {
         "kind", "iteration", "checkpoint", "opponent", "games", "wins",
-        "draws", "losses", "gate_index", "openings", "arena_result", "sprt",
-        "glicko", "honesty", "sprt_games_to_accept", "elo", "loss",
-        "policy_loss", "value_loss", "encoder_version", "regime", "run_id",
+        "draws", "losses", "gate_index", "openings", "confirmation",
+        "arena_result", "sprt", "glicko", "honesty", "sprt_games_to_accept",
+        "elo", "loss", "policy_loss", "value_loss", "encoder_version",
+        "regime", "run_id",
     }
+    assert event["confirmation"] is None
     assert event["glicko"] == {
         "candidate_r": 1531.23, "candidate_rd": 41.99,
         "champion_r": 1502.35, "champion_rd": 38.77,
@@ -161,3 +177,26 @@ def test_event_is_json_serializable():
     inputs = _inputs()
     json.dumps(build_gate_journal_event(inputs), sort_keys=True)
     json.dumps(build_gate_journal_event(_inputs(match=None, decision=None)), sort_keys=True)
+
+
+def test_confirmation_stage_is_recorded():
+    confirm = MatchResult(
+        candidate="ckpt-000010-0016",
+        champion="ckpt-000002-0004",
+        games=8,
+        wins=5,
+        draws=2,
+        losses=1,
+        openings=("fen-confirm-a", "fen-confirm-b"),
+    )
+    inputs = _inputs(confirm_match=confirm)
+    event = build_gate_journal_event(inputs)
+    assert event == _reference_inline(inputs)
+    assert event["confirmation"] == {
+        "games": 8,
+        "wins": 5,
+        "draws": 2,
+        "losses": 1,
+        "win_rate": confirm.win_rate,
+        "openings": ["fen-confirm-a", "fen-confirm-b"],
+    }

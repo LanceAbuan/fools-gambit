@@ -41,12 +41,14 @@ class GateEventInputs:
     encoder_version: str
     regime: str
     run_id: str
+    confirm_match: MatchResult | None = None
 
 
 def build_gate_journal_event(inputs: GateEventInputs) -> dict[str, object]:
     """The arena journal event exactly as ``run_training`` assembled it."""
 
     match = inputs.match
+    confirm = inputs.confirm_match
     return {
         "kind": "arena",
         "iteration": inputs.iteration,
@@ -61,6 +63,18 @@ def build_gate_journal_event(inputs: GateEventInputs) -> dict[str, object]:
         # reproducible from (run_seed, gate_index) -> sample_gate_openings.
         "gate_index": inputs.iteration,
         "openings": list(match.openings) if match is not None else [],
+        # WP6 confirmation-stage provenance: its own result and fresh-opening
+        # set, so pooled promotion decisions are replayable from the journal.
+        "confirmation": {
+            "games": confirm.games,
+            "wins": confirm.wins,
+            "draws": confirm.draws,
+            "losses": confirm.losses,
+            "win_rate": confirm.win_rate,
+            "openings": list(confirm.openings),
+        }
+        if confirm is not None
+        else None,
         "arena_result": {
             "win_rate": match.win_rate,
             "promoted": inputs.promote,

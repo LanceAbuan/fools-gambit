@@ -1008,6 +1008,7 @@ def run_training(
     last_policy_loss: float | None = None
     last_value_loss: float | None = None
     last_match: MatchResult | None = None
+    last_confirm_match: MatchResult | None = None
     last_decision: PromotionDecision | None = None
     collect_seconds_total = 0.0
     session_games = 0  # games collected in THIS invocation (resume-aware g/h)
@@ -1629,6 +1630,7 @@ def run_training(
                 promote = True
                 log.info("[GATE] %s becomes the first champion (baseline elo %.1f)", tag, provisional_elo)
                 last_match = None
+                last_confirm_match = None
                 last_decision = None
                 opponent_for_event = "none"
             else:
@@ -1722,6 +1724,7 @@ def run_training(
                         confirm_match.losses, confirm_match.games,
                     )
                 last_match = match
+                last_confirm_match = confirm_match
                 arena_games_total += match.games
                 _, champion_elo = update_elo(
                     provisional_elo, champion_elo, match, profile.ladder.k_factor
@@ -1759,6 +1762,10 @@ def run_training(
                         glicko_rd=candidate_glicko.rd,
                         losses=match.losses,
                         promoted=promote,
+                        confirm_games=confirm_match.games if confirm_match is not None else 0,
+                        confirm_wins=confirm_match.wins if confirm_match is not None else 0,
+                        confirm_draws=confirm_match.draws if confirm_match is not None else 0,
+                        confirm_losses=confirm_match.losses if confirm_match is not None else 0,
                     )
                 )
                 if promote:
@@ -1872,6 +1879,7 @@ def run_training(
                             encoder_version=encoder_version,
                             regime=regime.name,
                             run_id=resolved_run_id,
+                            confirm_match=last_confirm_match,
                         )
                     )
                 )
