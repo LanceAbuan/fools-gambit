@@ -316,11 +316,51 @@ fn configure_execution_providers(
 /// semantics - repetition planes see a 7-ply window, NOT the full stack).
 pub struct OrtMctsEvaluator {
     model: OrtModel,
+    /// First inference failure. The Evaluator trait cannot return a Result, so
+    /// (like the Python search bridge) failed calls feed neutral rows to keep
+    /// the search well-defined and the outer pyfunction re-raises this error.
+    error: Option<String>,
 }
 
 impl OrtMctsEvaluator {
     pub fn new(model: OrtModel) -> OrtMctsEvaluator {
-        OrtMctsEvaluator { model }
+        OrtMctsEvaluator {
+            model,
+            error: None,
+        }
+    }
+
+    /// First inference error captured during a game, if any.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    fn run_forward(&mut self, planes: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
+        let neutral = || (vec![0.0; n * POLICY_MOVES], vec![0.0; n]);
+        if self.error.is_some() {
+            return neutral();
+        }
+        match self.model.forward(planes, n) {
+            Ok((logits, wdl)) => {
+                if logits.len() != n * POLICY_MOVES || wdl.len() != n * 3 {
+                    self.error = Some(ort_err(
+                        "outputs",
+                        format!(
+                            "unexpected lengths policy={} value={} for n={n}",
+                            logits.len(),
+                            wdl.len()
+                        ),
+                    ));
+                    neutral()
+                } else {
+                    (logits, wdl_to_scalar_batch(&wdl))
+                }
+            }
+            Err(err) => {
+                self.error = Some(err);
+                neutral()
+            }
+        }
     }
 }
 
@@ -346,11 +386,7 @@ impl Evaluator for OrtMctsEvaluator {
             let planes = encode_planes_v2(pos, &[]);
             flat[i * NUM_PLANES_V2 * 64..(i + 1) * NUM_PLANES_V2 * 64].copy_from_slice(&planes);
         }
-        let (logits, wdl) = self
-            .model
-            .forward(&flat, n)
-            .unwrap_or_else(|e| panic!("ort_eval inference failed: {e}"));
-        (logits, wdl_to_scalar_batch(&wdl))
+        self.run_forward(&flat, n)
     }
 
     fn evaluate_history(&mut self, batch: &[Position], paths: &[Vec<Position>]) -> (Vec<f32>, Vec<f32>) {
@@ -362,11 +398,7 @@ impl Evaluator for OrtMctsEvaluator {
             let planes = encode_planes_v2(pos, &history);
             flat[i * NUM_PLANES_V2 * 64..(i + 1) * NUM_PLANES_V2 * 64].copy_from_slice(&planes);
         }
-        let (logits, wdl) = self
-            .model
-            .forward(&flat, n)
-            .unwrap_or_else(|e| panic!("ort_eval inference failed: {e}"));
-        (logits, wdl_to_scalar_batch(&wdl))
+        self.run_forward(&flat, n)
     }
 }
 
