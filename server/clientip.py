@@ -72,6 +72,30 @@ def _header_values(headers: Mapping[str, Any], name: str) -> list[str] | None:
     return matches if found else None
 
 
+def resolve_scheme(
+    peer: str | None,
+    headers: Mapping[str, Any] | None,
+    default: str = "http",
+) -> str:
+    """Effective request scheme, honoring X-Forwarded-Proto only from trusted peers.
+
+    The public deployment terminates TLS at cloudflared (a loopback proxy), so
+    the app must see https there for Secure capability cookies while a direct
+    public client cannot spoof the header to change cookie policy.
+    """
+    fallback = default if default in ("http", "https") else "http"
+    if headers is None or not _is_trusted(peer):
+        return fallback
+    values = _header_values(headers, "x-forwarded-proto")
+    if values is None or len(values) != 1:
+        return fallback
+    candidates = [part.strip().lower() for part in values[0].split(",") if part.strip()]
+    if not candidates:
+        return fallback
+    proto = candidates[-1]
+    return proto if proto in ("http", "https") else fallback
+
+
 def resolve_client_ip(peer: str | None, headers: Mapping[str, Any] | None) -> str:
     """Return the canonical client IP for rate limits and admission."""
     peer_norm = _normalize(peer) or (str(peer) if peer else "unknown")

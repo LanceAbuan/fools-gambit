@@ -223,7 +223,7 @@ pub fn random_opening_fen(opening_seed: u64) -> Result<String, String> {
             let pick: usize = rng.gen_range(0..legal.len());
             pos = pos.make(legal[pick]);
         }
-        if terminated_early {
+        if terminated_early || mcts::is_game_over_claim_draw(&pos, &GameHistory::empty()) {
             continue;
         }
         let fen = fen_legal_ep(&pos);
@@ -429,6 +429,9 @@ pub fn play_game(
             ..SearchConfig::default()
         };
         let result = mcts::search(&cur, &history, &cfg, evaluator);
+        if evaluator.has_error() {
+            break; // fatal evaluator error: stop the game immediately
+        }
         let legal_pairs = cur.legal_moves_python_order();
 
         // WP3: update the soft-resignation streak from this ply's estimate.
@@ -623,6 +626,49 @@ mod tests {
             distinct.insert(random_opening_fen(seed).expect("opening samples"));
         }
         assert!(distinct.len() >= 2, "20 seeds must not collapse to one FEN");
+        // A terminal 6th-ply walk (checkmate/stalemate on the final sampled
+        // move) must be retried, never returned as a 0-ply opening.
+        for seed in 0..500u64 {
+            let fen = random_opening_fen(seed).expect("opening samples");
+            let pos = Position::from_fen(&fen).expect("opening FEN parses");
+            assert!(
+                !mcts::is_game_over_claim_draw(&pos, &GameHistory::empty()),
+                "seed {seed} returned terminal opening {fen}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluator_error_aborts_game_immediately() {
+        struct FailingEvaluator {
+            calls: usize,
+        }
+        impl Evaluator for FailingEvaluator {
+            fn evaluate(&mut self, batch: &[Position]) -> (Vec<f32>, Vec<f32>) {
+                self.calls += 1;
+                (
+                    vec![0f32; batch.len() * POLICY_MOVES],
+                    vec![0f32; batch.len()],
+                )
+            }
+
+            fn has_error(&self) -> bool {
+                self.calls > 0
+            }
+        }
+        let root = Position::starting();
+        let params = SelfPlayParams {
+            seed: 1,
+            num_simulations: 8,
+            max_plies: 20,
+            temperature: 0.0,
+            temperature_plies: 30,
+            ..SelfPlayParams::default()
+        };
+        let mut evaluator = FailingEvaluator { calls: 0 };
+        let game = play_game(&mut evaluator, &root, &params);
+        assert_eq!(evaluator.calls, 1, "error must abort the search/game immediately");
+        assert!(game.ucis.is_empty());
     }
 
     /// Threefold-repetition claims need the FULL game history: the repetition

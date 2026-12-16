@@ -115,6 +115,24 @@ def test_backup_script_verifies_copies_and_fails_closed() -> None:
     assert "DryRun" in text
     assert "catch" in text
     assert "exit 1" in text
+    # Dangling champion pointers and missing configured archives are hard errors.
+    assert "champion checkpoint missing" in text
+    assert "pointer has no checkpoint_path" in text
+    assert "configured FSG_ARCHIVE_DB not found" in text
+    assert "configured archive_db_path not found" in text
+    # Checkpoints resolve from the copied pointer snapshot, not a live re-read.
+    assert "$pointerInfo.Backup" in text
+
+
+def test_watchdog_keeps_run_identity_durability_and_completion_guards() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "function Start-Hidden([string]$CmdPath, [string]$RunId = '')" in text
+    assert "Start-Hidden $trainerCmd $missingRunId" in text
+    assert "Start-Hidden $fleetCmd $activeRunId" in text
+    assert "Start-Hidden $feederCmd $activeRunId" in text
+    assert "Clear-TrainerRunState" in text
+    assert "$runCompleted" in text
+    assert "*serve.py*" in text
 
 
 def test_backup_copies_are_atomic() -> None:
