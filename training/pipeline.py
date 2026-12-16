@@ -25,7 +25,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -502,6 +502,32 @@ def _atomic_write_bytes(path: Path, write_fn: Callable[[BinaryIO], None]) -> Non
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+
+
+def _unique_checkpoint_tag(
+    checkpoints_dir: Path,
+    base_tag: str,
+    iteration: int,
+    taken: Sequence[str] = (),
+) -> str:
+    """Return a tag whose checkpoint file does not exist yet.
+
+    A no-progress iteration (e.g. an empty self-play shortfall where training
+    is skipped) otherwise reuses the previous step/game-derived tag and
+    overwrites a checkpoint that the ledger or champion pointer may still
+    reference.
+    """
+    taken_set = set(taken)
+    candidate = base_tag
+    suffix = 0
+    while candidate in taken_set or (checkpoints_dir / f"{candidate}.pt").exists():
+        suffix += 1
+        candidate = (
+            f"{base_tag}-i{iteration:04d}"
+            if suffix == 1
+            else f"{base_tag}-i{iteration:04d}-{suffix}"
+        )
+    return candidate
 
 
 def _save_checkpoint(
@@ -1679,7 +1705,12 @@ def run_training(
                 # iterations instead of a whole snapshot interval.
                 every = profile.checkpoint_every_iterations
                 if every > 0 and (iteration + 1) % every == 0:
-                    tag = f"ckpt-{summary.steps:06d}-{summary.games_played:04d}"
+                    tag = _unique_checkpoint_tag(
+                        paths.checkpoints,
+                        f"ckpt-{summary.steps:06d}-{summary.games_played:04d}",
+                        iteration,
+                        summary.checkpoints,
+                    )
                     ckpt_path = paths.checkpoints / f"{tag}.pt"
                     _save_checkpoint(
                         export_weights(),
@@ -1735,7 +1766,12 @@ def run_training(
                 continue
             last_snapshot_minute = max([elapsed_minutes, *due_markers])
 
-            tag = f"ckpt-{summary.steps:06d}-{summary.games_played:04d}"
+            tag = _unique_checkpoint_tag(
+                paths.checkpoints,
+                f"ckpt-{summary.steps:06d}-{summary.games_played:04d}",
+                iteration,
+                summary.checkpoints,
+            )
             ckpt_path = paths.checkpoints / f"{tag}.pt"
             _save_checkpoint(
                 export_weights(),
