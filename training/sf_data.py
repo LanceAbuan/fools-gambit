@@ -119,7 +119,7 @@ def play_nn_vs_sf(
     With `stream` (FS-6b) every ply of BOTH sides is journaled live so the
     client sees the whole game; ``game_end`` fires at the finish.
     """
-    search = MCTSSearch(nn_evaluator, config.search)
+    search = MCTSSearch(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
     pending: list[tuple[np.ndarray, np.ndarray, chess.Color]] = []
@@ -210,7 +210,7 @@ def distill_game(
     there). If the engine fails for one ply, that ply falls back to the
     self-play label (visit counts + search value) so the run continues.
     """
-    search = MCTSSearch(nn_evaluator, config.search)
+    search = MCTSSearch(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
     pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float | None]] = []

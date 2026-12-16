@@ -1450,6 +1450,8 @@ class SelfPlayResult:
     ply_count: int
     resigned_side: str | None = None
     opponent: str | None = None  # None for pure self-play; e.g. 'stockfish-skill-4'
+    opening_fen: str | None = None  # non-standard start position (Rust sampled openings)
+    termination: str | None = None  # game-over | max-plies | resign
 
 
 def game_outcome(board: chess.Board, resigned_side: str | None = None) -> tuple[float, str]:
@@ -1636,6 +1638,12 @@ def self_play_game(
         result=result_str,
         ply_count=len(sans),
         resigned_side=resigned_side,
+        opening_fen=chess.STARTING_FEN,
+        termination=(
+            "resign" if resigned_side is not None
+            else "max-plies" if censored
+            else "game-over"
+        ),
     )
 
 

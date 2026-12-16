@@ -2150,19 +2150,24 @@ def _archive_selfplay_games(
             continue
         game_number = game_offset + index + 1
         ply_count = int(getattr(game, "ply_count", 0))
+        termination = getattr(game, "termination", None) or (
+            "max-plies" if ply_count >= profile.max_plies else "game-over"
+        )
+        initial_fen = getattr(game, "opening_fen", None) or DEFAULT_INITIAL_FEN
         _archive_game_safe(
             db_path=db_path,
             game_id=archive_game_id(run_id, "selfplay", game_number),
             kind="selfplay",
             sans=list(getattr(game, "moves", ())),
             result=result,
-            termination="max-plies" if ply_count >= profile.max_plies else "game-over",
+            termination=str(termination),
             white=f"{run_id} self-play",
             black=f"{run_id} self-play",
             opponent="self",
             strength="self-play",
             model_id=run_id,
             event=f"{run_id} self-play",
+            initial_fen=initial_fen,
         )
 
 

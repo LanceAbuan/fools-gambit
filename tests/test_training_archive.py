@@ -197,3 +197,39 @@ def test_training_archive_policy_and_gate_records(tmp_path) -> None:
     assert [row[1] for row in rows] == ["champion", "selfplay"]
     assert rows[0][2:] == ("champ", "cand")
     assert rows[1][0] == "run-a-selfplay-11"
+
+
+def test_selfplay_archive_preserves_opening_fen_and_termination(tmp_path) -> None:
+    # Sampled-opening game starting from a non-standard FEN.
+    opening = "7k/5K2/8/8/8/8/8/6R1 b - - 0 1"
+    profile = TrainingProfile(
+        name="archive-opening",
+        model=ModelConfig(),
+        archive_games=True,
+        archive_decisive_only=False,
+    )
+    game = SimpleNamespace(
+        result="1-0",
+        moves=["Kh7"],
+        ply_count=1,
+        opening_fen=opening,
+        termination="game-over",
+    )
+    _archive_selfplay_games(
+        profile,
+        data_dir=tmp_path,
+        run_id="run-open",
+        games=[game],
+        game_offset=0,
+    )
+    conn = sqlite3.connect(tmp_path / "gambit.db")
+    try:
+        initial, reason, ply_count = conn.execute(
+            "SELECT initial_fen, reason, (SELECT COUNT(*) FROM moves WHERE game_id = games.id)"
+            " FROM games WHERE id = 'run-open-selfplay-1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert initial == opening
+    assert reason == "game-over"
+    assert ply_count == 1
