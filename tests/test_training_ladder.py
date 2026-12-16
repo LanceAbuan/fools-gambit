@@ -1,6 +1,7 @@
 """Ladder + arena gate tests (§5.1): schedule, promotion rule, match runner, Elo."""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -168,6 +169,41 @@ class TestArena:
         )
         colors = [color for _result, color, _term in arena.run("c", "c2", sequential=True)]
         assert colors == ["white", "black", "white", "black"]
+
+    def test_parallel_results_stay_paired_with_planned_openings(self, monkeypatch):
+        """Parallel games finish out of order, but results/openings must stay in
+        planned game-index order (completion order used to mispair them)."""
+        from training.openings import sample_gate_openings
+
+        planned = sample_gate_openings(4, 99)
+        finished: list[int] = []
+        candidate = self._stub(0.0)
+        champion = self._stub(0.0)
+
+        def fake_play(
+            white, _black, _sims, _max_plies, *, white_config, black_config,
+            opening_fen=None, record_sans=None,
+        ):
+            # Mirrored openings repeat twice; colour disambiguates the pair.
+            candidate_is_white = white is candidate
+            index = planned.index(opening_fen) + (0 if candidate_is_white else 1)
+            finished.append(index)
+            # Reverse completion order: game 3 finishes first, game 0 last.
+            time.sleep(0.005 * (4 - index))
+            if record_sans is not None:
+                record_sans.append("e4")
+            return "1-0", "game-over"
+
+        monkeypatch.setattr("training.ladder.play_match_game", fake_play)
+        arena = Arena(
+            candidate,
+            champion,
+            ArenaConfig(games=4, parallel=4, num_simulations=1, max_plies=2, opening_seed=99),
+        )
+        match = arena.match("cand", "champ")
+        assert sorted(finished) == [0, 1, 2, 3]
+        assert match.games == 4
+        assert match.openings == planned
 
     def test_reduced_sim_budget_configurable(self):
         """§5.1: arena sims are reduced vs training's 400-800 via config."""

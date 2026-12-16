@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -457,11 +457,12 @@ class Arena:
     ) -> Iterator[tuple[str, str, str]]:
         """Play the match game by game; yields (result, candidate_color, termination).
 
-        With `config.parallel > 1` the games run concurrently and are yielded
-        in completion order. ``sequential=True`` (or the internal
+        With `config.parallel > 1` the games run concurrently but are consumed
+        in planned game-index order so every result stays paired with its
+        opening FEN and colour. ``sequential=True`` (or the internal
         ``_force_sequential`` flag used by ``match`` for SPRT early stopping)
         forces one-at-a-time, color-ordered play so an early stop is a balanced
-        prefix rather than an arbitrary completion-order subset.
+        prefix.
         """
         games = self.config.games + (self.config.games % 2)  # balance colors
         openings = self._opening_fens(games)
@@ -516,11 +517,11 @@ class Arena:
 
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = [pool.submit(play_one, i) for i in range(games)]
-            for done, future in enumerate(as_completed(futures), start=1):
+            for done, future in enumerate(futures, start=1):
                 # Heartbeat: the gate is GPU-bound (torch/ORT inference inside
                 # the arena), so process CPU stays low and a log-silence or
                 # CPU-activity watchdog cannot tell "gating" from "hung". One
-                # line per finished game gives every supervisor a real signal.
+                # line per consumed game gives every supervisor a real signal.
                 log.info("[GATE] progress %d/%d games", done, games)
                 yield future.result()
 

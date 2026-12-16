@@ -179,6 +179,15 @@ class TestWithinRunPromotion:
         assert float(arena_events[0]["elo"]) == pytest.approx(promoted_row_elo)
         assert float(arena_events[1]["elo"]) == pytest.approx(summary.elo)
         assert summary.elo != pytest.approx(800.0)
+        # The promoted champion's live Glicko identity moves with its tag and
+        # agrees with the candidate record recorded on the promoted ledger row.
+        promoted_glicko = arena_events[0]["glicko"]
+        assert promoted_glicko["champion_r"] == pytest.approx(
+            float(by_checkpoint[promoted_tag]["glicko_r"]), abs=0.02
+        )
+        assert promoted_glicko["champion_rd"] == pytest.approx(
+            float(by_checkpoint[promoted_tag]["glicko_rd"]), abs=0.02
+        )
         metrics = json.loads((data / "metrics.json").read_text(encoding="utf-8"))
         assert float(metrics["elo"]) == pytest.approx(summary.elo)
         pointer = json.loads((runs / "scratch" / "champion.json").read_text(encoding="utf-8"))

@@ -170,7 +170,9 @@ def recompute_elos(
         candidate = str(entry.get("checkpoint", ""))
         opponent = str(entry.get("opponent", ""))
         games = int(entry.get("games", 0) or 0)
-        if not candidate or games <= 0 or opponent in ("none", ""):
+        if not candidate or games <= 0 or opponent in ("none", "") or candidate == opponent:
+            # Baseline/self-play rows carry no head-to-head information; seed
+            # the rating only (same tolerance as recompute_glickos).
             if candidate and candidate not in elos:
                 elos[candidate] = base_elo
             continue
