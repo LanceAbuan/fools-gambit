@@ -9,6 +9,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import db, engine
+from ..clientip import resolve_client_ip
 from ..engine import Session
 from ..ws import hub, lobby_state
 from .auth import cookie_secure, require_play_token, require_rotation_auth
@@ -100,7 +101,9 @@ async def new_game(body: NewGameIn, response: Response, request: Request) -> dic
             body.color,
             body.opponent,
             body.strength,
-            client_ip=request.client.host if request.client else None,
+            client_ip=resolve_client_ip(
+                request.client.host if request.client else None, request.headers
+            ),
         )
         # The session is not exposed until the opening reply and first durable
         # write both succeed; hold mutation_lock for the same ordering as every

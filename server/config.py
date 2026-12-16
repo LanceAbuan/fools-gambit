@@ -59,3 +59,11 @@ WS_MAX_INBOUND_FRAMES: int = int(os.environ.get("FSG_WS_MAX_INBOUND_FRAMES", "60
 WS_INBOUND_WINDOW_SECONDS: float = float(
     os.environ.get("FSG_WS_INBOUND_WINDOW_SECONDS", "10")
 )
+# Only peers in this list may supply client identity via CF-Connecting-IP /
+# X-Forwarded-For. The default covers a local cloudflared tunnel (loopback);
+# direct public clients can never spoof another visitor's per-IP bucket.
+TRUSTED_PROXIES: list[str] = [
+    proxy.strip()
+    for proxy in os.environ.get("FSG_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+    if proxy.strip()
+]

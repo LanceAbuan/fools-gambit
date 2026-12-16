@@ -20,10 +20,12 @@ import logging
 import math
 import time
 
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import config
+from .clientip import resolve_client_ip
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +76,8 @@ class TokenBucketRateLimit:
             await self.app(scope, receive, send)
             return
         client = scope.get("client")
-        ip = client[0] if client else "unknown"
+        peer = client[0] if client else None
+        ip = resolve_client_ip(peer, Headers(scope=scope))
         if not self._take(ip):
             log.warning("rate limit hit for %s on %s", ip, scope.get("path", "?"))
             response = JSONResponse(
