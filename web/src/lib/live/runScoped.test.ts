@@ -80,7 +80,10 @@ describe('run-scoped live reduction', () => {
 
   it('keeps live slots in stable game-number order', () => {
     let state = live('run-a', 3, 1, 'fen-3');
-    state = live('run-a', 1, 1, 'fen-1');
+    state = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: 'run-a', game: 1, ply: 1, fen: 'fen-1', move: 'd2d4', ts: 2 },
+    });
     state = liveRunReducer(state, {
       type: 'live',
       payload: { run_id: 'run-a', game: 1, ply: 2, fen: 'fen-1b', move: 'e2e4', ts: 3 },
