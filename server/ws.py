@@ -29,6 +29,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from . import config, engine, journal
 from .api.train import metrics_snapshot
+from .clientip import resolve_client_ip
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -124,7 +125,8 @@ def _origin_allowed(ws: WebSocket) -> bool:
 def _admit_connection(ws: WebSocket) -> str | None:
     """Reserve a connection slot, returning the client IP or None if full."""
     global _connections_total
-    ip = ws.client.host if ws.client else "unknown"
+    peer = ws.client.host if ws.client else None
+    ip = resolve_client_ip(peer, getattr(ws, "headers", None))
     with _conn_lock:
         if _connections_total >= config.WS_MAX_CONNECTIONS:
             return None
