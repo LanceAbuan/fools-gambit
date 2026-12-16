@@ -29,6 +29,18 @@ def list_games(processed: Path) -> list[Path]:
     return sorted(processed.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
 
 
+def run_uses_python_backend(run_json: Path) -> bool:
+    """True when this run's metadata says the Rust spool feeder is not used."""
+    if not run_json.is_file():
+        return False
+    try:
+        data = json.loads(run_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # unreadable metadata is fail-closed for manual launches
+    profile = data.get("effective_profile") or {}
+    return str(profile.get("selfplay_backend") or "") == "python"
+
+
 def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) -> int:
     try:
         with open(path, encoding="utf-8") as fh:
@@ -79,6 +91,13 @@ def main() -> int:
 
     processed = Path(args.processed)
     journal = Path(args.journal)
+    run_json = processed.resolve().parent.parent.parent / "run.json"
+    if run_uses_python_backend(run_json):
+        print(
+            f"{run_json} selects the python self-play backend; the Rust feeder is not used",
+            file=sys.stderr,
+        )
+        return 1
     if not processed.is_dir():
         print(f"[replay] processed dir missing: {processed}", file=sys.stderr)
         return 1

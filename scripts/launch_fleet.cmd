@@ -40,6 +40,14 @@ if not exist "%ROOT%\scripts\rust_worker.py" (
 
 if not defined FSG_RUN_ID set "FSG_RUN_ID=night-v2-2026-12-09d"
 set "RUN_ROOT=%ROOT%\runs\scratch\%FSG_RUN_ID%"
+REM The Rust fleet only serves the rust_workers backend. Refuse to start
+REM against a Python self-play run (the current night-v2 tuning).
+"%PYTHON%" -c "import json,sys; from pathlib import Path; p=Path(sys.argv[1]); data=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {}; profile=data.get('effective_profile') or {}; sys.exit(1 if str(profile.get('selfplay_backend') or '') == 'python' else 0)" "%RUN_ROOT%\run.json"
+if errorlevel 1 (
+    echo [fleet] ERROR: run "%FSG_RUN_ID%" uses the python self-play backend or has unreadable run.json; the Rust fleet is not used.
+    popd
+    exit /b 1
+)
 set "MODELS_DIR=%RUN_ROOT%\onnx"
 set "SPOOL_DIR=%RUN_ROOT%\spool"
 if not exist "%MODELS_DIR%\" (
