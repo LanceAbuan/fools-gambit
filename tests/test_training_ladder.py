@@ -177,12 +177,16 @@ class TestArena:
 
         planned = sample_gate_openings(4, 99)
         finished: list[int] = []
+        candidate = self._stub(0.0)
+        champion = self._stub(0.0)
 
         def fake_play(
-            _white, _black, _sims, _max_plies, *, white_config, black_config,
+            white, _black, _sims, _max_plies, *, white_config, black_config,
             opening_fen=None, record_sans=None,
         ):
-            index = planned.index(opening_fen)
+            # Mirrored openings repeat twice; colour disambiguates the pair.
+            candidate_is_white = white is candidate
+            index = planned.index(opening_fen) + (0 if candidate_is_white else 1)
             finished.append(index)
             # Reverse completion order: game 3 finishes first, game 0 last.
             time.sleep(0.005 * (4 - index))
@@ -192,8 +196,8 @@ class TestArena:
 
         monkeypatch.setattr("training.ladder.play_match_game", fake_play)
         arena = Arena(
-            self._stub(0.0),
-            self._stub(0.0),
+            candidate,
+            champion,
             ArenaConfig(games=4, parallel=4, num_simulations=1, max_plies=2, opening_seed=99),
         )
         match = arena.match("cand", "champ")
