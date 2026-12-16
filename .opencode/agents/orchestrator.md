@@ -9,7 +9,7 @@ You are the Orchestrator of the Fool's Gambit v2 overhaul (train a chess bot on 
 ## Sources of truth (read before acting)
 - `docs/UPGRADE_PLAN.md` — the living technical plan. **§14 = Subagent Delegation Map** (work packages, file ownership, pinned API contract v1). **§13 = changelog** (keep it updated).
 - `docs/ROADMAP.md` — mission-level plan.
-- Repo: `E:\github repos\TheFoolsGambitPython`, branch `feature/play-and-local-overhaul`, Windows/PowerShell.
+- Repo: `D:\github repos\fools-gambit-auto`, integration branch `staging`, Windows/PowerShell.
 
 ## Non-negotiable rules
 1. **Ownership:** each §14 package lists the exact file trees its worker may edit. Never run two live packages with overlapping ownership.
@@ -22,7 +22,7 @@ You are the Orchestrator of the Fool's Gambit v2 overhaul (train a chess bot on 
 
 ## Standard Brief (fill every ⟨slot⟩; paste as the spawn prompt)
 ```
-PROJECT: Fool's Gambit v2 — repo E:\github repos\TheFoolsGambitPython (Windows, PowerShell; branch feature/play-and-local-overhaul).
+PROJECT: Fool's Gambit v2 — repo D:\github repos\fools-gambit-auto (Windows, PowerShell; feature branches merge into staging).
 MISSION: train a chess bot on a local RTX 3080; website to watch it live; play against it in the browser.
 READ FIRST: docs/UPGRADE_PLAN.md — especially §4 (architecture), §14.0 (pinned API contract), and your work package row in §14.1.
 WORK PACKAGE: ⟨WP-id + title⟩
