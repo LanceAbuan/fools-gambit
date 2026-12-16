@@ -37,6 +37,11 @@ def test_backup_covers_checkpoints_and_sqlite_archive() -> None:
     assert "checkpoints" in text
     assert "gambit.db" in text
     assert "src.backup(dst)" in text
+    # Champion checkpoints from both pointers are copied and exempt from the
+    # rolling checkpoint retention prune.
+    assert "protectedCheckpointNames" in text
+    assert "keepCheckpointNames" in text
+    assert "run.json" in text
 
 
 def test_watchdog_supervises_current_and_legacy_trainer_entrypoints() -> None:

@@ -125,29 +125,39 @@ try {
             if ($entry) { $manifest.files += $entry }
         }
     }
+    $runMeta = Join-Path $Run 'run.json'
+    if (Test-Path $runMeta) {
+        $entry = Copy-Verified $runMeta (Join-Path $Dest 'run.json')
+        if ($entry) { $manifest.files += $entry }
+    }
 
-    # Checkpoints: copy the newest window plus whatever champion.json points at.
+    # Checkpoints: copy the newest window plus whatever champion pointers point
+    # at (regime-level and run-level). Champion checkpoints are protected from
+    # the rolling retention prune below even when newer checkpoints exist.
     $checkpointFiles = @{}
+    $protectedCheckpointNames = @()
     $runCheckpoints = Join-Path $Run 'checkpoints'
     if (Test-Path $runCheckpoints) {
         Get-ChildItem $runCheckpoints -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue |
             Sort-Object Name | Select-Object -Last 8 |
             ForEach-Object { $checkpointFiles[$_.FullName] = $_ }
     }
-    if (Test-Path $runChampion) {
+    foreach ($pointerPath in @($regimeChampion, $runChampion)) {
+        if (-not (Test-Path $pointerPath)) { continue }
         try {
-            $pointer = Get-Content $runChampion -Raw -ErrorAction Stop | ConvertFrom-Json
+            $pointer = Get-Content $pointerPath -Raw -ErrorAction Stop | ConvertFrom-Json
             $raw = [string]$pointer.checkpoint_path
             if ($raw) {
                 $champPath = if ([System.IO.Path]::IsPathRooted($raw)) { $raw } else { Join-Path $Root $raw }
                 if (Test-Path $champPath) {
                     $champItem = Get-Item $champPath
                     $checkpointFiles[$champItem.FullName] = $champItem
+                    $protectedCheckpointNames += $champItem.Name
                 }
             }
         }
         catch {
-            Write-Log ("NOTE could not resolve champion checkpoint from {0}: {1}" -f $runChampion, $_.Exception.Message)
+            Write-Log ("NOTE could not resolve champion checkpoint from {0}: {1}" -f $pointerPath, $_.Exception.Message)
         }
     }
     foreach ($ckpt in $checkpointFiles.Values) {
@@ -207,8 +217,15 @@ try {
             Write-Log ("pruned old backup state {0}" -f $old.Name)
         }
     }
-    $oldCheckpoints = Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue |
-        Sort-Object Name | Select-Object -SkipLast 12
+    $backupCheckpoints = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue)
+    $keepCheckpointNames = @{}
+    foreach ($keep in ($backupCheckpoints | Sort-Object Name | Select-Object -Last 12)) {
+        $keepCheckpointNames[$keep.Name] = $true
+    }
+    foreach ($protectedName in $protectedCheckpointNames) {
+        $keepCheckpointNames[$protectedName] = $true
+    }
+    $oldCheckpoints = $backupCheckpoints | Where-Object { -not $keepCheckpointNames.ContainsKey($_.Name) }
     foreach ($old in $oldCheckpoints) {
         if ($DryRun) {
             Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.FullName)
