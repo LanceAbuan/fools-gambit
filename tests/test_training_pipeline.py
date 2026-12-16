@@ -349,6 +349,10 @@ class TestWPAThroughputKnobs:
         assert sig["selfplay_backend"] == "rust_workers"
         assert sig["eval_every"] == 1
         assert sig["eval_set_path"] is None
+        assert sig["lr_warmup_steps"] == 0
+        assert sig["lr_cosine"] is False
+        assert sig["base_lr"] == pytest.approx(3e-4)
+        assert sig["archive_games"] is False
         ladder_sig = sig["ladder"]
         assert ladder_sig["screen_games"] == 0
         assert ladder_sig["confirm_games"] == 0

@@ -438,6 +438,15 @@ class TestSignatureAdditiveModelKeys:
         with pytest.raises(ValueError, match="cannot resume run"):
             validate_profile_signature(flipped, current)
 
+    def test_pre_wpc_signature_rejects_wdl_model(self):
+        from training.resume import validate_profile_signature
+
+        saved, current = self._signatures(with_head=False)
+        wdl = dict(current)
+        wdl["model"] = {**current["model"], "value_head": "wdl"}  # type: ignore[dict-item]
+        with pytest.raises(ValueError, match="cannot resume run"):
+            validate_profile_signature(saved, wdl)
+
     def test_divergent_shared_model_key_still_refuses(self):
         from training.resume import validate_profile_signature
 

@@ -480,7 +480,13 @@ def prune_processed_games(
     processed = Path(spool_dir) / INBOX_DIRNAME / PROCESSED_DIRNAME
     if not processed.is_dir():
         return 0
-    files = [(p, p.stat().st_mtime, p.stat().st_size) for p in processed.glob("game-*.jsonl")]
+    files: list[tuple[Path, float, int]] = []
+    for path in processed.glob("game-*.jsonl"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue  # disappeared while another pruner/consumer was working
+        files.append((path, stat.st_mtime, stat.st_size))
     if not files:
         return 0
     total_bytes = sum(size for _, _, size in files)
@@ -687,15 +693,17 @@ def collect_from_spool(
     games: list[dict[str, Any]] = []
     deadline = time.monotonic() + timeout_s
     while len(games) < want:
-        candidates = sorted(
-            (
-                p
-                for p in inbox.glob("game-*.jsonl")
-                if p.is_file() and not _is_below_version(p, min_weight_version)
-            ),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        candidates: list[tuple[Path, float]] = []
+        for path in inbox.glob("game-*.jsonl"):
+            try:
+                if not path.is_file() or _is_below_version(path, min_weight_version):
+                    continue
+                candidates.append((path, path.stat().st_mtime))
+            except OSError:
+                continue  # concurrent prune/claim
+        candidates = [
+            path for path, _mtime in sorted(candidates, key=lambda item: item[1], reverse=True)
+        ]
         if not candidates:
             if time.monotonic() >= deadline:
                 log.warning(

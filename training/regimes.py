@@ -236,6 +236,32 @@ def _write_run_meta(meta_path: Path, meta: Mapping[str, object]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def update_run_metadata(
+    meta_path: Path | str,
+    extra_meta: Mapping[str, object],
+) -> bool:
+    """Merge extra fields into an existing run.json atomically.
+
+    Returns True when the file changed. Missing/corrupt metadata is left alone
+    (callers create run.json through :func:`create_run` first).
+    """
+    path = Path(meta_path)
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(existing, dict):
+        return False
+    changed = False
+    for key, value in extra_meta.items():
+        if existing.get(key) != value:
+            existing[key] = value
+            changed = True
+    if changed:
+        _write_run_meta(path, existing)
+    return changed
+
+
 def create_run(
     config: RegimeConfig,
     run_id: str,
@@ -274,13 +300,7 @@ def create_run(
                 existing.get("config_hash"),
             )
         if extra_meta:
-            changed = False
-            for key, value in extra_meta.items():
-                if existing.get(key) != value:
-                    existing[key] = value
-                    changed = True
-            if changed:
-                _write_run_meta(meta_path, existing)
+            update_run_metadata(meta_path, extra_meta)
         log.info("[REGIME] resuming existing lineage: %s", root)
         return RunPaths(
             regime=config.name,

@@ -126,6 +126,17 @@ def profile_signature(profile: object) -> dict[str, object]:
         "ema_decay": profile.ema_decay,
         "ema_min_iteration": profile.ema_min_iteration,
         "seed": profile.seed,
+        "spool_timeout_s": profile.spool_timeout_s,
+        "spool_dir": profile.spool_dir,
+        "tb_path": profile.tb_path,
+        "lr_warmup_steps": profile.lr_warmup_steps,
+        "lr_cosine": profile.lr_cosine,
+        "lr_floor_ratio": profile.lr_floor_ratio,
+        "base_lr": profile.base_lr,
+        "archive_games": profile.archive_games,
+        "archive_selfplay": profile.archive_selfplay,
+        "archive_decisive_only": profile.archive_decisive_only,
+        "archive_db_path": profile.archive_db_path,
         # WP-A: the LR schedule rides in the signature as a NON-strict key —
         # a changed schedule warns (it changes optimization dynamics) but old
         # state files without the key resume silently (additive key).
@@ -167,7 +178,12 @@ def _model_config_compatible(saved: dict[str, object], current: dict[str, object
     flipping a run's lineage from scalar to wdl mid-flight).
     """
     for key, value in current.items():
-        if key in saved and saved[key] != value:
+        if key in saved:
+            if saved[key] != value:
+                return False
+        elif key == "value_head" and value != "scalar":
+            # A pre-WP-C saved signature with no value_head was scalar; it is
+            # not compatible with a WDL head (different output shape).
             return False
     return True
 
