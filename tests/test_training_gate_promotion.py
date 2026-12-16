@@ -179,15 +179,25 @@ class TestWithinRunPromotion:
         assert float(arena_events[0]["elo"]) == pytest.approx(promoted_row_elo)
         assert float(arena_events[1]["elo"]) == pytest.approx(summary.elo)
         assert summary.elo != pytest.approx(800.0)
-        # The promoted champion's live Glicko identity moves with its tag and
-        # agrees with the candidate record recorded on the promoted ledger row.
+        # The promotion journal event keeps the candidate's and defeated
+        # champion's post-match records distinct; the live champion identity
+        # moves to the promoted candidate's record.
         promoted_glicko = arena_events[0]["glicko"]
-        assert promoted_glicko["champion_r"] == pytest.approx(
+        assert promoted_glicko["candidate_r"] == pytest.approx(
             float(by_checkpoint[promoted_tag]["glicko_r"]), abs=0.02
         )
-        assert promoted_glicko["champion_rd"] == pytest.approx(
+        assert promoted_glicko["candidate_rd"] == pytest.approx(
             float(by_checkpoint[promoted_tag]["glicko_rd"]), abs=0.02
         )
+        assert promoted_glicko["champion_r"] != pytest.approx(
+            promoted_glicko["candidate_r"], abs=0.02
+        )
+        # Live champion Elo agrees with ledger replay for the same tag.
+        from training.ledger import recompute_elos
+
+        ledger_elos = recompute_elos(rows, 800.0, 32.0)
+        assert summary.elo == pytest.approx(ledger_elos[summary.champion])
+        assert float(pointer["elo"]) == pytest.approx(ledger_elos[summary.champion])
         metrics = json.loads((data / "metrics.json").read_text(encoding="utf-8"))
         assert float(metrics["elo"]) == pytest.approx(summary.elo)
         pointer = json.loads((runs / "scratch" / "champion.json").read_text(encoding="utf-8"))

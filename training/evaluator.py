@@ -80,6 +80,7 @@ class QueuedNNEvaluator:
         self._max_batch_size = int(max_batch_size)
         self._collect_window_seconds = float(collect_window_seconds)
         self._queue: queue.Queue[_EvalRequest] = queue.Queue()
+        self._state_lock = threading.Lock()
         self._running = True
         self._worker = threading.Thread(
             target=self._run, name="queued-nn-evaluator", daemon=True
@@ -95,10 +96,13 @@ class QueuedNNEvaluator:
                 np.zeros((0, 0), dtype=np.float32),
                 np.zeros(0, dtype=np.float32),
             )
-        if not self._running:
-            raise RuntimeError("queued evaluator is closed")
         request = _EvalRequest(boards=list(boards))
-        self._queue.put(request)
+        # Enqueue and shutdown are serialized so a request can never land in
+        # the queue after the worker has drained and exited.
+        with self._state_lock:
+            if not self._running:
+                raise RuntimeError("queued evaluator is closed")
+            self._queue.put(request)
         return request.future.result()
 
     # -- service internals ---------------------------------------------------
@@ -147,7 +151,8 @@ class QueuedNNEvaluator:
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop the worker; requests still queued are failed, not dropped silently."""
-        self._running = False
+        with self._state_lock:
+            self._running = False
         self._worker.join(timeout=timeout)
         while True:
             try:

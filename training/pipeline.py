@@ -70,6 +70,7 @@ from .regimes import (
     build_data_provider,
     create_run,
     get_regime,
+    update_run_metadata,
 )
 from .replay_backend import EngineReplayBackend
 from .resume import (
@@ -880,22 +881,9 @@ def run_training(
         profile.stream_games if profile.stream_games is not None else regime.stream_moves
     )
     eval_set_file = resolve_eval_set_path(profile.eval_set_path, run_root_preview)
-    paths: RunPaths = create_run(
-        regime,
-        resolved_run_id,
-        base_dir,
-        extra_meta={
-            "effective_profile": _effective_profile_metadata(
-                profile,
-                regime=regime,
-                replay_backend=replay_backend,
-                effective_parallel=effective_parallel,
-                effective_stream=effective_stream,
-                eval_set_path=eval_set_file,
-            ),
-            "profile_signature": profile_signature(profile),
-        },
-    )
+    # Run metadata is updated AFTER resume state/profile validation below, so a
+    # rejected resume cannot overwrite the lineage's prior provenance.
+    paths: RunPaths = create_run(regime, resolved_run_id, base_dir)
     ledger = ArenaLedger(Path(data_dir) / "arena.jsonl")
     metrics = MetricsWriter(Path(data_dir) / "metrics.json")
     journal = TrainingJournal(Path(data_dir) / "train_log.jsonl")
@@ -997,6 +985,21 @@ def run_training(
             _apply_init_checkpoint(model, Path(init_checkpoint))
         else:
             _apply_warmstart(model, regime, Path(base_dir))
+
+    update_run_metadata(
+        paths.meta_path,
+        {
+            "effective_profile": _effective_profile_metadata(
+                profile,
+                regime=regime,
+                replay_backend=replay_backend,
+                effective_parallel=effective_parallel,
+                effective_stream=effective_stream,
+                eval_set_path=eval_set_file,
+            ),
+            "profile_signature": profile_signature(profile),
+        },
+    )
 
     # WP4 / TRN-006: construct EMA AFTER model restoration so the shadow is
     # paired with the exact resumed weights. The state payload carries the EMA
@@ -1117,6 +1120,7 @@ def run_training(
     last_value_loss: float | None = None
     last_match: MatchResult | None = None
     last_confirm_match: MatchResult | None = None
+    last_opponent_glicko: GlickoRating | None = None
     last_decision: PromotionDecision | None = None
     collect_seconds_total = 0.0
     session_games = 0  # games collected in THIS invocation (resume-aware g/h)
@@ -1770,6 +1774,7 @@ def run_training(
                 log.info("[GATE] %s becomes the first champion (baseline elo %.1f)", tag, provisional_elo)
                 last_match = None
                 last_confirm_match = None
+                last_opponent_glicko = None
                 last_decision = None
                 opponent_for_event = "none"
             else:
@@ -1865,7 +1870,7 @@ def run_training(
                 last_match = match
                 last_confirm_match = confirm_match
                 arena_games_total += match.games
-                _, champion_elo = update_elo(
+                candidate_elo_post, champion_elo_post = update_elo(
                     provisional_elo, champion_elo, match, profile.ladder.k_factor
                 )
                 # U9: both parties take a Glicko-2 update from the same games â€”
@@ -1875,12 +1880,19 @@ def run_training(
                 candidate_glicko, champion_glicko = update_match_pair(
                     candidate_glicko, champion_glicko or GlickoRating(), match
                 )
+                # Preserve the defeated champion's post-match record separately
+                # from the live identity before a promotion overwrites it.
+                last_opponent_glicko = champion_glicko
                 decision = decide_promotion(match, candidate_glicko, profile.ladder)
                 last_decision = decision
                 # WP6 stage 2 (extracted): combine screen + confirmation and
                 # demand a Wilson lower bound above the configured floor.
                 outcome = finalize_promotion(match, confirm_match, decision, profile.ladder)
                 promote = outcome.promote
+                # The live champion Elo follows the rating identity that holds
+                # the title: the promoted candidate's post-match rating, or the
+                # reigning champion's post-match rating when it holds.
+                champion_elo = candidate_elo_post if promote else champion_elo_post
                 if confirm_match is not None:
                     log.info(
                         "[GATE] %s combined score %.3f over %d games, Wilson LB %.3f -> %s",
@@ -1987,7 +1999,11 @@ def run_training(
             candidate_glicko_after = (
                 glicko_map.get(tag, GlickoRating()) if last_match is not None else (champion_glicko or GlickoRating())
             )
-            champion_glicko_after = champion_glicko or GlickoRating()
+            champion_glicko_after = (
+                last_opponent_glicko
+                if last_opponent_glicko is not None
+                else (champion_glicko or GlickoRating())
+            )
             honesty = (
                 match_honesty(candidate_glicko_after, champion_glicko_after, last_match.games)
                 if last_match is not None

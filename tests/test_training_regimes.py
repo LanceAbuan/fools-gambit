@@ -88,6 +88,8 @@ class TestRunLineage:
             assert (tmp_path / name / f"run-{name}").is_dir()
 
     def test_extra_meta_merges_and_updates_existing_run(self, tmp_path):
+        from training.regimes import update_run_metadata
+
         config = get_regime("scratch")
         paths = create_run(
             config,
@@ -99,12 +101,8 @@ class TestRunLineage:
         created = meta["created_at"]
         assert meta["effective_profile"] == {"sims": 100}
 
-        create_run(
-            config,
-            "run-meta",
-            base_dir=tmp_path,
-            extra_meta={"effective_profile": {"sims": 200}},
-        )
+        assert update_run_metadata(paths.meta_path, {"effective_profile": {"sims": 200}})
+        assert not update_run_metadata(paths.meta_path, {"effective_profile": {"sims": 200}})
         updated = json.loads(paths.meta_path.read_text(encoding="utf-8"))
         assert updated["created_at"] == created
         assert updated["effective_profile"] == {"sims": 200}
