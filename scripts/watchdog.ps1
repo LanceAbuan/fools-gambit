@@ -38,16 +38,18 @@ function Write-Log([string]$Message) {
 }
 
 function Get-Procs([string]$Pattern) {
-    # Scope matches to this repository's interpreter/root so another checkout
-    # or a python -c string that merely mentions the script name cannot be
+    # Scope matches to this repository's interpreter/root (with a path boundary
+    # and case-insensitive comparison) so sibling checkouts sharing a prefix or
+    # a python -c string that merely mentions the script name cannot be
     # adopted or killed by the watchdog.
+    $rootPrefix = $Root.TrimEnd('\') + '\'
     @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.Name -eq 'python.exe' -and
             $_.CommandLine -like $Pattern -and
             (
-                ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($Root, [System.StringComparison]::OrdinalIgnoreCase)) -or
-                ($_.CommandLine -and $_.CommandLine.Contains($Root))
+                ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
+                ($_.CommandLine -and $_.CommandLine.IndexOf($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
             )
         })
 }
@@ -83,10 +85,11 @@ function Save-FleetState([int]$DegradedObservations) {
     } | ConvertTo-Json | Set-Content -Path $FleetStatePath -Encoding utf8
 }
 
-function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch) {
+function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch, [int]$AliveObservations = 0) {
     @{
         attempts = $Attempts
         last_start_epoch = $LastStartEpoch
+        alive_observations = $AliveObservations
         updated_at = (Get-Date).ToString('o')
     } | ConvertTo-Json | Set-Content -Path $FeederStatePath -Encoding utf8
 }
@@ -95,12 +98,22 @@ function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch) {
 # tick. A second instance must not race the first one's restarts. An abandoned
 # mutex means the previous owner died while holding it; WaitOne throws in that
 # case, and we now own it.
+$sha = [System.Security.Cryptography.SHA256]::Create()
 try {
-    $mutex = New-Object System.Threading.Mutex($false, 'Global\FoolsGambitWatchdog')
+    $rootKey = [System.BitConverter]::ToString(
+        $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))
+    ).Replace('-', '').Substring(0, 12)
+}
+finally {
+    $sha.Dispose()
+}
+$mutexName = "Global\FoolsGambitWatchdog-$rootKey"
+try {
+    $mutex = New-Object System.Threading.Mutex($false, $mutexName)
 }
 catch {
     Write-Log ("WARN could not open global watchdog mutex ({0}); using session-local mutex" -f $_.Exception.Message)
-    $mutex = New-Object System.Threading.Mutex($false, 'Local\FoolsGambitWatchdog')
+    $mutex = New-Object System.Threading.Mutex($false, "Local\FoolsGambitWatchdog-$rootKey")
 }
 $mutexAcquired = $false
 try {
@@ -133,7 +146,7 @@ if ($activeRunId) {
         $selfplayBackend = [string]$activeRunMeta.effective_profile.selfplay_backend
     }
 }
-$useRustFleet = ($selfplayBackend -ne 'python')
+$useRustFleet = ($selfplayBackend -eq 'rust_workers')
 
 # --- 1/2. trainer ------------------------------------------------------------
 # The current launcher runs scripts/launch_night.py; keep matching the legacy
@@ -232,11 +245,26 @@ else {
             $staleObservations += 1
             Save-WatchdogState $runId $staleObservations $savedIteration
             if ($staleObservations -ge 2) {
-                Write-Log ("ACTION trainer heartbeat stale {0:N0} min (stage={1}, iter={2}) for {3} observations -> restart" -f `
-                    $heartbeatAge, $heartbeat.stage, $heartbeat.iteration, $staleObservations)
-                $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-                Start-Sleep -Seconds 5
-                Start-Hidden $trainerCmd
+                $counterPath = Join-Path $Root 'data\watchdog.restarts'
+                $restartCount = 0
+                if (Test-Path $counterPath) {
+                    $restartCount = [int]((Get-Content $counterPath -Raw -ErrorAction SilentlyContinue) -replace '\D', '')
+                }
+                if ($restartCount -ge 3) {
+                    Write-Log ("ACTION trainer heartbeat stale {0:N0} min (stage={1}, iter={2}) -> NOT restarting (restart budget exhausted)" -f `
+                        $heartbeatAge, $heartbeat.stage, $heartbeat.iteration)
+                    Set-Content -Path (Join-Path $Root 'data\ALERT_TRAINER') -Encoding utf8 -Value `
+                        ("trainer wedged 3 times in a row at {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+                    $operatorAlert = $true
+                }
+                else {
+                    Set-Content -Path $counterPath -Value ($restartCount + 1) -Encoding utf8
+                    Write-Log ("ACTION trainer heartbeat stale {0:N0} min (stage={1}, iter={2}) for {3} observations -> restart (attempt {4})" -f `
+                        $heartbeatAge, $heartbeat.stage, $heartbeat.iteration, $staleObservations, ($restartCount + 1))
+                    $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    Start-Sleep -Seconds 5
+                    Start-Hidden $trainerCmd
+                }
                 Save-WatchdogState $runId 0 $savedIteration
             }
             else {
@@ -260,10 +288,24 @@ else {
             $cpu1 = (Get-Process -Id $pid0 -ErrorAction SilentlyContinue).CPU
             $delta = if ($null -ne $cpu0 -and $null -ne $cpu1) { $cpu1 - $cpu0 } else { 0 }
             if ($delta -lt 2.0) {
-                Write-Log ("ACTION trainer stuck: log silent {0:N0} min, {1:N1} CPU-s in 10s -> restart" -f $logAge, $delta)
-                $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-                Start-Sleep -Seconds 5
-                Start-Hidden $trainerCmd
+                $counterPath = Join-Path $Root 'data\watchdog.restarts'
+                $restartCount = 0
+                if (Test-Path $counterPath) {
+                    $restartCount = [int]((Get-Content $counterPath -Raw -ErrorAction SilentlyContinue) -replace '\D', '')
+                }
+                if ($restartCount -ge 3) {
+                    Write-Log ("ACTION trainer stuck: log silent {0:N0} min, {1:N1} CPU-s in 10s -> NOT restarting (restart budget exhausted)" -f $logAge, $delta)
+                    Set-Content -Path (Join-Path $Root 'data\ALERT_TRAINER') -Encoding utf8 -Value `
+                        ("trainer stuck 3 times in a row at {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+                    $operatorAlert = $true
+                }
+                else {
+                    Set-Content -Path $counterPath -Value ($restartCount + 1) -Encoding utf8
+                    Write-Log ("ACTION trainer stuck: log silent {0:N0} min, {1:N1} CPU-s in 10s -> restart (attempt {2})" -f $logAge, $delta, ($restartCount + 1))
+                    $trainer | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    Start-Sleep -Seconds 5
+                    Start-Hidden $trainerCmd
+                }
             }
             else {
                 Write-Log ("NOTE trainer quiet {0:N0} min but working ({1:N1} CPU-s/10s) -> leaving it" -f $logAge, $delta)
@@ -362,6 +404,10 @@ if ($useRustFleet) {
         [int64]$feederState.last_start_epoch
     }
     else { 0 }
+    $feederAlive = if ($feederState -and $null -ne $feederState.alive_observations) {
+        [int]$feederState.alive_observations
+    }
+    else { 0 }
     if ((Get-Procs '*replay_latest_game*').Count -eq 0) {
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $backoffSeconds = [int][Math]::Min(3600, 300 * [Math]::Pow(2, [Math]::Min($feederAttempts, 4)))
@@ -371,13 +417,21 @@ if ($useRustFleet) {
         }
         else {
             $nextAttempt = $feederAttempts + 1
-            Save-FeederState $nextAttempt $nowEpoch
+            Save-FeederState $nextAttempt $nowEpoch 0
             Write-Log ("ACTION feeder not running -> starting (attempt {0})" -f $nextAttempt)
             Start-Hidden $feederCmd
         }
     }
-    elseif ($feederAttempts -ne 0) {
-        Save-FeederState 0 0
+    else {
+        $nextAlive = $feederAlive + 1
+        if ($nextAlive -ge 2) {
+            if ($feederAttempts -ne 0 -or $feederAlive -ne 0) {
+                Save-FeederState 0 0 0
+            }
+        }
+        else {
+            Save-FeederState $feederAttempts $feederLastStart $nextAlive
+        }
     }
 }
 

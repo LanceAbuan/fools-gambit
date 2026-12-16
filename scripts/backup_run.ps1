@@ -18,7 +18,7 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
-if ($env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
+if (-not $PSBoundParameters.ContainsKey('RunId') -and $env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
 $Root = Split-Path -Parent $PSScriptRoot
 $Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
 $Dest = $Destination
@@ -31,7 +31,9 @@ if (-not (Test-Path $LogDir)) {
 function Write-Log([string]$Message) {
     $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Add-Content -Path $Log -Value $line -Encoding utf8
-    Write-Output $line
+    # Host stream only: Write-Output would leak log strings into function
+    # return values (e.g. Copy-Verified's DryRun manifest entry).
+    Write-Host $line
 }
 
 function Get-Sha256([string]$Path) {

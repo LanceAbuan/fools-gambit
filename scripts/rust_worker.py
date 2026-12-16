@@ -74,6 +74,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+_DLL_DIRECTORY_HANDLES: list[object] = []
+
+
 def register_cuda_dlls() -> str:
     """Make the CUDA 13 / cuDNN 9 runtime discoverable for ORT's CUDA EP.
 
@@ -90,7 +93,10 @@ def register_cuda_dlls() -> str:
     for path in candidates:
         if path is not None and path.is_dir():
             try:
-                os.add_dll_directory(str(path))
+                # CPython removes the DLL directory when the returned handle is
+                # garbage-collected; retain handles for process lifetime.
+                handle = os.add_dll_directory(str(path))
+                _DLL_DIRECTORY_HANDLES.append(handle)
                 os.environ["PATH"] = f"{path}{os.pathsep}" + os.environ.get("PATH", "")
                 added.append(path.parent.name if path.name == "bin" else "torch/lib")
             except OSError:  # pragma: no cover - platform dependent
