@@ -41,8 +41,8 @@ export function MetricsOverview({
   onRefresh,
 }: MetricsOverviewProps) {
   const unavailable = isMetricsUnavailable(snapshot);
-  const receivedMs = toEpochMs(lastUpdatedAt);
-  const fresh = receivedMs !== null && Date.now() - receivedMs <= 35_000;
+  const snapshotMs = toEpochMs(snapshot?.updated_at);
+  const fresh = snapshotMs !== null && Date.now() - snapshotMs <= 35_000;
   const freshness = status === 'loading'
     ? 'Refreshing…'
     : unavailable

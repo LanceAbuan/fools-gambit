@@ -39,7 +39,7 @@ export function ArenaPanel({ rows, status, error, onRetry }: Props) {
         </div>
         <span className="label feature-section__meta">{rows.length} rows</span>
       </div>
-      {status === 'loading' ? <Skeleton lines={5} /> : null}
+      {status === 'loading' && rows.length === 0 ? <Skeleton lines={5} /> : null}
       {status === 'error' ? (
         <div className="feature-error" role="alert">
           Arena ledger unavailable: {error}
@@ -49,7 +49,7 @@ export function ArenaPanel({ rows, status, error, onRetry }: Props) {
       {status === 'ready' && rows.length === 0 ? (
         <EmptyState title="No arena rows" description="No gate matches have been recorded in the ledger." />
       ) : null}
-      {status === 'ready' && rows.length > 0 ? (
+      {rows.length > 0 ? (
         <ul className="feature-rule-list">
           {rows.map((row, index) => {
             const ckpt = text(row, 'ckpt') ?? text(row, 'checkpoint') ?? 'unknown checkpoint';

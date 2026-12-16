@@ -108,7 +108,8 @@
 
 .play-choice__button[aria-pressed='true'] {
   border-color: var(--color-accent);
-  color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
 }
 
 .play-choice__hint {
@@ -210,6 +211,12 @@
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
+}
+
+.play-error {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
 }
 
 @media (max-width: 960px) {

@@ -14,6 +14,14 @@ export function bindSocketToStores(socket: GambitSocket = defaultSocket): () => 
     watchStore.getState().ingest(message);
     if (message.type === 'metrics') metricsStore.getState().ingest(message.payload);
 
+    if (message.type === 'error') {
+      const text =
+        typeof message.payload.message === 'string'
+          ? message.payload.message
+          : 'WebSocket request was rejected.';
+      if (sessionStore.getState().gameId) playStore.getState().reportError(text);
+      return;
+    }
     const gameId = sessionStore.getState().gameId;
     if (!gameId || message.topic !== `game:${gameId}`) return;
     if (message.type === 'state') playStore.getState().applyRemoteState(message.payload);

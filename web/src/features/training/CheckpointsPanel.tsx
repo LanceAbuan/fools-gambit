@@ -24,7 +24,7 @@ export function CheckpointsPanel({ checkpoints, status, error, snapshot, onRetry
         </div>
         <span className="label feature-section__meta">{checkpoints.length} files</span>
       </div>
-      {status === 'loading' ? <Skeleton lines={4} /> : null}
+      {status === 'loading' && checkpoints.length === 0 ? <Skeleton lines={4} /> : null}
       {status === 'error' ? (
         <div className="feature-error" role="alert">
           Checkpoint list unavailable: {error}
@@ -34,7 +34,7 @@ export function CheckpointsPanel({ checkpoints, status, error, snapshot, onRetry
       {status === 'ready' && checkpoints.length === 0 ? (
         <EmptyState title="No checkpoint files" description="The checkpoint directory is empty or has not been created." />
       ) : null}
-      {status === 'ready' && checkpoints.length > 0 ? (
+      {checkpoints.length > 0 ? (
         <ul className="feature-rule-list training-checkpoint-list">
           {checkpoints.slice(0, MAX_FILES).map((entry, index) => {
             const name = entry.tag || entry.name || entry.model_id || 'unknown';

@@ -3,6 +3,7 @@ import {
   initialLiveRunState,
   liveRunReducer,
   selectActiveSlots,
+  selectLiveSlots,
   type LiveRunState,
 } from './runScoped';
 
@@ -62,5 +63,32 @@ describe('run-scoped live reduction', () => {
   it('resets to an empty state', () => {
     const state: LiveRunState = live('run-a', 1, 1, 'fen');
     expect(liveRunReducer(state, { type: 'reset' })).toEqual(initialLiveRunState);
+  });
+
+  it('does not resurrect an ended slot from a late live frame', () => {
+    const first = live('run-a', 3, 4, 'fen-a');
+    const ended = liveRunReducer(first, {
+      type: 'game_end',
+      payload: { run_id: 'run-a', game: 3, result: '1-0', plies: 5, ts: 6 },
+    });
+    const late = liveRunReducer(ended, {
+      type: 'live',
+      payload: { run_id: 'run-a', game: 3, ply: 5, fen: 'fen-late', move: 'e2e4', ts: 7 },
+    });
+    expect(late).toBe(ended);
+  });
+
+  it('keeps live slots in stable game-number order', () => {
+    let state = live('run-a', 3, 1, 'fen-3');
+    state = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: 'run-a', game: 1, ply: 1, fen: 'fen-1', move: 'd2d4', ts: 2 },
+    });
+    state = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: 'run-a', game: 1, ply: 2, fen: 'fen-1b', move: 'e2e4', ts: 3 },
+    });
+    expect(selectLiveSlots(state).map((slot) => slot.game)).toEqual([1, 3]);
+    expect(selectActiveSlots(state).map((slot) => slot.game)).toEqual([1, 3]);
   });
 });

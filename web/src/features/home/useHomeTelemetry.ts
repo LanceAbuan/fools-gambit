@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type Health, type MetricsSnapshot } from '../../lib/api';
 import { useMetricsStore, type MetricsStatus } from '../../lib/stores/metrics';
 import { useSessionStore } from '../../lib/stores/session';
-import { useWatchStore } from '../../lib/stores/watch';
+import { useWatchStore, watchStore } from '../../lib/stores/watch';
 import { socket, type SocketState } from '../../lib/ws';
 
 export type HealthState = 'checking' | 'online' | 'degraded' | 'offline';
@@ -90,6 +90,7 @@ export function useHomeTelemetry(): HomeTelemetry {
     return () => {
       socket.unsubscribe('train');
       socket.unsubscribe('lobby');
+      watchStore.getState().clear();
     };
   }, []);
 

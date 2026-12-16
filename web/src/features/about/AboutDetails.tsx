@@ -30,8 +30,8 @@ const LIMITATIONS = [
     body: 'The server infers a gate from a live trainer and a quiet journal. A stalled trainer can therefore look like a long arena match.',
   },
   {
-    title: 'Production serving is a separate switch',
-    body: 'Development uses the Vite proxy. FastAPI single-origin serving expects the canonical build manifest, so this React bundle needs the server-side switch noted in FOUNDATION.md.',
+    title: 'Production serving is a separate build',
+    body: 'Development uses the Vite proxy. FastAPI serves the built client from web/dist when the canonical React build manifest is present.',
   },
   {
     title: 'Reconnect is a fresh snapshot',

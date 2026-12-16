@@ -22,7 +22,10 @@ const CONNECTION: Record<SocketState, { label: string; tone: StatusTone }> = {
 export function TrainingFeature() {
   const feed = useTrainingFeed();
   const snapshot = feed.snapshot;
-  const refreshKey = `${snapshot?.updated_at ?? ''}:${snapshot?.last_arena_ts ?? ''}`;
+  const checkpointCount = snapshot?.checkpoints ? Object.keys(snapshot.checkpoints).length : 0;
+  // Avoid refetching artifacts on every metrics timestamp tick; refresh when
+  // the champion/gate/checkpoint evidence actually changes.
+  const refreshKey = `${snapshot?.last_arena_ts ?? ''}:${snapshot?.champion ?? ''}:${checkpointCount}`;
   const resources = useTrainingResources(refreshKey);
   const connection = CONNECTION[feed.connection];
 

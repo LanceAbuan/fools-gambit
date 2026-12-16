@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect } from 'react';
 import type { MoveRequest, NewGameRequest } from '../../lib/api';
 import {
   playStore,
@@ -42,15 +42,13 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
   const playToken = useSessionStore((state) => state.playToken);
   const orientation = useSessionStore((state) => state.orientation);
   const socketState = useSessionStore((state) => state.socketState);
-  const attemptedLoad = useRef<string | null>(null);
 
   useEffect(() => {
     if (error) onError(error);
   }, [error, onError]);
 
   useEffect(() => {
-    if (!enabled || !sessionGameId || game || attemptedLoad.current === sessionGameId) return;
-    attemptedLoad.current = sessionGameId;
+    if (!enabled || !sessionGameId || game) return;
     void loadGame(sessionGameId);
   }, [enabled, sessionGameId, game, loadGame]);
 

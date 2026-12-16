@@ -89,7 +89,7 @@ export function PlayView() {
           <GameStatus
             mode={controller.mode}
             game={game}
-            opponent={controller.opponent}
+            opponent={controller.activeOpponent}
             playerOrientation={controller.playerOrientation}
             socketState={controller.socketState}
             thinking={controller.isBusy && controller.mode === 'demo'}
