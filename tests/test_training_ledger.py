@@ -239,6 +239,8 @@ def test_ledger_records_confirmation_stage_stats(tmp_path):
         confirm_wins=6,
         confirm_draws=1,
         confirm_losses=1,
+        openings=["fen-a", "fen-b"],
+        confirm_openings=["fen-c"],
     )
     ledger.append(entry)
     row = ledger.read()[0]
@@ -248,6 +250,8 @@ def test_ledger_records_confirmation_stage_stats(tmp_path):
         row["confirm_draws"],
         row["confirm_losses"],
     ) == (8, 6, 1, 1)
+    assert row["openings"] == ["fen-a", "fen-b"]
+    assert row["confirm_openings"] == ["fen-c"]
     # Legacy rows without confirmation fields are still valid.
     legacy = ArenaLedger(tmp_path / "legacy.jsonl")
     legacy.path.write_text(
