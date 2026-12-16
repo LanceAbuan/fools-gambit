@@ -32,12 +32,28 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .durability import fsync_directory
 from .glicko import GlickoRating, rate_inactive, rate_player
 
 log = logging.getLogger(__name__)
 
 LEDGER_FILENAME = "arena.jsonl"
 METRICS_FILENAME = "metrics.json"
+
+# Process-wide per-file lock: separate ArenaLedger/MetricsWriter instances for
+# the same path must serialize read-modify-write and dedupe checks too.
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
 
 
 @dataclass(frozen=True)
@@ -113,25 +129,29 @@ class ArenaLedger:
             entry.confirm_draws,
             entry.confirm_losses,
         )
-        for row in self.read():
-            if (
-                row.get("run_id"),
-                row.get("checkpoint"),
-                row.get("opponent"),
-                row.get("games"),
-                row.get("wins"),
-                row.get("draws"),
-                row.get("losses"),
-                row.get("promoted"),
-                row.get("confirm_games", 0),
-                row.get("confirm_wins", 0),
-                row.get("confirm_draws", 0),
-                row.get("confirm_losses", 0),
-            ) == key:
-                return
-        line = json.dumps(entry.to_dict(), sort_keys=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with _file_lock(self.path):
+            for row in self.read():
+                if (
+                    row.get("run_id"),
+                    row.get("checkpoint"),
+                    row.get("opponent"),
+                    row.get("games"),
+                    row.get("wins"),
+                    row.get("draws"),
+                    row.get("losses"),
+                    row.get("promoted"),
+                    row.get("confirm_games", 0),
+                    row.get("confirm_wins", 0),
+                    row.get("confirm_draws", 0),
+                    row.get("confirm_losses", 0),
+                ) == key:
+                    return
+            line = json.dumps(entry.to_dict(), sort_keys=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            fsync_directory(self.path.parent)
         elo_text = "none" if entry.elo is None else f"{entry.elo:.1f}"
         log.info("[LEDGER] %s: %s vs %s -> elo %s", self.path, entry.checkpoint, entry.opponent, elo_text)
 
@@ -263,19 +283,24 @@ class MetricsWriter:
         number behind.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        merged = self._read_existing()
-        merged.update(metrics)
-        merged["updated_at"] = time.time()
-        # Unique temp sibling: concurrent writers must not truncate each other's
-        # temp file before the atomic replace.
+        # Unique temp sibling + per-file lock: concurrent writers must neither
+        # truncate each other's temp file nor lose a read-modify-write update.
         tmp_path = self.path.with_name(
             f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
-        try:
-            tmp_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self.path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        with _file_lock(self.path):
+            merged = self._read_existing()
+            merged.update(metrics)
+            merged["updated_at"] = time.time()
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(merged, indent=2))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, self.path)
+                fsync_directory(self.path.parent)
+            finally:
+                tmp_path.unlink(missing_ok=True)
         log.info("[METRICS] %s updated: elo=%s win_rate=%s games=%s",
                  self.path, merged.get("elo"), merged.get("win_rate"), merged.get("games_played"))
         return merged
