@@ -213,7 +213,19 @@ impl OrtModel {
     /// Batched forward: `planes` is `n` row-major (104, 8, 8) f32 rows.
     /// Returns (policy logits `n * 4672`, W/D/L value logits `n * 3`).
     pub fn forward(&mut self, planes: &[f32], n: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
-        debug_assert_eq!(planes.len(), n * NUM_PLANES_V2 * 64);
+        let expected = n
+            .checked_mul(NUM_PLANES_V2)
+            .and_then(|v| v.checked_mul(64))
+            .ok_or_else(|| ort_err("input tensor", "plane count overflow"))?;
+        if planes.len() != expected {
+            return Err(ort_err(
+                "input tensor",
+                format!(
+                    "planes len {} != expected {expected} for n={n}",
+                    planes.len()
+                ),
+            ));
+        }
         let input = Tensor::from_array((
             vec![n as i64, NUM_PLANES_V2 as i64, 8, 8],
             planes.to_vec(),
@@ -403,12 +415,25 @@ impl PyOrtModel {
         py: Python<'py>,
         planes: PyReadonlyArray4<f32>,
     ) -> PyResult<PolicyValueArrays<'py>> {
+        let shape = planes.as_array().shape().to_vec();
+        if shape.len() != 4
+            || shape[1] != NUM_PLANES_V2
+            || shape[2] != 8
+            || shape[3] != 8
+        {
+            return Err(PyValueError::new_err(format!(
+                "planes must have shape (N, {NUM_PLANES_V2}, 8, 8), got {shape:?}"
+            )));
+        }
         let slice = planes
             .as_slice()
             .map_err(|_| PyValueError::new_err("planes must be C-contiguous"))?;
-        let n = planes.as_array().shape()[0];
+        let n = shape[0];
+        // Copy while holding the GIL: a borrowed numpy slice must not be read
+        // after py.detach because another Python thread could mutate it.
+        let owned = slice.to_vec();
         let (policy, value) = py
-            .detach(|| self.inner.forward(slice, n))
+            .detach(|| self.inner.forward(&owned, n))
             .map_err(PyValueError::new_err)?;
         let policy =
             Array2::from_shape_vec((n, POLICY_MOVES), policy).expect("n * 4672 is exact");

@@ -645,12 +645,14 @@ fn select_child(tree: &Tree, node: u32, cfg: &SearchConfig) -> u32 {    let n = 
         let explore =
             cfg.cpuct * child.prior * sqrt_parent / (1.0 + child.effective_visits() as f64);
         let score = exploit + explore;
-        if score > best_score {
+        if score.is_finite() && score > best_score {
             best_score = score;
             best = Some(c);
         }
     }
-    best.expect("select_child called on a childless node")
+    // Keep a deterministic legal move even if a degenerate prior made every
+    // score non-finite.
+    best.unwrap_or(n.children[0])
 }
 
 /// Root selection with KataGo forced playouts (WP1): every root child below
@@ -739,9 +741,20 @@ fn expand(
 /// Dirichlet(alpha, n) sample via normalized Gammas (python draws from
 /// numpy's Dirichlet — same distribution, independent stream).
 fn dirichlet(rng: &mut StdRng, alpha: f64, n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return vec![1.0 / n as f64; n];
+    }
     let gamma = Gamma::new(alpha, 1.0).expect("dirichlet alpha > 0");
     let xs: Vec<f64> = (0..n).map(|_| gamma.sample(rng)).collect();
     let sum: f64 = xs.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        // Extreme alpha can under/overflow the Gamma samples; fall back to a
+        // uniform prior instead of producing NaN probabilities.
+        return vec![1.0 / n as f64; n];
+    }
     xs.into_iter().map(|x| x / sum).collect()
 }
 
