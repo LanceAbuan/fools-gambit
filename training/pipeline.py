@@ -798,7 +798,7 @@ def _bootstrap_eval_set(
     """Freeze a missing eval set from the current replay buffer (once)."""
     if path.is_file():
         return True
-    examples = list(getattr(buffer, "buffer"))
+    examples = list(buffer.buffer)  # type: ignore[attr-defined]
     if not examples:
         return False
     build_eval_set(

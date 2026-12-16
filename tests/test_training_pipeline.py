@@ -59,7 +59,7 @@ def test_smoke_run_produces_lineage_ledger_metrics(tmp_path):
     effective = meta["effective_profile"]
     assert effective["name"] == profile.name
     assert effective["sims"] == profile.sims
-    assert effective["effective_parallel_games"] == 1
+    assert effective["effective_parallel_games"] == get_regime("scratch").parallel_games
     assert effective["replay_backend"] == "legacy"
     assert effective["encoder_version"] == 1
     assert meta["profile_signature"]["batch_size"] == profile.batch_size
