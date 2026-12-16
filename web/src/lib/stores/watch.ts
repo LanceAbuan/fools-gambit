@@ -13,6 +13,7 @@ import { createBoundStore } from './createBoundStore';
 
 export interface WatchLogLine {
   id: string;
+  lineId: string | null;
   level: string;
   message: string;
   replayed: boolean;
@@ -70,6 +71,7 @@ export function createWatchStore() {
           logCounter += 1;
           const line: WatchLogLine = {
             id: `log-${logCounter}`,
+            lineId: parsed.data.line_id ?? null,
             level: parsed.data.level ?? 'info',
             message: parsed.data.message,
             replayed: parsed.data.replayed ?? false,
