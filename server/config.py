@@ -51,3 +51,11 @@ WS_MAX_CONNECTIONS: int = int(os.environ.get("FSG_WS_MAX_CONNECTIONS", "200"))
 WS_MAX_CONNECTIONS_PER_IP: int = int(os.environ.get("FSG_WS_MAX_CONNECTIONS_PER_IP", "20"))
 WS_MAX_TOPICS_PER_SOCKET: int = int(os.environ.get("FSG_WS_MAX_TOPICS", "8"))
 WS_MAX_FRAME_BYTES: int = int(os.environ.get("FSG_WS_MAX_FRAME_BYTES", "65536"))
+# Inbound control-frame budget per socket (token window). The UI sends only a
+# handful of subscribe/unsubscribe frames per page view, so a generous cap
+# stops a client from spinning the server on malformed/repeated frames without
+# affecting normal reconnects.
+WS_MAX_INBOUND_FRAMES: int = int(os.environ.get("FSG_WS_MAX_INBOUND_FRAMES", "60"))
+WS_INBOUND_WINDOW_SECONDS: float = float(
+    os.environ.get("FSG_WS_INBOUND_WINDOW_SECONDS", "10")
+)

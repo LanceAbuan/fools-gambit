@@ -518,9 +518,20 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         await ws.close(code=1013)
         return
     joined: set[str] = set()
+    window_started = time.monotonic()
+    window_frames = 0
     try:
         await ws.accept()
         while True:
+            now = time.monotonic()
+            if now - window_started >= config.WS_INBOUND_WINDOW_SECONDS:
+                window_started = now
+                window_frames = 0
+            window_frames += 1
+            if window_frames > config.WS_MAX_INBOUND_FRAMES:
+                await _reject(ws, "rate limit exceeded")
+                await ws.close(code=1008)
+                return
             try:
                 raw = await _receive_json(ws)
             except _FrameTooLarge:
@@ -562,10 +573,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             if not _TOPIC.match(topic):
                 await _reject(ws, f"invalid topic {topic!r}")
                 continue
-            if (
-                topic not in joined
-                and len(joined) >= config.WS_MAX_TOPICS_PER_SOCKET
-            ):
+            if topic in joined:
+                # Re-mounting views may resend subscribe on an existing socket.
+                # The live subscription (and its snapshot) is already active;
+                # rebuilding snapshots/backlog per duplicate would be expensive
+                # and would duplicate backlog frames.
+                continue
+            if len(joined) >= config.WS_MAX_TOPICS_PER_SOCKET:
                 await _reject(ws, "too many subscriptions")
                 continue
             if topic.startswith("game:"):
