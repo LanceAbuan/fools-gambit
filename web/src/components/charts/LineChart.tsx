@@ -107,6 +107,25 @@ export function LineChart({
           );
         })}
       </svg>
+      <table className="sr-only">
+        <caption>{title} data</caption>
+        <thead>
+          <tr>
+            <th scope="col">Label</th>
+            <th scope="col">Value</th>
+            <th scope="col">Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {valid.map((point, index) => (
+            <tr key={`${point.label}-${index}`}>
+              <th scope="row">{point.label}</th>
+              <td>{valueFormatter(point.value)}</td>
+              <td>{point.detail ?? ''}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
