@@ -19,6 +19,13 @@ npx playwright install chromium
 npm run test:e2e   # Playwright browser suite (mocked API/WS)
 ```
 
+An opt-in real-backend smoke (`tests/e2e/real-backend.spec.ts`) runs when a live
+FastAPI server is on `:8000` and `FSG_E2E_REAL_BACKEND=1` is set:
+
+```sh
+FSG_E2E_REAL_BACKEND=1 npx playwright test tests/e2e/real-backend.spec.ts
+```
+
 Node 22.12+ is required. The repository has an `.nvmrc`; CI uses Node 22.
 
 ## Backend
