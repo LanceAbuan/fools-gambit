@@ -3,19 +3,14 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
-## Review round 2 — remaining items (2026-12-15 static review)
+## Review round 2 — status (2026-12-15 static review)
 
-Fixed and tracked through PRs #320-#330: backup champion retention/integrity, web path/agent docs, Play state races/contrast, watch/training/archive fixes, server WS send serialization + analyze offload + DB/auth hardening, Rust ORT input/validation/encoder/soft-resign fixes, v2 eval-set fp32/atomic/provenance, archive opening FENs, distill RNG, worker opening salt, v2 Rust-search guard, stale manifest fallback refresh.
+Fixed and tracked through PRs #320-#351: backup champion retention/integrity, web path/agent docs, Play state races/contrast, watch/training/archive fixes, server WS send serialization + inbound frame rate limit + duplicate-subscribe no-op, async session restore, trusted-proxy client IP resolution, lifespan shutdown isolation, Stockfish spawn lock release, model fallback/negative caching, Rust ORT error propagation, ORT input/validation/encoder/soft-resign fixes, PCR parity, Rust v2-search guard, eval-set fp32/atomic/provenance, archive opening FENs, distill RNG, worker opening salt, watchdog progress-based liveness, gate openings persisted in ledger, no-progress unique checkpoint tags, failed parallel live-slot closure, ledger/metrics locking+fsync, watchdog process scoping/global mutex/feeder backoff/log rotation, fleet/feeder Python-backend guards, health retry UI, Vite proxy same-origin alignment, PGN copy/download fixes, route titles/focus, chart data tables, replay aria-current, journal line_id dedupe, mobile/a11y/real-backend e2e coverage, demo e2e stabilization.
 
 Still open (fix in later rounds):
 - [ ] **Gate crash replay reconciliation** — a crash after ledger/pointer write but before state save can replay a gate and produce conflicting ledger/journal/champion state; need stable gate identity + startup reconcile.
-- [ ] **Watchdog progress-based liveness** — background heartbeat currently refreshes itself; add main-thread progress timestamp/counter (including stream/spool collection) so a wedged trainer is detected without false restarts during long valid stages.
-- [ ] **Checkpoint/Elo/opening identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags; durable gate opening FENs/seed live only in the rotating journal.
-- [ ] **No-progress checkpoint tags / failed parallel live slots** — avoid reusing checkpoint tags and journal game slots after shortfalls/partial failures.
-- [ ] **WS hardening leftovers** — duplicate `subscribe` work, inbound WS frame rate limit, trusted-proxy/per-IP behavior behind Cloudflare tunnel.
-- [ ] **Server runtime leftovers** — per-call `restore_one` migration work on cache misses, startup/shutdown cleanup exception handling, full ORT error propagation/provider reporting.
-- [ ] **Frontend polish leftovers** — availability retry control, dev API same-origin proxy alignment, route titles/focus, chart data accessibility, journal dedupe of distinct identical-text lines, real-backend/mobile/a11y e2e coverage.
-- [ ] **Ops leftovers** — watchdog process matching/mutex namespace/log rotation, fleet/feeder guard for Python self-play stack, backup source disappearance/run metadata checks.
+- [ ] **Checkpoint/Elo identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags across runs/regimes (gate opening FENs are now durable in ledger rows).
+- [ ] **ORT provider reporting** — `used_cuda`/`providers` report registration intent; verify actual provider assignment when an ort runtime API is available.
 - [ ] **Current-run artifacts on owner "go"** — stamp effective profile into `run.json` (automatic on resume) and freeze `eval_set.npz` + manifest for `night-v2-2026-12-09d` (automatic on resume); restart web/trainer/tunnel and verify.
 
 ## Current execution plan (2026-12-04 audit)
