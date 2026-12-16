@@ -162,7 +162,7 @@ test('archive replays public champion games', async ({ page }) => {
   await expect(page.getByText('0 / 1')).toBeVisible();
   await page.getByRole('button', { name: 'Next move' }).click();
   await expect(page.getByText('1 / 1')).toBeVisible();
-  await expect(page.getByRole('button', { name: /e4/ })).toHaveAttribute(
+  await expect(page.locator('.archive-replay__move', { hasText: 'e4' })).toHaveAttribute(
     'aria-current',
     'step',
   );
