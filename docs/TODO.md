@@ -3,6 +3,19 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Review round 6 — status (2026-12-16 static review)
+
+Fixed and tracked through PRs #369-#372 (on top of round 5 through #368):
+- Web (#371): failed/timed-out game-state fetch preserves the created identity with an explicit Retry loading game action and one guarded auto-retry; getGameState load/sync use a 10s timeout; a matching authoritative WS snapshot flips loading to playable and a late GET failure cannot overwrite it; error dismissal moved into the play store so it cannot resurface/re-run onError after remount; AppShell closed-menu activations no longer steal brand-link focus.
+- Backend (#370): WS malformed JSON rejects RecursionError/plain ValueError safely; _reject send timeout becomes a disconnect; Stockfish watchdog timeout converts EngineTerminatedError to the canonical timeout report; per-IP admission counts legacy bare-SHA client keys alongside HMAC keys; per-game Hub sequence entries are skipped while subscriber-less and evicted on unsubscribe/revoke/close.
+- Training (#369): Stockfish bounded shutdown helper replaces the nonexistent _call_with_timeout/close path; per-game RNGs derive child seeds from the persisted bit-generator stream instead of Generator.spawn; spool claims commit only when their rows are inside the persisted 30k window (withheld claims stay in claimed/ for recovery); semantic restore falls back lazily across older state files with fresh objects; claim recovery/quarantine failures are logged and preserved; Gumbel search consumes the full simulation budget including odd remainders.
+- Rust/ops (#372): backup retention pruning runs only after the new manifest is published and destination pointer checkpoints stay protected; watchdog trainer matching requires the scripts path segment (bench_train.py cannot mask/kill it); CI Rust job runs cargo test/clippy with --features onnx plus onnxruntime dylib path so ORT fixture parity executes.
+
+Still open (accepted/deferred):
+- [ ] **Checkpoint/Elo identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags across runs/regimes (gate opening FENs are now durable in ledger rows).
+- [ ] **ORT provider reporting** — `used_cuda`/`providers` report registration intent; verify actual provider assignment when an ort runtime API is available.
+- [ ] **Current-run artifacts on owner "go"** — stamp effective profile into `run.json` (automatic on resume) and freeze `eval_set.npz` + manifest for `night-v2-2026-12-09d` (automatic on resume); restart web/trainer/tunnel and verify.
+
 ## Review round 5 — status (2026-12-16 static review)
 
 Fixed and tracked through PRs #365-#367 (on top of round 4 through #364):
