@@ -3,6 +3,18 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Review round 5 — status (2026-12-16 static review)
+
+Fixed and tracked through PRs #365-#367 (on top of round 4 through #364):
+- Web (#366): serialized silent refresh with request/revision guards preserving errors, created game/session identity published before fallible state fetch via loadGame, mobile menu focus restored on Escape/same-route links, replay live move/check/turn status, dismissed errors preserved across demo, onError keyed by errorSeq, production source maps disabled, extended e2e assertions.
+- Backend (#365): absent forwarded-header fail-closed, analysis admission slots held until worker exit + admitted champion resolution + Stockfish lock/timeout/drop-respawn, narrow permanent model errors and cache only permanent manifest fallbacks/failures, DB persist_version authoritative (nullable) + HMAC client admission bucket, bounded WS reject/rate-limit sends + shielded cleanup before release, ONNX verify OSError tolerance.
+- Training + Rust/ops (#367): legacy MCTS Stockfish mover-POV crash-safe leaf eval (no Black flip, cache invalidated on failure), heartbeat stage_ts/collect_timeout_s + watchdog bounded collect tolerance without masking starvation, feeder game_end + persistent slot cursor + source=feeder excluded from trainer slot cursor + per-line journal close + prune-safe listing, finite Elo validation on state save/restore/champion/pending-gate + allow_nan=False, elapsed_minutes refreshed before every state save, buffer-OOM withholds spool claims and skips acknowledgement, starved metrics count accumulated games, random rust worker launch salt, rust_workers fsync/cleanup + model pointer path confinement, backup_run PowerShell 5.1 File.Replace fix + staged pointer/DB/manifest publication after verification, watchdog run-scoped fleet/feeder processes and state lifecycle + completion cleanup + ALERT_FLEET always consumed + atomic state + missing/corrupt state reset + web tree/port kill, ort_eval all-platform copied dylib lookup.
+
+Still open (accepted/deferred):
+- [ ] **Checkpoint/Elo identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags across runs/regimes (gate opening FENs are now durable in ledger rows).
+- [ ] **ORT provider reporting** — `used_cuda`/`providers` report registration intent; verify actual provider assignment when an ort runtime API is available.
+- [ ] **Current-run artifacts on owner "go"** — stamp effective profile into `run.json` (automatic on resume) and freeze `eval_set.npz` + manifest for `night-v2-2026-12-09d` (automatic on resume); restart web/trainer/tunnel and verify.
+
 ## Review round 4 — status (2026-12-16 static review)
 
 Fixed and tracked through PRs #360-#363 (on top of round 2/3 through #359):
