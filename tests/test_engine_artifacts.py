@@ -161,3 +161,22 @@ def test_parent_id_must_be_an_artifact_id():
     assert manifest.parent_id == "a" * 64
     with pytest.raises(ArtifactError, match="parent_id"):
         ArtifactManifest(kind="model", parent_id="not-an-artifact-id")
+
+
+def test_write_fsyncs_each_payload_before_publishing(tmp_path, monkeypatch):
+    import training.engine.artifacts as artifacts_module
+
+    fsynced: list[str] = []
+    real_fsync_file = artifacts_module.fsync_file
+
+    def recording_fsync(path):
+        fsynced.append(Path(path).name)
+        real_fsync_file(path)
+
+    monkeypatch.setattr(artifacts_module, "fsync_file", recording_fsync)
+    store = ArtifactStore(tmp_path / "store")
+
+    manifest = store.write({"b.bin": b"b", "a.bin": b"a"}, kind="model")
+
+    assert fsynced == ["a.bin", "b.bin"]
+    assert store.verify(manifest) is True
