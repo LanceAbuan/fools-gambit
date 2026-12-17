@@ -74,14 +74,16 @@ def _unpack_search_output(output: object) -> tuple[object, float, object | None]
             raise RuntimeError(f"rust search returned incomplete mapping: {sorted(output)}")
         return counts, float(root_value), raw  # type: ignore[arg-type]
     if hasattr(output, "visit_counts") and hasattr(output, "root_value"):
-        counts = getattr(output, "visit_counts")
-        root_value = getattr(output, "root_value")
+        counts = output.visit_counts
+        root_value = output.root_value
         raw = getattr(output, "visit_counts_raw", None)
         if raw is None:
             raw = getattr(output, "raw_visit_counts", None)
         return counts, float(root_value), raw  # type: ignore[arg-type]
     if not isinstance(output, (tuple, list)):
-        raise RuntimeError(f"rust search returned unexpected type {type(output).__name__}")
+        raise RuntimeError(  # noqa: TRY004 - bridge error contract is RuntimeError
+            f"rust search returned unexpected type {type(output).__name__}"
+        )
     parts = list(output)
     if len(parts) == 2:
         return parts[0], float(parts[1]), None  # type: ignore[arg-type]

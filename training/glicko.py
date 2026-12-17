@@ -64,7 +64,9 @@ class GlickoRating:
         for name in ("r", "rd", "sigma"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"GlickoRating {name} must be a finite number, got {value!r}")
+                raise ValueError(  # noqa: TRY004 - validation contract is ValueError
+                    f"GlickoRating {name} must be a finite number, got {value!r}"
+                )
             try:
                 numeric = float(value)
             except (OverflowError, ValueError, TypeError) as exc:

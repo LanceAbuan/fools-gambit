@@ -524,7 +524,7 @@ class SelfPlayGame:
                 if on_move:
                     on_move(list(move_sans))
 
-        except Exception:  # noqa: BLE001 - re-raise: never label a partial game as a draw
+        except Exception:
             log.exception('[GAME] error during self-play; discarding partial game')
             raise
 

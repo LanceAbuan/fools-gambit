@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import pathlib
 import random
 import sys
 
