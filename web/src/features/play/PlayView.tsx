@@ -100,6 +100,7 @@ export function PlayView() {
             backend={controller.backend}
             unavailable={controller.unavailable}
             loading={controller.isLoading}
+            submitting={controller.isSubmitting}
             onColorChange={controller.setColor}
             onOpponentChange={controller.setOpponent}
             onStrengthChange={controller.setStrength}

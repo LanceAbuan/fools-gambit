@@ -19,6 +19,7 @@ export function usePlayController() {
   const live = useLiveGame(mode === 'live', availability.noteError);
   const demo = useDemoGame();
   const sessionOpponent = useSessionStore((state) => state.opponent);
+  const liveStatus = live.status;
 
   const game: GameState | null = mode === 'live' ? live.game : demo.game;
   const playerOrientation = mode === 'live' ? live.orientation : demo.orientation;
@@ -69,13 +70,14 @@ export function usePlayController() {
   const flip = useCallback(() => setFlipped((value) => !value), []);
 
   const startLive = useCallback(async () => {
+    if (liveStatus === 'loading' || liveStatus === 'submitting') return;
     stopDemo();
     setMode('live');
     setFlipped(false);
     // Do not clear the current live session first: a failed replacement
     // leaves the previous game/token intact.
     await newGame({ color, opponent, strength });
-  }, [color, opponent, strength, stopDemo, newGame]);
+  }, [color, opponent, strength, stopDemo, newGame, liveStatus]);
 
   const liveGameId = live.gameId;
   const retryLoad = useCallback(async () => {

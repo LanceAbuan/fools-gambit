@@ -79,7 +79,9 @@ export function regimeNames(snapshot: MetricsSnapshot | null): string[] {
       ...Object.keys(snapshot.elo_by_regime ?? {}),
       ...Object.keys(snapshot.regime_elo ?? {}),
     ]),
-  ].sort();
+  ]
+    .filter((name) => name.trim().length > 0)
+    .sort();
 }
 
 export function regimeBars(snapshot: MetricsSnapshot | null): { label: string; value: number }[] {

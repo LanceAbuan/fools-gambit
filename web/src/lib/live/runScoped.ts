@@ -19,6 +19,10 @@ export interface LiveRunState {
 }
 
 export const LIVE_STALE_MS = 120_000;
+// Bound retained slots so a long-running/streaming session cannot grow the
+// slot map (and every frame's shallow copy / selector sort) without limit.
+export const MAX_LIVE_ACTIVE_SLOTS = 64;
+export const MAX_LIVE_FINISHED_SLOTS = 32;
 
 export function slotUpdatedAtMs(slot: LiveSlot): number | null {
   const value = slot.updatedAt;
@@ -43,16 +47,52 @@ export function liveSlotKey(runId: string, game: number): string {
   return `${runId}:${game}`;
 }
 
+function slotRecency(slot: LiveSlot): number {
+  return slotUpdatedAtMs(slot) ?? 0;
+}
+
+function pruneSlots(slots: Record<string, LiveSlot>): Record<string, LiveSlot> {
+  const entries = Object.values(slots);
+  const active = entries.filter((slot) => slot.endedAt === null);
+  const finished = entries.filter((slot) => slot.endedAt !== null);
+  if (
+    active.length <= MAX_LIVE_ACTIVE_SLOTS &&
+    finished.length <= MAX_LIVE_FINISHED_SLOTS
+  ) {
+    return slots;
+  }
+  const kept = new Set<string>();
+  for (const slot of [...active]
+    .sort((a, b) => slotRecency(b) - slotRecency(a))
+    .slice(0, MAX_LIVE_ACTIVE_SLOTS)) {
+    kept.add(slot.key);
+  }
+  for (const slot of [...finished]
+    .sort((a, b) => slotRecency(b) - slotRecency(a))
+    .slice(0, MAX_LIVE_FINISHED_SLOTS)) {
+    kept.add(slot.key);
+  }
+  const bounded: Record<string, LiveSlot> = {};
+  for (const slot of entries) {
+    if (kept.has(slot.key)) bounded[slot.key] = slot;
+  }
+  return bounded;
+}
+
 /**
  * Run-scoped live-game reduction.
  * - A frame from a new run replaces the whole slot map (old run is stale).
  * - Within a run, the newest ply wins; stale/replayed frames are ignored.
  * - `game_end` from an older run can never finish a newer run's game.
+ * - Active and finished slot sets are bounded (oldest entries evicted first).
+ * - Legacy frames with an empty `run_id` attach to the current run when one
+ *   exists; an initial `game_end` may establish the first run.
  */
 export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRunState {
   if (event.type === 'reset') return { runId: null, slots: {} };
 
-  const runId = event.payload.run_id;
+  const payloadRunId = event.payload.run_id;
+  const runId = payloadRunId || state.runId || '';
   const key = liveSlotKey(runId, event.payload.game);
 
   if (event.type === 'live') {
@@ -75,10 +115,10 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
       endedAt: null,
       updatedAt: event.receivedAt ?? payload.ts,
     };
-    return { runId, slots: { ...base.slots, [key]: slot } };
+    return { runId, slots: pruneSlots({ ...base.slots, [key]: slot }) };
   }
 
-  if (state.runId !== runId) return state;
+  if (state.runId && runId !== state.runId) return state;
   const payload = event.payload;
   const existing = state.slots[key];
   const slot: LiveSlot = {
@@ -93,7 +133,10 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     endedAt: event.receivedAt ?? payload.ts,
     updatedAt: event.receivedAt ?? payload.ts,
   };
-  return { runId, slots: { ...state.slots, [key]: slot } };
+  return {
+    runId: state.runId ?? (runId || null),
+    slots: pruneSlots({ ...state.slots, [key]: slot }),
+  };
 }
 
 export function selectLiveSlots(state: LiveRunState): LiveSlot[] {

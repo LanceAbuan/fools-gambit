@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   initialLiveRunState,
   liveRunReducer,
+  MAX_LIVE_ACTIVE_SLOTS,
+  MAX_LIVE_FINISHED_SLOTS,
   selectActiveSlots,
   selectLiveSlots,
   type LiveRunState,
@@ -90,6 +92,58 @@ describe('run-scoped live reduction', () => {
     });
     expect(late).toBe(ended);
     expect(late.slots['run-a:3']?.endedAt).not.toBeNull();
+  });
+
+  it('adopts an initial game_end run and attaches legacy empty-run frames to the current run', () => {
+    const adopted = liveRunReducer(initialLiveRunState, {
+      type: 'game_end',
+      payload: { run_id: 'run-a', game: 4, result: '1-0', plies: 12, ts: 5 },
+    });
+    expect(adopted.runId).toBe('run-a');
+    expect(adopted.slots['run-a:4']?.result).toBe('1-0');
+
+    const current = liveRunReducer(initialLiveRunState, {
+      type: 'game_end',
+      payload: { run_id: '', game: 1, result: '1/2-1/2', plies: 10, ts: 5 },
+    });
+    expect(current.slots[':1']?.result).toBe('1/2-1/2');
+
+    const first = live('run-a', 2, 1, 'fen');
+    const ended = liveRunReducer(first, {
+      type: 'game_end',
+      payload: { run_id: '', game: 2, result: '0-1', plies: 3, ts: 9 },
+    });
+    expect(ended.runId).toBe('run-a');
+    expect(ended.slots['run-a:2']?.result).toBe('0-1');
+  });
+
+  it('bounds retained active and finished slots', () => {
+    let state: LiveRunState = initialLiveRunState;
+    for (let game = 0; game < MAX_LIVE_ACTIVE_SLOTS + 5; game += 1) {
+      state = liveRunReducer(state, {
+        type: 'live',
+        payload: { run_id: 'run-a', game, ply: 1, fen: `fen-${game}`, move: 'e2e4', ts: game + 1 },
+      });
+    }
+    expect(Object.keys(state.slots)).toHaveLength(MAX_LIVE_ACTIVE_SLOTS);
+    expect(state.slots['run-a:0']).toBeUndefined();
+    expect(state.slots[`run-a:${MAX_LIVE_ACTIVE_SLOTS + 4}`]).toBeDefined();
+
+    for (let index = 0; index < MAX_LIVE_FINISHED_SLOTS + 4; index += 1) {
+      state = liveRunReducer(state, {
+        type: 'game_end',
+        payload: {
+          run_id: 'run-a',
+          game: 1000 + index,
+          result: '1-0',
+          plies: 10,
+          ts: 100 + index,
+        },
+      });
+    }
+    const finished = Object.values(state.slots).filter((slot) => slot.endedAt !== null);
+    expect(finished).toHaveLength(MAX_LIVE_FINISHED_SLOTS);
+    expect(state.slots['run-a:1000']).toBeUndefined();
   });
 
   it('keeps live slots in stable game-number order', () => {
