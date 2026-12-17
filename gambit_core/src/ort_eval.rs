@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn versioned_dylib_lookup_prefers_highest_numeric_version() {
-        let mut names = vec![
+        let mut names = [
             "libonnxruntime.so.1.3.0",
             "libonnxruntime.so.1.22.0",
             "libonnxruntime.so.1.9.1",
