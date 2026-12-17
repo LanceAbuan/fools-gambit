@@ -85,13 +85,36 @@ def test_malformed_json_rejected_without_traceback(client):
         assert ws.receive_json()["type"] == "lobby"
 
 
+def test_recursion_error_from_json_parser_is_rejected_without_traceback(
+    client, monkeypatch
+):
+    real_loads = ws_mod.json.loads
+
+    def flaky_loads(text, *args, **kwargs):
+        if text == "trigger-recursion":
+            raise RecursionError("maximum recursion depth exceeded while decoding")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(ws_mod.json, "loads", flaky_loads)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text("trigger-recursion")
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["payload"]["message"] == "malformed JSON"
+        ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
+        assert ws.receive_json()["type"] == "lobby"
+
+
 def test_deeply_nested_and_huge_int_json_rejected_without_traceback(client):
     with client.websocket_connect("/ws") as ws:
         for payload in ("[" * 5000 + "]" * 5000, "9" * 5000):
             ws.send_text(payload)
             msg = ws.receive_json()
             assert msg["type"] == "error"
-            assert msg["payload"]["message"] == "malformed JSON"
+            assert msg["payload"]["message"] in (
+                "malformed JSON",
+                "message must be a JSON object",
+            )
         ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
         assert ws.receive_json()["type"] == "lobby"
 
