@@ -372,6 +372,79 @@ class TestLegacySignAndResignFixes:
         assert player._cached_fen is None
         assert restarts == [True]
 
+    def test_legacy_mcts_selection_uses_parent_perspective(self):
+        class ZeroEval:
+            def get_eval(self, tensor):
+                return np.zeros(4096, dtype=np.float32), 0.0
+
+        legacy = MCTS(nn.Linear(1, 1), evaluator=ZeroEval())
+        bad_for_parent = {"move": None, "value": 0.8, "prior": 0.5, "visit_count": 1}
+        good_for_parent = {"move": None, "value": -0.8, "prior": 0.5, "visit_count": 1}
+        node = {"visit_count": 1, "children": [bad_for_parent, good_for_parent]}
+        assert legacy._select_child(node) is good_for_parent
+
+    def test_self_play_game_resignation_records_no_unplayed_ply(self):
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=6,
+            temperature_plies=0,
+            resign_enabled=True,
+            resign_min_ply=1,
+            resign_threshold=-0.5,
+            resign_consecutive=1,
+        )
+        result = self_play_game(
+            StubEvaluator(value=-1.0), config, rng=np.random.default_rng(3)
+        )
+        assert result.resigned_side == "white"
+        assert result.moves == []
+        assert result.examples == []
+        assert result.ply_count == 0
+        assert result.result == "0-1"
+
+    def test_stockfish_batch_eval_uses_get_top_moves(self):
+        import threading
+
+        from training.stockfish_engine import StockfishPlayer
+
+        player = StockfishPlayer.__new__(StockfishPlayer)
+        player._lock = threading.RLock()
+        player._depth = 10
+        player._cached_fen = None
+        player._cached_board = None
+
+        class FakeEngine:
+            def __init__(self):
+                self.parameter_updates = []
+
+            def set_fen_position(self, fen):
+                pass
+
+            def set_depth(self, depth):
+                pass
+
+            def update_engine_parameters(self, params):
+                self.parameter_updates.append(dict(params))
+
+            def get_top_moves(self, num):
+                return [
+                    {"Move": "e2e4", "Centipawn": 30, "Mate": None},
+                    {"Move": "d2d4", "Centipawn": None, "Mate": 2},
+                ]
+
+            def get_depth(self):
+                return 10
+
+        engine = FakeEngine()
+        player._engine = engine
+        board = chess.Board()
+        evals = player.evaluate_legal_moves_batch(board)
+        assert evals["e2e4"] == pytest.approx(30.0)
+        assert evals["d2d4"] == pytest.approx(20000.0)
+        assert len(evals) == len(list(board.legal_moves))
+        assert evals["a2a3"] == 0
+        assert any(update.get("MultiPV") == 1 for update in engine.parameter_updates)
+
     def test_stop_engine_process_quits_or_kills_stuck_engine(self):
         import time
 

@@ -17,7 +17,7 @@ import os
 import shutil
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 
 import numpy as np
 import torch
@@ -338,7 +338,7 @@ class Trainer:
             'value_loss': self.value_loss,
             'last_game_pgn': self.last_game_pgn[:500],
             'last_game_result': self.last_game_result,
-            'pushed_at': datetime.now(datetime.UTC).isoformat(),
+            'pushed_at': datetime.now(UTC).isoformat(),
             'model_version': 'v1',
         }
         return push_to_hf(checkpoint_path, metadata)

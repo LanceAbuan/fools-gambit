@@ -337,3 +337,31 @@ class TestFinetuneProvider:
         provider = FinetuneProvider()
         provider.close()  # no engine, must not raise
         assert SelfPlayProvider().close() is None
+
+
+def test_sf_data_gumbel_helpers_use_improved_policy_and_chosen_move():
+    from types import SimpleNamespace
+
+    from training.encoder import encode_move, legal_move_map
+    from training.sf_data import _search_basis, _select_search_move
+
+    board = chess.Board()
+    chosen = chess.Move.from_uci("e2e4")
+    improved = np.zeros(4672, dtype=np.float32)
+    improved[encode_move(board, chosen)] = 1.0
+    visits = np.zeros(4672, dtype=np.float32)
+    visits[encode_move(board, chess.Move.from_uci("a2a3"))] = 1.0
+    result = SimpleNamespace(
+        improved_policy=improved,
+        visit_counts=visits,
+        chosen_move=chosen,
+    )
+    assert _search_basis(result) is improved
+    config = SelfPlayConfig(
+        search=SearchConfig(num_simulations=2, root_noise=False),
+        temperature_plies=0,
+    )
+    move = _select_search_move(
+        result, legal_move_map(board), config, 0, np.random.default_rng(1)
+    )
+    assert move == chosen

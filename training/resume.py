@@ -425,6 +425,7 @@ def save_run_state(
     regime: object | None = None,
     buffer_omitted_out: list[bool] | None = None,
     spool_claim_example_counts: Mapping[str, int] | None = None,
+    spool_claim_distances_from_end: Mapping[str, int] | None = None,
     committed_claims_out: list[list[str]] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
@@ -466,7 +467,25 @@ def save_run_state(
     raw_claims = list(spool_claims or ())
     persisted_claim_names: list[str] = []
     if not buffer_omitted and raw_claims:
-        if spool_claim_example_counts is None:
+        if spool_claim_distances_from_end is not None:
+            missing_distances = [
+                claim for claim in raw_claims if claim not in spool_claim_distances_from_end
+            ]
+            if missing_distances:
+                raise ValueError(
+                    "missing buffer distance for spool claim(s): "
+                    + ", ".join(repr(name) for name in missing_distances[:5])
+                )
+            persisted_count = min(len(examples), MAX_PERSISTED_EXAMPLES)
+            for claim in raw_claims:
+                distance = int(spool_claim_distances_from_end[claim])
+                if distance < 0:
+                    raise ValueError(
+                        f"spool claim {claim!r} has negative buffer distance {distance}"
+                    )
+                if distance <= persisted_count:
+                    persisted_claim_names.append(claim)
+        elif spool_claim_example_counts is None:
             persisted_claim_names = raw_claims
         else:
             missing_counts = [

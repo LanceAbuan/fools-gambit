@@ -43,6 +43,7 @@ from training.rust_workers import (
     record_to_buffer_examples,
     record_to_selfplay_result,
     recover_spool_claims,
+    recover_spool_claims_status,
     write_game_record,
     write_model_pointer,
 )
@@ -413,7 +414,42 @@ def test_claim_recovery_preserves_file_when_move_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rw.os, "replace", fail_replace)
     assert rw.recover_spool_claims(tmp_path, committed_names=[]) == (0, 0)
+    assert rw.recover_spool_claims_status(tmp_path, committed_names=[claimed_name]) == (
+        0,
+        0,
+        [claimed_name],
+    )
     assert (tmp_path / "inbox" / "claimed" / claimed_name).is_file()
+
+
+def test_fresh_rust_backend_publishes_initial_model_before_collect(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from training import pipeline
+
+    profile = replace(
+        pipeline.SMOKE_PROFILE,
+        selfplay_backend="rust_workers",
+        iterations=1,
+        spool_timeout_s=0.1,
+    )
+    seen: dict[str, bool] = {}
+
+    def stop_after_check(spool_dir, want, **kwargs):
+        pointer = tmp_path / "runs" / "scratch" / "rust-init" / "onnx" / "latest.json"
+        seen["pointer_exists"] = pointer.is_file()
+        raise RuntimeError("stop-after-initial-export")
+
+    monkeypatch.setattr(pipeline, "collect_from_spool", stop_after_check)
+    with pytest.raises(RuntimeError, match="stop-after-initial-export"):
+        pipeline.run_training(
+            profile,
+            run_id="rust-init",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            replay_backend="legacy",
+        )
+    assert seen["pointer_exists"] is True
 
 
 def test_collect_timeout_returns_shortfall(tmp_path):
