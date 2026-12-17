@@ -227,9 +227,9 @@ describe('play store round-6 recovery', () => {
     expect(getGameState).toHaveBeenCalledTimes(2);
   });
 
-  it('a WS error during loading does not discard the authoritative GET', async () => {
+  it('a WS error during loading does not discard the authoritative GET or flip status', async () => {
     let resolveGet: (state: typeof game) => void = () => undefined;
-    const { store } = makeStore(
+    const { getGameState, store } = makeStore(
       async () => ({
         game_id: 'g1',
         fen: game.fen,
@@ -241,12 +241,103 @@ describe('play store round-6 recovery', () => {
           resolveGet = resolve;
         }),
     );
+    sessionStore.getState().setSession({
+      gameId: 'g1',
+      playToken: 'tok',
+      orientation: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
     const pending = store.getState().loadGame('g1');
     store.getState().reportError('subscription rejected');
-    expect(store.getState().status).toBe('error');
+    expect(store.getState().status).toBe('loading');
+    expect(store.getState().error).toBe('subscription rejected');
+    await expect(store.getState().autoRetryLoad('g1')).resolves.toBeNull();
+    expect(getGameState).toHaveBeenCalledTimes(1);
     resolveGet(game);
     await expect(pending).resolves.toEqual(game);
     expect(store.getState().game).toEqual(game);
+    expect(store.getState().status).toBe('playing');
+    expect(store.getState().error).toBeNull();
+  });
+
+  it('does not consume the automatic retry while the first load is still pending', async () => {
+    let rejectFirst: (error: Error) => void = () => undefined;
+    const getGameState = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof game>((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(game);
+    const newGame = vi.fn(async () => ({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white' as const,
+      play_token: 'tok',
+    }));
+    const store = createPlayStore({ newGame, getGameState } as unknown as ApiClient).store;
+    sessionStore.getState().setSession({
+      gameId: 'g1',
+      playToken: 'tok',
+      orientation: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    const pending = store.getState().loadGame('g1');
+    store.getState().reportError('subscription rejected');
+    expect(store.getState().status).toBe('loading');
+    await expect(store.getState().autoRetryLoad('g1')).resolves.toBeNull();
+    expect(getGameState).toHaveBeenCalledTimes(1);
+    rejectFirst(new Error('state unavailable'));
+    await expect(pending).resolves.toBeNull();
+    expect(store.getState().status).toBe('error');
+    await expect(store.getState().autoRetryLoad('g1')).resolves.toEqual(game);
+    expect(getGameState).toHaveBeenCalledTimes(2);
+    expect(store.getState().status).toBe('playing');
+  });
+
+  it('a WS error during an in-flight newGame keeps loading and blocks duplicate POSTs', async () => {
+    let resolveCreate: (created: {
+      game_id: string;
+      fen: string;
+      orientation: 'white';
+      play_token: string;
+    }) => void = () => undefined;
+    const newGame = vi.fn(
+      () =>
+        new Promise<{
+          game_id: string;
+          fen: string;
+          orientation: 'white';
+          play_token: string;
+        }>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    const getGameState = vi.fn(async () => game);
+    const store = createPlayStore({ newGame, getGameState } as unknown as ApiClient).store;
+    const pending = store.getState().newGame({
+      color: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    expect(store.getState().status).toBe('loading');
+    store.getState().reportError('subscription rejected');
+    expect(store.getState().status).toBe('loading');
+    await expect(
+      store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' }),
+    ).resolves.toBeNull();
+    expect(newGame).toHaveBeenCalledTimes(1);
+    resolveCreate({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white',
+      play_token: 'tok',
+    });
+    await expect(pending).resolves.toEqual(game);
     expect(store.getState().status).toBe('playing');
     expect(store.getState().error).toBeNull();
   });

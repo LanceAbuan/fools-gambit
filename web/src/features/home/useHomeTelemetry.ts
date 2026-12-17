@@ -52,7 +52,9 @@ export function useHomeTelemetry(): HomeTelemetry {
     return count;
   });
   const activeLiveGames = socketState === 'open' ? liveActiveCount : 0;
-  const runId = useWatchStore((state) => state.live.runId);
+  const runId = useWatchStore((state) =>
+    state.live.runId && state.live.runId.trim().length > 0 ? state.live.runId : null,
+  );
   const latestLogMessage = useWatchStore(
     (state) => state.logs[state.logs.length - 1]?.message ?? null,
   );

@@ -106,7 +106,10 @@ export function useWatchFeed() {
     activeTotal: connection === 'open' ? freshActive.length : 0,
     staleHidden: Math.max(0, staleHidden),
     finishes: connection === 'open' ? finishes : [],
-    runId: connection === 'open' ? live.runId : null,
+    runId:
+      connection === 'open' && live.runId && live.runId.trim().length > 0
+        ? live.runId
+        : null,
     metrics,
     journal,
     lastLiveAt,

@@ -33,7 +33,7 @@ export function EloPanel({ snapshot }: { snapshot: MetricsSnapshot | null }) {
         valueFormatter={(value) => Math.round(value).toString()}
         emptyMessage="No checkpoint Elo observations"
       />
-      <p className="feature-note mono">Source · {chart.source}{regime ? ` · regime ${regime}` : ''}</p>
+      <p className="feature-note mono">Source · {chart.source}{chart.regime ? ` · regime ${chart.regime}` : ''}</p>
       <BarChart
         points={bars}
         title="Best recorded checkpoint Elo by regime"

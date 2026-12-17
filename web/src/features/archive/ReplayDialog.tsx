@@ -16,6 +16,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState<string | null>(null);
   const [ply, setPly] = useState(0);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     setPly(0);
@@ -38,7 +39,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
     return () => {
       active = false;
     };
-  }, [gameId]);
+  }, [gameId, attempt]);
 
   const moves = useMemo(() => replay?.moves ?? [], [replay]);
   const maxPly = moves.length;
@@ -102,7 +103,16 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
           description="Step through the recorded training game. Arrow keys also work."
         >
           {status === 'loading' ? <p className="feature-note" role="status">Loading replay…</p> : null}
-          {status === 'error' ? <div className="feature-error" role="alert">{error}</div> : null}
+          {status === 'error' ? (
+            <>
+              <div className="feature-error" role="alert">{error}</div>
+              <div className="cluster">
+                <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>
+                  Retry
+                </Button>
+              </div>
+            </>
+          ) : null}
           {status === 'ready' && replay && currentFen ? (
             <div className="archive-replay">
               <div className="archive-replay__board">

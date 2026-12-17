@@ -14,6 +14,7 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!open) {
@@ -43,7 +44,7 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
     return () => {
       active = false;
     };
-  }, [open, loadPgn]);
+  }, [open, loadPgn, attempt]);
 
   const copy = async () => {
     try {
@@ -70,7 +71,16 @@ export function PgnDialog({ open, onOpenChange, loadPgn, fileStem }: PgnDialogPr
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent title="Export PGN" description="Portable game notation for this board.">
         {status === 'loading' ? <p className="muted">Loading notation…</p> : null}
-        {status === 'error' ? <p className="play-error">{error}</p> : null}
+        {status === 'error' ? (
+          <>
+            <p className="play-error" role="alert">{error}</p>
+            <div className="cluster">
+              <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>
+                Retry
+              </Button>
+            </div>
+          </>
+        ) : null}
         {status === 'ready' ? (
           <>
             <textarea

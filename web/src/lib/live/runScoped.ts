@@ -24,10 +24,39 @@ export const LIVE_STALE_MS = 120_000;
 export const MAX_LIVE_ACTIVE_SLOTS = 64;
 export const MAX_LIVE_FINISHED_SLOTS = 32;
 
-export function slotUpdatedAtMs(slot: LiveSlot): number | null {
-  const value = slot.updatedAt;
+function timestampMs(value: number): number | null {
   if (!Number.isFinite(value) || value <= 0) return null;
   return value < 1_000_000_000_000 ? value * 1000 : value;
+}
+
+export function slotUpdatedAtMs(slot: LiveSlot): number | null {
+  return timestampMs(slot.updatedAt);
+}
+
+// Legacy journal lines emit an empty run_id. Normalize those to null in state
+// while keeping the empty-string slot key for backward-compatible legacy slots.
+function normalizeRunId(runId: string | null | undefined): string | null {
+  return typeof runId === 'string' && runId.trim().length > 0 ? runId : null;
+}
+
+const TIMESTAMP_RUN_ID = /^\d{8}-\d{6}$/;
+
+function isIncomingRunNewer(
+  currentRunId: string,
+  incomingRunId: string,
+  state: LiveRunState,
+  eventTimeValue: number,
+): boolean {
+  if (TIMESTAMP_RUN_ID.test(currentRunId) && TIMESTAMP_RUN_ID.test(incomingRunId)) {
+    return incomingRunId > currentRunId;
+  }
+  const eventTime = timestampMs(eventTimeValue);
+  let latest = 0;
+  for (const slot of Object.values(state.slots)) {
+    const updatedAt = slotUpdatedAtMs(slot);
+    if (updatedAt !== null && updatedAt > latest) latest = updatedAt;
+  }
+  return eventTime !== null && eventTime > latest;
 }
 
 export function isFreshActiveSlot(slot: LiveSlot, now = Date.now()): boolean {
@@ -83,21 +112,24 @@ function pruneSlots(slots: Record<string, LiveSlot>): Record<string, LiveSlot> {
  * Run-scoped live-game reduction.
  * - A frame from a new run replaces the whole slot map (old run is stale).
  * - Within a run, the newest ply wins; stale/replayed frames are ignored.
- * - `game_end` from an older run can never finish a newer run's game.
+ * - A `game_end` from an older run is dropped; a newer run's `game_end` can
+ *   establish/switch the run before that run's first live frame arrives.
  * - Active and finished slot sets are bounded (oldest entries evicted first).
- * - Legacy frames with an empty `run_id` attach to the current run when one
- *   exists; an initial `game_end` may establish the first run.
+ * - Empty legacy `run_id` values normalize to no run (state.runId null, empty
+ *   slot-key prefix) and attach to the current run when one exists.
  */
 export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRunState {
   if (event.type === 'reset') return { runId: null, slots: {} };
 
-  const payloadRunId = event.payload.run_id;
-  const runId = payloadRunId || state.runId || '';
+  const payloadRunId = normalizeRunId(event.payload.run_id);
+  const currentRunId = normalizeRunId(state.runId);
+  const runId = payloadRunId ?? currentRunId ?? '';
   const key = liveSlotKey(runId, event.payload.game);
 
   if (event.type === 'live') {
     const payload = event.payload;
-    const base = state.runId === runId ? state : { runId, slots: {} };
+    const base =
+      (currentRunId ?? '') === runId ? state : { runId: payloadRunId, slots: {} };
     const existing = base.slots[key];
     if (existing && existing.ply > payload.ply) return state;
     if (existing && existing.endedAt !== null) {
@@ -115,12 +147,34 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
       endedAt: null,
       updatedAt: event.receivedAt ?? payload.ts,
     };
-    return { runId, slots: pruneSlots({ ...base.slots, [key]: slot }) };
+    return {
+      runId: runId || null,
+      slots: pruneSlots({ ...base.slots, [key]: slot }),
+    };
   }
 
-  if (state.runId && runId !== state.runId) return state;
   const payload = event.payload;
-  const existing = state.slots[key];
+  const switchingRun =
+    payloadRunId !== null &&
+    (currentRunId === null || payloadRunId !== currentRunId);
+  if (
+    switchingRun &&
+    currentRunId !== null &&
+    payloadRunId !== null &&
+    !isIncomingRunNewer(
+      currentRunId,
+      payloadRunId,
+      state,
+      event.receivedAt ?? payload.ts,
+    )
+  ) {
+    return state;
+  }
+  const base =
+    switchingRun || (currentRunId ?? '') !== runId
+      ? { runId: payloadRunId, slots: {} }
+      : state;
+  const existing = base.slots[key];
   const slot: LiveSlot = {
     key,
     runId,
@@ -134,8 +188,8 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     updatedAt: event.receivedAt ?? payload.ts,
   };
   return {
-    runId: state.runId ?? (runId || null),
-    slots: pruneSlots({ ...state.slots, [key]: slot }),
+    runId: runId || null,
+    slots: pruneSlots({ ...base.slots, [key]: slot }),
   };
 }
 
