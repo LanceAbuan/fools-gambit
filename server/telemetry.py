@@ -57,6 +57,9 @@ JOURNAL_INTERVAL_SECONDS = 2.0
 # subscriber churn used to fan out repeated full snapshots on the shared
 # default executor used by gameplay persistence).
 METRICS_CACHE_TTL_SECONDS = 1.0
+# Cap one flush at 64 bounded chunks (64 MiB / 256k lines) so a pathological
+# journal cannot pin the train-feed lock forever; normal appends are 1 chunk.
+MAX_DELTA_CHUNKS_PER_FLUSH = 64
 
 _train_executor: ThreadPoolExecutor | None = None
 _train_executor_lock = threading.Lock()
@@ -179,19 +182,31 @@ async def _loop(interval: float) -> None:
 
 
 async def flush_journal(interval: float | None = None) -> None:
-    """Advance the shared cursor once and fan out any resulting frames.
+    """Drain the shared journal tail and fan out any resulting frames.
 
     Called by the tail loop and, under ``train_feed_lock()``, by the train
-    subscribe path. The read/classification runs off-loop in bounded chunks;
-    cursor ownership stays on the event loop. The cursor advances even with no
+    subscribe path. Each read/classification step is bounded and runs
+    off-loop, then the flush continues from the returned cursor until caught
+    up (or ``MAX_DELTA_CHUNKS_PER_FLUSH``). Cursor ownership stays on the
+    event loop and is committed only after the loop, so cancellation mid-drain
+    re-reads instead of losing lines. The cursor advances even with no
     subscribers: idle lines are deliberately discarded (the subscribe-time
     backlog is the history surface), so a later subscriber never needs to seek
     the shared cursor out from under existing clients.
     """
     cursor, identity = journal.snapshot_cursor()
-    next_cursor, events, next_identity = await _run_train_io(
-        journal.read_delta, config.TRAIN_LOG_PATH, cursor, identity
-    )
+    next_cursor, next_identity = cursor, identity
+    events: list[tuple[str, dict[str, Any]]] = []
+    for _ in range(MAX_DELTA_CHUNKS_PER_FLUSH):
+        chunk_cursor, chunk_events, chunk_identity = await _run_train_io(
+            journal.read_delta, config.TRAIN_LOG_PATH, next_cursor, next_identity
+        )
+        if chunk_identity is not None:
+            next_identity = chunk_identity
+        if chunk_cursor == next_cursor:
+            break
+        next_cursor = chunk_cursor
+        events.extend(chunk_events)
     journal.advance_cursor(next_cursor, next_identity)
     if not events or hub.subscriber_count("train") == 0:
         return
