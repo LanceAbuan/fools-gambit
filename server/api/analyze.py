@@ -156,10 +156,10 @@ async def _run_admitted_analysis(
         raise
 
     def _release_later(done: asyncio.Future[Any]) -> None:
-        try:
+        # Retrieve the exception so asyncio does not warn "never retrieved";
+        # exception() only raises CancelledError when the future is cancelled.
+        if not done.cancelled():
             done.exception()
-        except BaseException:
-            pass
         _release_once()
 
     try:

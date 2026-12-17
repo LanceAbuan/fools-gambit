@@ -687,8 +687,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     if cleanup_task.done():
                         break
                     pending_cancel = exc
-                except Exception:
-                    break
             if cleanup_task.done():
                 with suppress(BaseException):
                     cleanup_task.result()
