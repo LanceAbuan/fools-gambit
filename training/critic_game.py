@@ -113,7 +113,7 @@ class CriticGame:
         return {
             'examples': examples,
             'moves': move_sans,
-            'pgn': self._build_pgn(move_sans),
+            'pgn': self._build_pgn(move_sans, result),
             'result': result,
         }
 
@@ -164,9 +164,11 @@ class CriticGame:
             return '1/2-1/2'
         return '1/2-1/2'
 
-    def _build_pgn(self, move_sans):
+    def _build_pgn(self, move_sans, result=None):
         import chess.pgn
         game = chess.pgn.Game()
+        if result is not None:
+            game.headers["Result"] = result
         board = chess.Board()
         current = game
         for san in move_sans:

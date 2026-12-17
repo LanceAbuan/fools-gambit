@@ -1,6 +1,6 @@
 {
   "tau1_sims8_plies6_seed3": {
-    "digest": "a9ddca8086fd65d5c8f1bc4344237d4abc160ee6a61c9cd95391d0c28bf7a605",
+    "digest": "0e2ddf180d9bfd1f595d62c0189ddce2ad8c0f081182d94d5a3c334f98996c20",
     "plies": 6,
     "examples": 6,
     "result": "1/2-1/2",
@@ -14,7 +14,7 @@
     ]
   },
   "argmax_sims4_plies5_seed11": {
-    "digest": "e28f094bc0500665db57d1e11b85c1760f0dae3333d804f5babdb49832c9e345",
+    "digest": "0a0540a6079199d48982145f71c6a2f85da6d18829f9dc3017f117bcb32f3961",
     "plies": 5,
     "examples": 5,
     "result": "1/2-1/2",
@@ -27,7 +27,7 @@
     ]
   },
   "mixed_sims16_plies8_seed5": {
-    "digest": "21734e667f96693beea746809de279944665388f01892450931081d433989a3e",
+    "digest": "d572078801fd6e56a699d89fbbe1b507d86be5b0ad38803a184d990dee367ce4",
     "plies": 8,
     "examples": 8,
     "result": "1/2-1/2",

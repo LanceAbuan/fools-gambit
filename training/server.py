@@ -144,6 +144,11 @@ _side_game_running = [False] * NUM_GAMES
 _side_game_threads = [None] * NUM_GAMES
 _side_game_event_queue = None  # threading.Queue, created in start_side_games
 _side_game_event_consumer_thread = None
+_side_game_evaluator = None
+_side_game_stop_event = None
+_side_game_consumer_stop = None
+_side_game_lifecycle_lock = threading.Lock()
+_side_games_lock = threading.Lock()
 _side_games_completed = 0  # incremented when a side game finishes
 _side_at_last_train = 0  # snapshot of _side_games_completed at last training batch
 
@@ -340,7 +345,7 @@ def _eager_init():
         import traceback
         traceback.print_exc()
 
-def _side_game_worker(gid, model, num_mcts_simulations, shared_evaluator, event_queue, buffer):
+def _side_game_worker(gid, model, num_mcts_simulations, shared_evaluator, event_queue, buffer, stop_event):
     """Entry point for a side-game thread.
 
     Runs in a daemon thread with its own MCTS tree, sharing a single
@@ -372,7 +377,7 @@ def _side_game_worker(gid, model, num_mcts_simulations, shared_evaluator, event_
         evaluator=shared_evaluator,
     )
 
-    while _side_game_running[gid]:
+    while not stop_event.is_set():
         try:
             board = chess.Board()
             log.info(f'[SIDE-GAME {gid}] New game started')
@@ -412,22 +417,26 @@ def _side_game_worker(gid, model, num_mcts_simulations, shared_evaluator, event_
                 "status": "finished",
                 "timestamp": time.time(),
             })
-            _side_games_completed += 1
+            with _side_games_lock:
+                _side_games_completed += 1
             log.info(f'[SIDE-GAME {gid}] Game finished: {game_data["result"]}')
-            time.sleep(1)
+            stop_event.wait(1.0)
 
         except Exception as e:
             log.error(f'[SIDE-GAME {gid}] Thread error: {e}')
             import traceback
             traceback.print_exc()
-            time.sleep(5)
+            stop_event.wait(5.0)
 
 
-def _side_game_event_consumer():
+def _side_game_event_consumer(event_queue, stop_event):
     """Background thread that reads side-game events and feeds the SSE queue."""
-    while True:
+    while not stop_event.is_set():
         try:
-            event = _side_game_event_queue.get(timeout=1.0)
+            try:
+                event = event_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
             etype = event.get("type")
             gid = event["game_id"]
 
@@ -483,48 +492,123 @@ def _side_game_event_consumer():
                     log.warning('[SSE] Queue full, dropping finished event')
 
         except Exception:
-            time.sleep(0.1)
+            stop_event.wait(0.1)
+
+
+def _shutdown_side_games(join_timeout: float = 5.0) -> bool:
+    """Stop the current side-game generation and wait for its threads.
+
+    Returns True only when every worker/consumer exited and the shared
+    evaluator/queue were torn down. On timeout the globals stay intact so a
+    new generation cannot rebind state while old threads are still alive.
+    """
+    global _side_game_event_queue, _side_game_event_consumer_thread
+    global _side_game_threads, _side_game_running, _side_game_evaluator
+    global _side_game_stop_event, _side_game_consumer_stop
+
+    stop_event = _side_game_stop_event
+    if stop_event is not None:
+        stop_event.set()
+    for gid in range(1, NUM_GAMES):
+        _side_game_running[gid] = False
+        t = _side_game_threads[gid]
+        if t is not None and t.is_alive():
+            t.join(timeout=join_timeout)
+    alive_workers = [
+        gid
+        for gid in range(1, NUM_GAMES)
+        if _side_game_threads[gid] is not None and _side_game_threads[gid].is_alive()
+    ]
+    consumer_stop = _side_game_consumer_stop
+    if consumer_stop is not None:
+        consumer_stop.set()
+    consumer = _side_game_event_consumer_thread
+    if consumer is not None and consumer.is_alive():
+        consumer.join(timeout=join_timeout)
+    consumer_alive = consumer is not None and consumer.is_alive()
+    if alive_workers or consumer_alive:
+        log.error(
+            '[SIDE-GAME] shutdown timed out (workers=%s consumer_alive=%s); '
+            'refusing to rebind side-game state',
+            alive_workers,
+            consumer_alive,
+        )
+        return False
+    evaluator = _side_game_evaluator
+    if evaluator is not None:
+        try:
+            evaluator.close()
+        except Exception:
+            log.debug('[SIDE-GAME] evaluator close failed', exc_info=True)
+    _side_game_evaluator = None
+    _side_game_event_queue = None
+    _side_game_event_consumer_thread = None
+    _side_game_consumer_stop = None
+    _side_game_stop_event = None
+    for gid in range(1, NUM_GAMES):
+        _side_game_threads[gid] = None
+    return True
 
 
 def start_side_games(trainer):
-    """Start all side game workers (indices 1-9).
-
-    Creates one shared model and one shared BatchEvaluator on GPU.  Each
-    side game runs in its own daemon thread with its own MCTS tree, but
-    all games share the same BatchEvaluator — enabling batched GPU
-    inference across all games simultaneously.
-    """
+    """Start all side game workers (indices 1-9), one generation at a time."""
     from .selfplay import BatchEvaluator
 
-    global _side_game_event_queue, _side_game_event_consumer_thread, _side_game_running, _side_game_threads
+    global _side_game_event_queue, _side_game_event_consumer_thread
+    global _side_game_running, _side_game_threads, _side_game_evaluator
+    global _side_game_stop_event, _side_game_consumer_stop
 
-    # Shared event queue for all side games → SSE
-    _side_game_event_queue = queue.Queue()
-    _side_game_event_consumer_thread = threading.Thread(
-        target=_side_game_event_consumer, daemon=True
-    )
-    _side_game_event_consumer_thread.start()
-
-    # One model on GPU, one shared BatchEvaluator for all side games
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = trainer.model  # already on GPU from Trainer init
-    shared_evaluator = BatchEvaluator(model, batch_size=512, max_wait_time=0.010)
-
-    num_sims = 350  # per side game
-
-    for gid in range(1, NUM_GAMES):
-        if _side_game_threads[gid] and _side_game_threads[gid].is_alive():
-            continue
-
-        _side_game_running[gid] = True
-        t = threading.Thread(
-            target=_side_game_worker,
-            args=(gid, model, num_sims, shared_evaluator, _side_game_event_queue, trainer.buffer),
+    with _side_game_lifecycle_lock:
+        if not _shutdown_side_games():
+            log.error('[SIDE-GAME] previous generation still alive; not starting')
+            return False
+        stop_event = threading.Event()
+        consumer_stop = threading.Event()
+        event_queue = queue.Queue()
+        consumer = threading.Thread(
+            target=_side_game_event_consumer,
+            args=(event_queue, consumer_stop),
             daemon=True,
+            name="side-game-events",
         )
-        t.start()
-        _side_game_threads[gid] = t
-        log.info(f'[SIDE-GAME] Started thread {gid} (sims={num_sims})')
+        consumer.start()
+
+        # One model on GPU, one shared BatchEvaluator for all side games
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        model = trainer.model  # already on GPU from Trainer init
+        shared_evaluator = BatchEvaluator(model, batch_size=512, max_wait_time=0.010)
+
+        _side_game_stop_event = stop_event
+        _side_game_consumer_stop = consumer_stop
+        _side_game_event_queue = event_queue
+        _side_game_event_consumer_thread = consumer
+        _side_game_evaluator = shared_evaluator
+
+        num_sims = 350  # per side game
+
+        for gid in range(1, NUM_GAMES):
+            if _side_game_threads[gid] and _side_game_threads[gid].is_alive():
+                continue
+
+            _side_game_running[gid] = True
+            t = threading.Thread(
+                target=_side_game_worker,
+                args=(
+                    gid,
+                    model,
+                    num_sims,
+                    shared_evaluator,
+                    event_queue,
+                    trainer.buffer,
+                    stop_event,
+                ),
+                daemon=True,
+                name=f"side-game-{gid}",
+            )
+            t.start()
+            _side_game_threads[gid] = t
+            log.info(f'[SIDE-GAME] Started thread {gid} (sims={num_sims})')
+    return True
 
 @training_bp.route('/api/train/status')
 def train_status():
@@ -543,7 +627,8 @@ def train_status():
         })
 
     status['side_games'] = side_games_status
-    status['side_games_completed'] = _side_games_completed
+    with _side_games_lock:
+        status['side_games_completed'] = _side_games_completed
     status['cycle'] = {
         'games_this_cycle': _games_this_cycle,
         'games_per_cycle': _games_per_cycle,
@@ -584,19 +669,33 @@ def train_status():
 def train_start():
     """Start the training loop in a background thread."""
     global training_thread
-    t = get_trainer()
-
     global _games_per_cycle, _steps_per_cycle
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON body must be an object"}), 400
     games_per_cycle = data.get('games_per_cycle', 10)
     steps_per_cycle = data.get('steps_per_cycle', 20)
-    _games_per_cycle = games_per_cycle
-    _steps_per_cycle = steps_per_cycle
     mcts_sims = data.get('mcts_simulations', 400)
     use_stockfish = data.get('use_stockfish', True)
 
+    for name, value in (
+        ('games_per_cycle', games_per_cycle),
+        ('steps_per_cycle', steps_per_cycle),
+        ('mcts_simulations', mcts_sims),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return jsonify({"error": f"{name} must be a positive integer"}), 400
+
     if training_thread and training_thread.is_alive():
         return jsonify({"status": "already running"})
+
+    t = get_trainer()
+    # Inputs are validated before mutating globals or starting a thread: a bad
+    # value must never leave trainer.running stuck True.
+    _games_per_cycle = games_per_cycle
+    _steps_per_cycle = steps_per_cycle
 
     # Reconfigure MCTS simulations if the selfplay engine supports it
     try:
@@ -604,15 +703,16 @@ def train_start():
     except AttributeError:
         pass
 
+    # Train a few steps after each batch of 10 total games (1 main + 9 side)
+    steps_per_batch = max(1, steps_per_cycle // games_per_cycle)
+
     def _training_loop():
         global training_thread, _games_this_cycle, _steps_this_cycle, _games_per_cycle, _steps_per_cycle
         global _side_at_last_train
         global _throughput_games, _throughput_positions, _throughput_train_steps
-        t.running = True
-        _throughput_start_time = time.time()
-        # Train a few steps after each batch of 10 total games (1 main + 9 side)
-        steps_per_batch = max(1, steps_per_cycle // games_per_cycle)
         try:
+            t.running = True
+            _throughput_start_time = time.time()
             while t.running:
                 t.status = "critic" if use_stockfish else "self-play"
 
@@ -746,10 +846,14 @@ def train_start():
                     log.warning('[SSE] Queue full, dropping training events')
 
                 # ── Train only when 10 total games have completed ──
-                total_games = t.games_played + _side_games_completed
-                if total_games >= _side_at_last_train + 10:
+                with _side_games_lock:
+                    side_completed = _side_games_completed
+                    side_at_last_train = _side_at_last_train
+                total_games = t.games_played + side_completed
+                if total_games >= side_at_last_train + 10:
                     _games_this_cycle += 1
-                    _side_at_last_train += 10
+                    with _side_games_lock:
+                        _side_at_last_train += 10
 
                     for _ in range(steps_per_batch):
                         if not t.running:
@@ -845,10 +949,18 @@ def train_stream():
 @training_bp.route('/api/train/evaluate', methods=['POST'])
 def train_evaluate():
     """Quick Stockfish evaluation for the current position (used by frontend)."""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON body must be an object"}), 400
     fen = data.get('fen', chess.STARTING_FEN)
-
-    board = chess.Board(fen)
+    if not isinstance(fen, str):
+        return jsonify({"error": "Invalid FEN"}), 400
+    try:
+        board = chess.Board(fen)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid FEN"}), 400
     if not board.is_valid():
         return jsonify({"error": "Invalid FEN"}), 400
 
@@ -865,10 +977,18 @@ def train_evaluate():
 @training_bp.route('/api/train/analyze', methods=['POST'])
 def train_analyze():
     """Full Stockfish analysis — served from cache or shared Stockfish (NO temp instance)."""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON body must be an object"}), 400
     fen = data.get('fen', chess.STARTING_FEN)
-
-    board = chess.Board(fen)
+    if not isinstance(fen, str):
+        return jsonify({"error": "Invalid FEN"}), 400
+    try:
+        board = chess.Board(fen)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid FEN"}), 400
     if not board.is_valid():
         return jsonify({"error": "Invalid FEN"}), 400
 
@@ -976,26 +1096,18 @@ def train_reset():
         training_thread = None
     log.info('[RESET] Training loop stopped')
 
-    # 2. Stop side game threads
-    for gid in range(1, NUM_GAMES):
-        _side_game_running[gid] = False
-    for gid in range(1, NUM_GAMES):
-        t = _side_game_threads[gid]
-        if t is not None and t.is_alive():
-            t.join(timeout=5)
-        _side_game_threads[gid] = None
-    _side_game_running = [False] * NUM_GAMES
-    _side_games_completed = 0
-    _side_at_last_train = 0
+    # 2. Stop side game threads (explicit shutdown + evaluator close; do not
+    # rebind globals while old threads are still alive).
+    with _side_game_lifecycle_lock:
+        stopped = _shutdown_side_games()
+    if not stopped:
+        return jsonify({"error": "side games did not stop; reset aborted"}), 500
+    with _side_games_lock:
+        _side_games_completed = 0
+        _side_at_last_train = 0
     log.info('[RESET] Side game threads stopped')
 
-    # 3. Drain side game event queue
-    if _side_game_event_queue is not None:
-        while not _side_game_event_queue.empty():
-            try:
-                _side_game_event_queue.get_nowait()
-            except queue.Empty:
-                break
+    # 3. Side-game queue was detached by _shutdown_side_games.
 
     # 4. Delete all checkpoint files
     import glob

@@ -138,10 +138,19 @@ class EngineReplayBackend:
         return states, policies, values, masks
 
     def _sample(self, batch_size: int):
-        indices = self._sample_indices(batch_size)
-        if indices is None:
-            return None
+        if (
+            not isinstance(batch_size, int)
+            or isinstance(batch_size, bool)
+            or batch_size < 0
+        ):
+            raise ValueError("batch_size must be a non-negative integer")
+        # Index selection and item snapshot happen under ONE lock so a
+        # concurrent add/eviction/clear cannot shift indices between the two.
         with self._lock:
+            if len(self._items) == 0 or batch_size == 0:
+                return None
+            count = min(batch_size, len(self._items))
+            indices = tuple(self._rng.sample(range(len(self._items)), count))
             batch = [self._items[index] for index in indices]
         return self._stack(batch), indices
 

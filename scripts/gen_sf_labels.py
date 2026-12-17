@@ -137,10 +137,12 @@ def build_record(
     sans: list[str] = []
     fens: list[str] = []
 
-    while not board.is_game_over() and len(ucis) < max_plies:
+    engine_failed = False
+    while not board.is_game_over(claim_draw=True) and len(ucis) < max_plies:
         active = black_engine if (black_engine is not None and not board.turn) else engine
         move = _coerce_move(board, active.get_move(board))
         if move is None:
+            engine_failed = True
             break
         eval_norm_raw = active.get_evaluation_normalized(board)
         eval_norm = 0.0 if eval_norm_raw is None else float(eval_norm_raw)
@@ -184,7 +186,18 @@ def build_record(
     if not records:
         raise ValueError("no teachable plies (strong_side never moved)")
 
-    result = board.result(claim_draw=True) if board.is_game_over() else "1/2-1/2"
+    game_over = board.is_game_over(claim_draw=True)
+    if game_over:
+        result = board.result(claim_draw=True)
+        termination = "game-over"
+    elif len(ucis) >= max_plies:
+        result = "1/2-1/2"
+        termination = "max-plies"
+    else:
+        raise ValueError(
+            f"game stopped early at ply {len(ucis)}/{max_plies} without a terminal position "
+            f"(engine_failed={engine_failed}); dropping truncated record"
+        )
     if result not in ("1-0", "0-1", "1/2-1/2"):
         result = "1/2-1/2"
     return {
@@ -200,7 +213,7 @@ def build_record(
         "temperature_plies": 0,
         "opening_fen": opening_fen,
         "result": result,
-        "termination": "game-over" if board.is_game_over() else "max-plies",
+        "termination": termination,
         "ucis": ucis,
         "moves": sans,
         "fens": fens,

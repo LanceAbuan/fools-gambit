@@ -110,7 +110,7 @@ class RunState:
 def profile_signature(profile: object, regime: object | None = None) -> dict[str, object]:
     """Serializable profile snapshot saved with every state (mismatch guard)."""
     from .pipeline import TrainingProfile  # local import avoids a cycle
-    from .regimes import RegimeConfig, get_regime
+    from .regimes import RegimeConfig, config_hash, get_regime
 
     assert isinstance(profile, TrainingProfile)
     effective_regime = regime
@@ -159,6 +159,10 @@ def profile_signature(profile: object, regime: object | None = None) -> dict[str
         "archive_selfplay": profile.archive_selfplay,
         "archive_decisive_only": profile.archive_decisive_only,
         "archive_db_path": profile.archive_db_path,
+        # Effective regime identity (learning rate, data source, SF ladder,
+        # warmstart minutes, search knobs, ...). Changing regime constants
+        # must refuse/flag a resume; the hash covers every RegimeConfig field.
+        "regime_config_hash": config_hash(effective_regime),
         # Effective search/playout regime knobs (including CLI overrides);
         # resume must not silently change tree-search semantics.
         "search_kind": effective_regime.search_kind,
@@ -232,6 +236,7 @@ def validate_profile_signature(
     # pre-round-3 states without the keys stay resumable but warn if the run
     # would move off the legacy defaults.
     strict_if_present_keys = (
+        "regime_config_hash",
         "search_kind",
         "gumbel_candidates",
         "playout_randomization",
@@ -264,23 +269,72 @@ def validate_profile_signature(
                 f"({saved.get(key)!r} -> {current.get(key)!r})"
             )
     excluded = set(strict_keys) | set(strict_if_present_keys)
-    drifted = [
-        key
-        for key in saved
-        if key not in excluded and saved.get(key) != current.get(key)
-    ]
-    # Pre-round-3 states lack the regime search/playout keys entirely; warn
-    # when resuming them onto non-default semantics (the old value is implied).
-    legacy_defaults = {
+    # Documented defaults for additive signature fields. Older state files
+    # predate these keys: a missing saved key means the old value was the
+    # documented default, so only a non-default current value is drift (and
+    # must warn, never silently resume). Comparing the UNION also catches
+    # newly added non-default keys (tb_path/archive_games/optimizer_kind/
+    # gate_every_iterations) in either direction.
+    documented_defaults: dict[str, object] = {
+        "games_per_iteration": 2,
+        "max_plies": 8,
+        "temperature_plies": 30,
+        "censored_value_policy": "root",
+        "sims": 2,
+        "train_steps": 2,
+        "min_examples": 4,
+        "buffer_size": 40_000,
+        "parallel_games": None,
+        "use_fastpath": False,
+        "search_backend": "python",
+        "selfplay_backend": "python",
+        "eval_every": 0,
+        "eval_set_path": None,
+        "optimizer_kind": "adam",
+        "weight_decay": 0.0,
+        "grad_clip": 0.0,
+        "ema_decay": 0.0,
+        "ema_min_iteration": 2000,
+        "seed": 0,
+        "spool_timeout_s": 600.0,
+        "spool_dir": None,
+        "tb_path": None,
+        "lr_warmup_steps": 0,
+        "lr_cosine": False,
+        "lr_floor_ratio": 0.01,
+        "base_lr": None,
+        "archive_games": False,
+        "archive_selfplay": True,
+        "archive_decisive_only": True,
+        "archive_db_path": None,
+        "gate_every_iterations": 0,
         "search_kind": "puct",
         "gumbel_candidates": 16,
         "playout_randomization": False,
         "playout_cap_full_prob": 0.25,
         "playout_cap_fast_fraction": 0.25,
         "playout_cap_start_ply": 10,
+        "lr_schedule": None,
     }
-    for key, default in legacy_defaults.items():
-        if key not in saved and current.get(key) != default:
+    drifted: list[str] = []
+    for key in sorted(set(saved) | set(current)):
+        if key in excluded:
+            # Strict/present-strict keys were checked above. Legacy state files
+            # still warn when a missing strict-if-present key resumes onto
+            # non-default semantics (e.g. search_kind -> gumbel).
+            if (
+                key not in saved
+                and key in documented_defaults
+                and current.get(key) != documented_defaults[key]
+            ):
+                drifted.append(key)
+            continue
+        if key in saved and key in current:
+            if saved.get(key) != current.get(key):
+                drifted.append(key)
+        elif key in saved or (
+            key in documented_defaults and current.get(key) != documented_defaults[key]
+        ):
             drifted.append(key)
     if drifted:
         log.warning("[RESUME] profile drift on non-strict keys: %s", ", ".join(sorted(drifted)))
@@ -721,7 +775,7 @@ def iter_run_state_candidates(paths: RunPaths):
     if not candidates:
         return
     any_loaded = False
-    deferred_bufferless: list[Path] = []
+    deferred_bufferless: list[tuple[Path, dict[str, object]]] = []
     for latest in reversed(candidates):
         state = _load_state_file(latest)
         if state is None:
@@ -734,15 +788,15 @@ def iter_run_state_candidates(paths: RunPaths):
                 "with a replay buffer",
                 latest.name,
             )
-            deferred_bufferless.append(latest)
+            # Retain the already-loaded state: reloading it in a second pass
+            # could fail transiently and the generator would end silently
+            # (any_loaded=True -> no RuntimeError), making resume restart at 0.
+            deferred_bufferless.append((latest, state))
             state = None
             continue
         yield latest, state
         state = None
-    for latest in deferred_bufferless:
-        state = _load_state_file(latest)
-        if state is None:
-            continue
+    for latest, state in deferred_bufferless:
         yield latest, state
         state = None
     if not any_loaded:
