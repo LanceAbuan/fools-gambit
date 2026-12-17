@@ -93,12 +93,14 @@ ANALYSIS_TIME_LIMIT_S = 30.0
 ANALYSIS_HARD_TIMEOUT_S = 45.0
 STOCKFISH_REQUEST_TIMEOUT_S = ANALYSIS_HARD_TIMEOUT_S + 5.0
 SHUTDOWN_LOCK_TIMEOUT_S = 2.0
+SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
 FOOL_LOCK_TIMEOUT_S = ANALYSIS_TIME_LIMIT_S
 STOCKFISH_LOCK_TIMEOUT_S = ANALYSIS_TIME_LIMIT_S
 
 _analyze_semaphore: asyncio.Semaphore | None = None
 _ANALYZE_EXECUTOR: ThreadPoolExecutor | None = None
 _closing = threading.Event()
+_inflight: set[asyncio.Future[Any]] = set()
 
 
 def _executor() -> ThreadPoolExecutor:
@@ -120,6 +122,8 @@ def _semaphore() -> asyncio.Semaphore:
 
 async def _admit() -> bool:
     """Take one analysis slot, failing fast instead of queueing a worker."""
+    if _closing.is_set():
+        return False
     try:
         await asyncio.wait_for(_semaphore().acquire(), timeout=_ANALYZE_ADMIT_TIMEOUT_S)
     except TimeoutError:
@@ -154,6 +158,8 @@ async def _run_admitted_analysis(
     except BaseException:
         _release_once()
         raise
+    _inflight.add(future)
+    future.add_done_callback(_inflight.discard)
 
     def _release_later(done: asyncio.Future[Any]) -> None:
         # Retrieve the exception so asyncio does not warn "never retrieved";
@@ -544,6 +550,8 @@ def _fool_analyze_sync(
     if not _FOOL_LOCK.acquire(timeout=FOOL_LOCK_TIMEOUT_S):
         raise _SearchCapacityError("fool analysis busy; retry shortly")
     try:
+        if _closing.is_set():
+            raise _SearchCapacityError("analysis engine is shutting down")
         if champion is None:
             champion = model_server.current()
         if champion is None:
@@ -894,22 +902,62 @@ def _pop_engine(timeout: float = SHUTDOWN_LOCK_TIMEOUT_S) -> chess.engine.Simple
         _SF_LOCK.release()
 
 
+def _force_drop_engine() -> bool:
+    """Best-effort force-drop when the warm engine lock cannot be acquired."""
+    global _sf_engine
+    proc: chess.engine.SimpleEngine | None = None
+    if _SF_LOCK.acquire(blocking=False):
+        try:
+            proc, _sf_engine = _sf_engine, None
+        finally:
+            _SF_LOCK.release()
+    else:
+        # A worker is wedged holding the command lock; kill the process so it
+        # unblocks, then clear the registry slot.
+        proc, _sf_engine = _sf_engine, None
+    if proc is None:
+        return False
+    log.warning("force-dropping busy analysis stockfish")
+    _close_hard(proc)
+    return True
+
+
 def startup() -> None:
     """Reset lifespan-scoped state for a fresh application start."""
     global _analyze_semaphore
     _closing.clear()
     _analyze_semaphore = None
+    # A prior lifespan whose shutdown timed out on a busy engine must not leak
+    # that process into the new lifespan.
+    _force_drop_engine()
 
 
 async def shutdown() -> bool:
     """Quit the warm analysis engine; True when one was stopped. Idempotent."""
     global _ANALYZE_EXECUTOR
     _closing.set()
+    inflight = [future for future in list(_inflight) if not future.done()]
+    if inflight:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(asyncio.shield(future) for future in inflight),
+                    return_exceptions=True,
+                ),
+                timeout=SHUTDOWN_DRAIN_TIMEOUT_S,
+            )
+        except TimeoutError:
+            log.warning(
+                "analysis workers still running after %.1fs shutdown drain",
+                SHUTDOWN_DRAIN_TIMEOUT_S,
+            )
     proc = await asyncio.to_thread(_pop_engine)
     executor, _ANALYZE_EXECUTOR = _ANALYZE_EXECUTOR, None
     if executor is not None:
         executor.shutdown(wait=False, cancel_futures=True)
     if proc is None:
+        if await asyncio.to_thread(_force_drop_engine):
+            return True
         return False
     try:
         await asyncio.wait_for(asyncio.to_thread(proc.quit), stockfish.QUIT_TIMEOUT_S)
@@ -938,6 +986,7 @@ def reset_for_tests() -> None:
             log.warning("analysis stockfish cleanup failed", exc_info=True)
     _CACHE.clear()
     _analyze_semaphore = None
+    _inflight.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +1007,39 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     engines = tuple(sorted(body.engines))  # stable engine order (and cache identity)
     # Fool analysis depends on the loaded champion, so a promotion must not
     # serve the previous champion's cached best moves/Elo for the TTL window.
+    # Probe with the cheap cached champion identity before taking an analysis
+    # slot: cache hits must neither wait for admission nor load the model.
     champion_token = "fool=none"
+    if "fool" in engines:
+        cheap_token = model_server.cached_champion_token()
+        if cheap_token is not None:
+            champion_token = cheap_token
+    cache_key: CacheKey = (
+        fen,
+        engines,
+        body.visits,
+        body.depth,
+        body.multipv,
+        champion_token,
+    )
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        log.debug("analyze cache hit: %s", fen)
+        return cached
+
+    terminal = _terminal_kind(board)
+    if terminal is not None:
+        # Terminal values are search-free and independent of the champion.
+        reports = _terminal_entries(board, list(engines), body.depth)
+        payload: dict[str, Any] = {
+            "fen": fen,
+            "turn": "white" if board.turn == chess.WHITE else "black",
+            "terminal": terminal,
+            "engines": reports,
+        }
+        _CACHE.put(cache_key, payload)
+        return payload
+
     champion = None
     fool_pre_error: str | None = None
     if "fool" in engines:
@@ -987,35 +1068,33 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
                 champion_token = (
                     f"fool={getattr(champion, 'model_id', '') or f'{champion.tag}:{champion.mtime}'}"
                 )
-    cache_key: CacheKey = (
-        fen,
-        engines,
-        body.visits,
-        body.depth,
-        body.multipv,
-        champion_token,
-    )
-    cached = _CACHE.get(cache_key)
-    if cached is not None:
-        log.debug("analyze cache hit: %s", fen)
-        return cached
+                # The cheap pre-admission token may have been absent/stale; a
+                # previously cached entry for the resolved champion still hits.
+                cache_key = (
+                    fen,
+                    engines,
+                    body.visits,
+                    body.depth,
+                    body.multipv,
+                    champion_token,
+                )
+                cached = _CACHE.get(cache_key)
+                if cached is not None:
+                    log.debug("analyze cache hit after champion resolution: %s", fen)
+                    return cached
 
-    terminal = _terminal_kind(board)
-    if terminal is not None:
-        reports = _terminal_entries(board, list(engines), body.depth)
-    else:
-        tasks: dict[str, Any] = {}
-        if "fool" in engines and fool_pre_error is None:
-            tasks["fool"] = _fool_entry(board, body.visits, body.multipv, champion)
-        if "stockfish" in engines:
-            tasks["stockfish"] = _stockfish_entry(board, body.depth, body.multipv)
-        results = await asyncio.gather(*tasks.values()) if tasks else []
-        by_name = dict(zip(tasks.keys(), results))
-        if "fool" in engines and fool_pre_error is not None:
-            by_name["fool"] = _unavailable_fool(fool_pre_error, 0)
-        reports = {name: by_name[name] for name in engines}
+    tasks: dict[str, Any] = {}
+    if "fool" in engines and fool_pre_error is None:
+        tasks["fool"] = _fool_entry(board, body.visits, body.multipv, champion)
+    if "stockfish" in engines:
+        tasks["stockfish"] = _stockfish_entry(board, body.depth, body.multipv)
+    results = await asyncio.gather(*tasks.values()) if tasks else []
+    by_name = dict(zip(tasks.keys(), results))
+    if "fool" in engines and fool_pre_error is not None:
+        by_name["fool"] = _unavailable_fool(fool_pre_error, 0)
+    reports = {name: by_name[name] for name in engines}
 
-    payload: dict[str, Any] = {
+    payload = {
         "fen": fen,
         "turn": "white" if board.turn == chess.WHITE else "black",
         "terminal": terminal,

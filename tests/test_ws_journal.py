@@ -328,6 +328,43 @@ def test_throttle_coalesces_per_game_and_caps():
     ]
 
 
+def test_throttle_bounds_logs_and_game_ends_under_queue_cap():
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("log", {"level": "info", "message": f"l-{i}"}) for i in range(500)
+    ] + [
+        ("game_end", {"game": i, "result": "1-0", "plies": 10, "ts": float(i)})
+        for i in range(500)
+    ]
+    out = telemetry.throttle_frames(events, interval=0.05)
+    assert len(out) <= (
+        telemetry.MAX_LOG_FRAMES_PER_FLUSH
+        + telemetry.MAX_LIVE_FRAMES_PER_FLUSH
+        + telemetry.MAX_GAME_END_FRAMES_PER_FLUSH
+    )
+    assert sum(1 for t, _ in out if t == "log") == telemetry.MAX_LOG_FRAMES_PER_FLUSH
+    assert sum(1 for t, _ in out if t == "game_end") == telemetry.MAX_GAME_END_FRAMES_PER_FLUSH
+    assert out[0][1]["message"] == f"l-{500 - telemetry.MAX_LOG_FRAMES_PER_FLUSH}"
+
+
+def test_read_delta_skips_oversized_line_without_stalling(tmp_path: Path):
+    path = tmp_path / "train_log.jsonl"
+    path.write_bytes(b"x" * 200 + b"\n" + json.dumps({"message": "after"}) + b"\n")
+    cursor, events, _identity = journal_mod.read_delta(path, 0, None, max_bytes=50)
+    assert cursor == 201
+    assert len(events) == 1 and "omitted oversized" in events[0][1]["message"]
+    cursor2, events2, _ = journal_mod.read_delta(path, cursor, None, max_bytes=50)
+    assert [payload["message"] for _kind, payload in events2] == ["after"]
+    assert cursor2 == path.stat().st_size
+
+
+def test_file_key_stable_while_short_file_grows(tmp_path: Path):
+    path = tmp_path / "train_log.jsonl"
+    path.write_bytes(b'{"message": "one"}\n')
+    first = journal_mod._file_key(path)
+    path.write_bytes(b'{"message": "one"}\n' + b"y" * 200 + b"\n")
+    assert journal_mod._file_key(path) == first
+
+
 def test_throttle_never_drops_game_ends():
     """Even an absurd game_end burst passes untouched (terminal events are exempt)."""
     events = [

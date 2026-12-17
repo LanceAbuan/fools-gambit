@@ -21,7 +21,8 @@ import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -334,7 +335,12 @@ def _evict_finished_sessions_locked(*, keep_id: str | None = None) -> None:
         (
             (sess.last_activity, key)
             for key, sess in _sessions.items()
-            if key != keep_id and sess.status == "finished"
+            if key != keep_id
+            and sess.status == "finished"
+            # Never evict a session mid-mutation/await: a holder may be about
+            # to commit its snapshot after the DB write completes.
+            and not sess.mutation_lock.locked()
+            and not sess.lock.locked()
         ),
         key=lambda item: (item[0], item[1]),
     )
@@ -494,17 +500,110 @@ def _opponent_move_sync(session: Session) -> chess.Move | None:
     return None
 
 
+OPPONENT_CANCEL_DRAIN_S = 2.0
+
+
 async def _opponent_turn(session: Session) -> None:
     """Compute + apply the opponent's reply; stop the UCI process when the game ends.
 
     Caller must hold ``session.lock`` and the game must be active.
     """
-    reply = await asyncio.to_thread(_opponent_move_sync, session)
+    # The blocking search runs on an immutable snapshot so a cancelled request
+    # cannot race a later mutation on the live session board.
+    search_session = replace(session, board=session.board.copy(stack=False))
+    loop = asyncio.get_running_loop()
+    future = loop.run_in_executor(None, _opponent_move_sync, search_session)
+
+    def _consume(done: asyncio.Future[Any]) -> None:
+        if not done.cancelled():
+            done.exception()
+
+    future.add_done_callback(_consume)
+    try:
+        reply = await asyncio.shield(future)
+    except asyncio.CancelledError:
+        if session.opponent == "stockfish":
+            with suppress(Exception):
+                await asyncio.to_thread(stockfish.drop, session)
+        if not future.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(future), timeout=OPPONENT_CANCEL_DRAIN_S
+                )
+            except Exception:
+                log.debug(
+                    "opponent worker still running after cancel for %s", session.id
+                )
+        raise
     if reply is not None:
         _push(session, reply)
         _finish_if_over(session)
     if session.status != "active":
         await stockfish.stop(session)
+
+
+def prepare_game(
+    color: str,
+    opponent: str,
+    strength: str = "curious",
+    *,
+    client_ip: str | None = None,
+) -> Session:
+    """Resolve resources and build a session WITHOUT registering it.
+
+    Runs filesystem/binary/model lookups (call from a worker thread in async
+    handlers so the event loop is never blocked). A cancelled request that
+    never reaches :func:`register_game` leaves no live session or process.
+    Raises EngineUnavailable (503) for unavailable opponents.
+    """
+    if opponent == "stockfish" and stockfish.resolve_binary() is None:
+        raise EngineUnavailable("stockfish binary not found")
+    model_id: str | None = None
+    if opponent == "nn":
+        ref = model_server.resolve_model()
+        if ref is None:
+            raise EngineUnavailable("no trained model yet - run scripts/train.py")
+        model_id = ref.model_id
+    orientation = color if color != "random" else random.choice(["white", "black"])
+    token = new_play_token()
+    client_key = client_key_for(client_ip)
+    return Session(
+        id=uuid.uuid4().hex[:12],
+        kind="play",
+        orientation=orientation,
+        opponent=opponent,
+        strength=strength,
+        client_key=client_key,
+        play_token=token,
+        play_token_hash=hash_play_token(token),
+        model_id=model_id,
+    )
+
+
+def register_game(session: Session, *, client_ip: str | None = None) -> Session:
+    """Capacity-check and publish a prepared session (caller on event loop)."""
+    client_key = session.client_key
+    legacy_client_key = legacy_client_key_for(client_ip)
+    with _lock:
+        active = [s for s in _sessions.values() if s.status == "active"]
+        if len(active) >= MAX_ACTIVE_SESSIONS:
+            raise EngineUnavailable("server is at active-game capacity")
+        if client_key is not None:
+            # Restored round-4 rows carry the bare sha256(client_ip); count
+            # them alongside new HMAC rows so a deploy/restart cannot double a
+            # client's per-IP active-game allowance.
+            accepted_keys = {client_key}
+            if legacy_client_key is not None:
+                accepted_keys.add(legacy_client_key)
+            same_client = sum(1 for s in active if s.client_key in accepted_keys)
+            if same_client >= MAX_ACTIVE_SESSIONS_PER_IP:
+                raise EngineUnavailable("too many active games for this client")
+        if session.opponent == "stockfish":
+            sf_active = sum(1 for s in active if s.opponent == "stockfish")
+            if sf_active >= MAX_STOCKFISH_SESSIONS:
+                raise EngineUnavailable("stockfish capacity reached; try The Fool")
+        _insert_session_locked(session)
+    return session
 
 
 def create_game(
@@ -524,49 +623,10 @@ def create_game(
     via :func:`opening_reply`, keeping the blocking UCI round-trip off the
     event loop and out of this sync function.
     """
-    if opponent == "stockfish" and stockfish.resolve_binary() is None:
-        raise EngineUnavailable("stockfish binary not found")
-    model_id: str | None = None
-    if opponent == "nn":
-        ref = model_server.resolve_model()
-        if ref is None:
-            raise EngineUnavailable("no trained model yet - run scripts/train.py")
-        model_id = ref.model_id
-    orientation = color if color != "random" else random.choice(["white", "black"])
-    token = new_play_token()
-    client_key = client_key_for(client_ip)
-    legacy_client_key = legacy_client_key_for(client_ip)
-    session = Session(
-        id=uuid.uuid4().hex[:12],
-        kind="play",
-        orientation=orientation,
-        opponent=opponent,
-        strength=strength,
-        client_key=client_key,
-        play_token=token,
-        play_token_hash=hash_play_token(token),
-        model_id=model_id,
+    session = prepare_game(
+        color, opponent, strength, client_ip=client_ip
     )
-    with _lock:
-        active = [s for s in _sessions.values() if s.status == "active"]
-        if len(active) >= MAX_ACTIVE_SESSIONS:
-            raise EngineUnavailable("server is at active-game capacity")
-        if client_key is not None:
-            # Restored round-4 rows carry the bare sha256(client_ip); count
-            # them alongside new HMAC rows so a deploy/restart cannot double a
-            # client's per-IP active-game allowance.
-            accepted_keys = {client_key}
-            if legacy_client_key is not None:
-                accepted_keys.add(legacy_client_key)
-            same_client = sum(1 for s in active if s.client_key in accepted_keys)
-            if same_client >= MAX_ACTIVE_SESSIONS_PER_IP:
-                raise EngineUnavailable("too many active games for this client")
-        if opponent == "stockfish":
-            sf_active = sum(1 for s in active if s.opponent == "stockfish")
-            if sf_active >= MAX_STOCKFISH_SESSIONS:
-                raise EngineUnavailable("stockfish capacity reached; try The Fool")
-        _insert_session_locked(session)
-    return session
+    return register_game(session, client_ip=client_ip)
 
 
 async def _opening_reply_locked(session: Session) -> str | None:

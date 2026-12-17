@@ -81,6 +81,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_arena_games_dedupe ON arena_games(ckpt, ts
 """
 
 _conn: sqlite3.Connection | None = None
+_migrated = False
 _lock = threading.Lock()
 # Highest snapshot version written per game in this process. Guarded by
 # ``_lock`` (the same lock as every tx) so a stale snapshot can never land
@@ -523,6 +524,9 @@ def migrate() -> None:
     values are preserved verbatim, including previously coerced 800.0s, which
     the next :func:`backfill_arena` reconcile re-stamps from the ledger file.
     """
+    global _migrated
+    if _migrated:
+        return
 
     def _op(conn: sqlite3.Connection) -> None:
         _ensure_game_columns(conn)
@@ -554,6 +558,7 @@ def migrate() -> None:
         _migrate_arena_nullability(conn)
 
     tx(_op)
+    _migrated = True
 
 
 def _migrate_arena_nullability(conn: sqlite3.Connection) -> None:
@@ -600,6 +605,7 @@ def downgrade_arena() -> None:
     columns), coercing NULL ratings back to the 800.0 base — the old, dishonest
     behavior this migration removed. Rows, ids and the dedupe index survive.
     """
+    global _migrated
     old_ddl = (
         "CREATE TABLE {name} ("
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -641,6 +647,7 @@ def downgrade_arena() -> None:
         log.info("db downgrade: arena_games restored to NOT NULL elo (NULLs -> 800.0 base)")
 
     tx(_op)
+    _migrated = False
 
 
 # ---------------------------------------------------------------------------
@@ -725,12 +732,13 @@ def capability_for_game(gid: str) -> tuple[str, str | None] | None:
 
 
 def reset_for_tests() -> None:
-    global _conn
+    global _conn, _migrated
     with _lock:
         if _conn is not None:
             _conn.close()
             _conn = None
         _persist_versions.clear()
+        _migrated = False
 
 
 # ---------------------------------------------------------------------------

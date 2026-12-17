@@ -98,7 +98,7 @@ async def _persist_or_discard(
     """
     try:
         await _persist(snapshot)
-    except Exception:
+    except BaseException:
         await engine.discard_session(session)
         raise
 
@@ -120,15 +120,20 @@ def _set_play_cookie(response: Response, session: Session, request: Request) -> 
 @router.post("/play/new")
 async def new_game(body: NewGameIn, response: Response, request: Request) -> dict:
     session: Session | None = None
+    client_ip = resolve_client_ip(
+        request.client.host if request.client else None, request.headers
+    )
     try:
-        session = engine.create_game(
+        # Resolve model/binary/client-secret files off the event loop; the
+        # prepared session is not live until register_game below.
+        prepared = await asyncio.to_thread(
+            engine.prepare_game,
             body.color,
             body.opponent,
             body.strength,
-            client_ip=resolve_client_ip(
-                request.client.host if request.client else None, request.headers
-            ),
+            client_ip=client_ip,
         )
+        session = engine.register_game(prepared, client_ip=client_ip)
         # The session is not exposed until the opening reply and first durable
         # write both succeed; hold mutation_lock for the same ordering as every
         # later mutation.
@@ -142,7 +147,7 @@ async def new_game(body: NewGameIn, response: Response, request: Request) -> dic
         if session is not None:
             await engine.discard_session(session)
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-    except Exception:
+    except BaseException:
         if session is not None:
             await engine.discard_session(session)
         raise
@@ -214,7 +219,7 @@ async def move(gid: str, body: MoveIn, request: Request) -> dict:
             )
         except engine.GameError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-        except Exception:
+        except BaseException:
             await engine.discard_session(session)
             raise
         await _persist_or_discard(session, persisted)
@@ -246,7 +251,7 @@ async def undo(gid: str, request: Request) -> dict:
             persisted = await engine.undo_snapshot(session)
         except engine.GameError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-        except Exception:
+        except BaseException:
             await engine.discard_session(session)
             raise
         await _persist_or_discard(session, persisted)  # cleared result must be durable
@@ -268,7 +273,7 @@ async def resign(gid: str, request: Request) -> dict:
             persisted = await engine.resign_snapshot(session)
         except engine.GameError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-        except Exception:
+        except BaseException:
             await engine.discard_session(session)
             raise
         await _persist_or_discard(session, persisted)
