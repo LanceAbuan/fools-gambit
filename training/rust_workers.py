@@ -384,7 +384,7 @@ def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPla
         replay.push(move)
     game.headers["Result"] = record["result"]
     pgn = str(
-        game.accept(chess.pgn.StringExporter(headers=None, variations=False, comments=False))
+        game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
     )
     return SelfPlayResult(
         # TrainingExample objects - the exact thing the python self-play
@@ -916,7 +916,7 @@ def read_model_pointer(models_dir: Path | str) -> ModelPointer | None:
             sha256=str(data["sha256"]),
             exported_at=float(data.get("exported_at", 0.0)),
         )
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
         raise ModelPointerError(f"corrupt model pointer {path}: {exc}") from exc
 
 
@@ -984,9 +984,12 @@ class ModelWatcher:
 
     def current(self) -> ModelPointer | None:
         pointer_path = self.models_dir / POINTER_FILENAME
-        if not pointer_path.is_file():
-            return None
-        stat = pointer_path.stat()
+        try:
+            if not pointer_path.is_file():
+                return None
+            stat = pointer_path.stat()
+        except OSError as exc:
+            raise ModelPointerError(f"unreadable model pointer {pointer_path}: {exc}") from exc
         fingerprint = (stat.st_mtime, stat.st_size)
         if self._fingerprint is not None and fingerprint == self._fingerprint:
             return self._cached
@@ -997,7 +1000,13 @@ class ModelWatcher:
             raise ModelPointerError(
                 f"pointer v{pointer.weight_version} names a missing model file: {pointer.path}"
             )
-        actual = _sha256_file(pointer.path)
+        try:
+            actual = _sha256_file(pointer.path)
+        except OSError as exc:
+            raise ModelPointerError(
+                f"pointer v{pointer.weight_version} model file is unreadable: "
+                f"{pointer.path} ({exc})"
+            ) from exc
         if actual != pointer.sha256:
             raise ModelPointerError(
                 f"pointer v{pointer.weight_version} hash mismatch on {pointer.path.name}: "

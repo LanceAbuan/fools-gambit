@@ -15,7 +15,9 @@ log = logging.getLogger(__name__)
 
 # ---- CONFIG ----
 EVENTS_FILE = "data/events.json"
-METRICS_FILE = "data/metrics.json"
+# Legacy Flask training-loop sparkline history. MUST NOT share
+# data/metrics.json: the pipeline MetricsWriter owns that flat metrics dict.
+METRICS_FILE = "data/legacy_metrics.json"
 OPENINGS_FILE = "data/openings.json"
 IMPROVEMENTS_FILE = "data/improvements.json"
 EVAL_HISTORY_FILE = "data/eval_history.json"
@@ -413,26 +415,60 @@ class MetricHistory:
         self._load()
 
     def _load(self):
-        """Load metric history from disk."""
+        """Load metric history from disk (schema-aware: list series only)."""
         try:
             os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
             if os.path.exists(self.filepath):
                 with open(self.filepath, 'r') as f:
                     data = json.load(f)
-                self._history.update(data)
+                if isinstance(data, dict):
+                    for key, series in data.items():
+                        if isinstance(series, list):
+                            self._history[key] = series
+                        else:
+                            log.warning(
+                                f'[METRICS] ignoring non-list series {key!r} in {self.filepath}'
+                            )
+                else:
+                    log.warning(f'[METRICS] ignoring foreign metrics schema in {self.filepath}')
                 log.info(f'[METRICS] Loaded metric history from disk')
-            else:
-                # Initialize empty
-                pass
         except Exception as e:
             log.error(f'[METRICS] Error loading metrics: {e}')
 
     def _save(self):
-        """Save metric history to disk."""
+        """Save metric history to disk atomically."""
         try:
             os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
-            with open(self.filepath, 'w') as f:
-                json.dump(self._history, f)
+            if os.path.exists(self.filepath):
+                try:
+                    with open(self.filepath, 'r') as f:
+                        existing = json.load(f)
+                except (OSError, ValueError):
+                    existing = None
+                if existing is not None and (
+                    not isinstance(existing, dict)
+                    or any(not isinstance(value, list) for value in existing.values())
+                ):
+                    log.error(
+                        f'[METRICS] refusing to overwrite non-MetricHistory file '
+                        f'{self.filepath}'
+                    )
+                    return
+            tmp_path = (
+                f"{self.filepath}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                with open(tmp_path, 'w') as f:
+                    json.dump(self._history, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.filepath)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
             self._last_save = time.time()
         except Exception as e:
             log.error(f'[METRICS] Error saving metrics: {e}')
@@ -444,6 +480,8 @@ class MetricHistory:
             for key, value in metrics.items():
                 if key in self._history and value is not None:
                     try:
+                        if not isinstance(self._history[key], list):
+                            self._history[key] = []
                         self._history[key].append({
                             't': timestamp,
                             'v': float(value),
@@ -451,7 +489,7 @@ class MetricHistory:
                         # Trim old points
                         if len(self._history[key]) > self.max_points:
                             self._history[key] = self._history[key][-self.max_points:]
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, AttributeError):
                         pass
 
             # Throttled disk write

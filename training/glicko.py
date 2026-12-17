@@ -60,6 +60,21 @@ class GlickoRating:
     rd: float = DEFAULT_RD
     sigma: float = DEFAULT_SIGMA
 
+    def __post_init__(self) -> None:
+        for name in ("r", "rd", "sigma"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError(f"GlickoRating {name} must be a finite number, got {value!r}")
+            object.__setattr__(self, name, float(value))
+        if self.rd <= 0.0:
+            raise ValueError(f"GlickoRating rd must be > 0, got {self.rd!r}")
+        if self.sigma <= 0.0:
+            raise ValueError(f"GlickoRating sigma must be > 0, got {self.sigma!r}")
+
     def to_dict(self) -> dict[str, float]:
         """Plain-dict form for JSONL/state payloads."""
         return {"r": self.r, "rd": self.rd, "sigma": self.sigma}
@@ -70,17 +85,24 @@ class GlickoRating:
         if not isinstance(data, dict):
             return cls()
 
-        def _field(key: str, default: float) -> float:
+        def _field(key: str, default: float, *, positive: bool = False) -> float:
+            raw = data.get(key, default)
+            if isinstance(raw, bool):
+                return default
             try:
-                value = float(data.get(key, default))  # type: ignore[arg-type]
+                value = float(raw)  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 return default
-            return value if math.isfinite(value) else default
+            if not math.isfinite(value):
+                return default
+            if positive and value <= 0.0:
+                return default
+            return value
 
         return cls(
             r=_field("r", DEFAULT_RATING),
-            rd=_field("rd", DEFAULT_RD),
-            sigma=_field("sigma", DEFAULT_SIGMA),
+            rd=_field("rd", DEFAULT_RD, positive=True),
+            sigma=_field("sigma", DEFAULT_SIGMA, positive=True),
         )
 
 

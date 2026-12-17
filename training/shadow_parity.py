@@ -63,7 +63,11 @@ def fixture_from_journal(
     tag is missing the iteration's publish artifact is ``None``.
     """
 
-    rows = [dict(event) for event in events]
+    rows = [
+        dict(event)
+        for event in events
+        if event.get("run_id") == run_id and event.get("source") != "feeder"
+    ]
     iteration_rows = sorted(
         (row for row in rows if row.get("kind") == "iteration"),
         key=lambda row: int(row["iteration"]),

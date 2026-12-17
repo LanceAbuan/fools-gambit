@@ -194,6 +194,9 @@ def build_eval_set(
 
 
 def load_eval_set(path: pathlib.Path | str) -> dict[str, np.ndarray]:
+    # Verify the sidecar manifest BEFORE returning tensors: direct callers
+    # (CLI score, tests) used to bypass the pipeline's cached-loader check.
+    verify_eval_set_file(path)
     with np.load(path) as npz:
         planes = npz["planes"].astype(np.float32)
         policies = npz["policies"].astype(np.float32)
@@ -304,19 +307,35 @@ def build_from_run(
     import torch
 
     root = pathlib.Path(run_root)
-    states = sorted((root / "state").glob("state-*.pt"))
+    states = sorted((root / "state").glob("state-*.pt"), reverse=True)
     if not states:
         raise FileNotFoundError(f"no state files under {root / 'state'}")
-    state = torch.load(states[-1], map_location="cpu", weights_only=False)
-    blob = state.get("buffer_npz")
-    if not blob:
-        raise ValueError(
-            f"{states[-1].name} carries no replay buffer (saved under memory pressure); "
-            "pass --from-spool instead"
-        )
     from .resume import _examples_from_npz
 
-    examples = _examples_from_npz(bytes(blob))
+    chosen_state: pathlib.Path | None = None
+    examples: list[Any] | None = None
+    for state_path in states:
+        try:
+            state = torch.load(state_path, map_location="cpu", weights_only=False)
+        except Exception:
+            continue
+        if not isinstance(state, dict):
+            continue
+        blob = state.get("buffer_npz")
+        if blob:
+            examples = _examples_from_npz(bytes(blob))
+            chosen_state = state_path
+            break
+        legacy = state.get("buffer_examples")
+        if legacy:
+            examples = list(legacy)
+            chosen_state = state_path
+            break
+    if chosen_state is None or examples is None:
+        raise ValueError(
+            f"no state file under {root / 'state'} carries a replay buffer "
+            "(all buffer-less, saved under memory pressure); pass --from-spool instead"
+        )
     return build_eval_set(
         examples,
         pathlib.Path(out_path) if out_path else root / EVAL_SET_FILENAME,
@@ -325,7 +344,7 @@ def build_from_run(
         metadata={
             "source": "run_state",
             "run_root": str(root),
-            "state_file": states[-1].name,
+            "state_file": chosen_state.name,
         },
     )
 

@@ -33,11 +33,11 @@ from .encoder import encode_move, encode_state, encode_state_v2, legal_move_map
 from .selfplay import (
     Evaluator,
     GameStream,
-    MCTSSearch,
     SelfPlayConfig,
     SelfPlayResult,
     TrainingExample,
     build_pgn,
+    build_search,
     game_outcome,
     select_move_from_visits,
 )
@@ -146,10 +146,18 @@ def _label_sf_pending(
 
 
 def _search_basis(result: Any) -> np.ndarray:
-    """Training/sampling distribution: Gumbel improved policy or PUCT visits."""
+    """Training target distribution: Gumbel improved policy or PUCT visits."""
     if result.improved_policy is not None:
         return result.improved_policy
     return result.visit_counts
+
+
+def _sampling_basis(result: Any) -> np.ndarray:
+    """Action-sampling distribution: raw root visits (WP1) or improved policy."""
+    if result.improved_policy is not None:
+        return result.improved_policy
+    raw = getattr(result, "raw_visit_counts", None)
+    return raw if raw is not None else result.visit_counts
 
 
 def _select_search_move(
@@ -160,7 +168,7 @@ def _select_search_move(
     rng: np.random.Generator | None,
 ) -> chess.Move:
     """Mirror self_play_game's Gumbel/PUCT move-selection contract."""
-    basis = _search_basis(result)
+    basis = _sampling_basis(result)
     temperature = config.temperature if ply < config.temperature_plies else 0.0
     if result.improved_policy is not None and temperature <= 1e-6:
         gumbel_move = result.chosen_move
@@ -183,7 +191,12 @@ def play_nn_vs_sf(
     With `stream` (FS-6b) every ply of BOTH sides is journaled live so the
     client sees the whole game; ``game_end`` fires at the finish.
     """
-    search = MCTSSearch(nn_evaluator, config.search, rng=rng)
+    if config.search.search_backend == "rust" and config.encoder_version == 2:
+        raise ValueError(
+            "search_backend='rust' does not support the 104-plane v2 encoder "
+            "yet: leaf positions cross the bridge as FENs without move history"
+        )
+    search = build_search(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
     pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float]] = []
@@ -246,6 +259,11 @@ def play_nn_vs_sf(
 
     outcome, result_str = game_outcome(board, resigned_side)
     censored = resigned_side is None and not board.is_game_over(claim_draw=True)
+    termination = (
+        "resign" if resigned_side is not None
+        else "max-plies" if censored
+        else "game-over"
+    )
     examples = _label_sf_pending(
         pending,
         outcome,
@@ -262,6 +280,8 @@ def play_nn_vs_sf(
         ply_count=len(sans),
         resigned_side=resigned_side,
         opponent=f"stockfish-skill-{skill}",
+        opening_fen=chess.STARTING_FEN,
+        termination=termination,
     )
 
 
@@ -281,7 +301,12 @@ def distill_game(
     there). If the engine fails for one ply, that ply falls back to the
     self-play label (visit counts + search value) so the run continues.
     """
-    search = MCTSSearch(nn_evaluator, config.search, rng=rng)
+    if config.search.search_backend == "rust" and config.encoder_version == 2:
+        raise ValueError(
+            "search_backend='rust' does not support the 104-plane v2 encoder "
+            "yet: leaf positions cross the bridge as FENs without move history"
+        )
+    search = build_search(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
     pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float | None, float]] = []
@@ -340,6 +365,7 @@ def distill_game(
 
     outcome, result_str = game_outcome(board)
     censored = not board.is_game_over(claim_draw=True)
+    termination = "max-plies" if censored else "game-over"
     if stream is not None:
         stream.end(result_str, len(sans))
     examples = []
@@ -365,6 +391,8 @@ def distill_game(
         result=result_str,
         ply_count=len(sans),
         opponent="stockfish-distill",
+        opening_fen=chess.STARTING_FEN,
+        termination=termination,
     )
 
 

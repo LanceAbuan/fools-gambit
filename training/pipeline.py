@@ -1119,8 +1119,11 @@ def run_training(
     def _elapsed_minutes_now() -> float:
         return elapsed_offset_minutes + (time.monotonic() - started) / 60.0
 
-    state: dict[str, object] | None = None
     restored = None
+    resumed_shadow_ema: dict[str, object] | None = None
+    resumed_steps = 0
+    resumed_games_played = 0
+    resumed_spool_claims: object = None
     if is_resume:
         expected_signature = profile_signature(profile, regime)
         had_candidates = False
@@ -1159,6 +1162,7 @@ def run_training(
                     buffer=candidate_buffer,
                     play_rng=candidate_rng,
                 )
+                saved_spool_claims = candidate_state.get("spool_claims")
             except Exception as exc:  # noqa: BLE001 - try the older state
                 last_error_type = type(exc)
                 last_error_message = str(exc)
@@ -1173,19 +1177,37 @@ def run_training(
                 candidate_optimizer = None
                 candidate_buffer = None
                 candidate_rng = None
+                saved_spool_claims = None
                 continue
             model = candidate_model
             optimizer = candidate_optimizer
             buffer = candidate_buffer
             play_rng = candidate_rng
-            state = candidate_state
             restored = candidate_restored
+            # Extract the small fields still needed after restore, then drop
+            # the raw state payload (buffer_npz bytes, CPU model/optimizer
+            # tensors) and loop references so ~1-2GB is not retained all run.
+            resumed_spool_claims = saved_spool_claims
+            resumed_shadow_ema = candidate_restored.ema_state
+            resumed_steps = candidate_restored.steps
+            resumed_games_played = candidate_restored.games_played
+            for heavy_key in (
+                "buffer_npz",
+                "buffer_examples",
+                "model_state",
+                "optimizer_state",
+            ):
+                candidate_state.pop(heavy_key, None)
+            candidate_state = None
+            candidate_restored = None
+            saved_spool_claims = None
             log.info("[RESUME] restored from %s", candidate_path.name)
             break
-        if had_candidates and state is None:
+        candidate_state = None
+        if had_candidates and restored is None:
             assert last_error_type is not None
             raise last_error_type(last_error_message)
-    if state is not None and restored is not None:
+    if restored is not None:
         if init_checkpoint is not None:
             log.warning("[INIT] --init-checkpoint ignored on a resumed run (state rebuild wins)")
         iteration_start = restored.iterations_completed
@@ -1247,15 +1269,18 @@ def run_training(
     # tensors; the old unpaired `ema-*.pt` sidecars are no longer consulted.
     ema = EmaWeights(model, profile.ema_decay) if profile.ema_decay > 0 else None
     if ema is not None:
-        saved_ema = state.get("ema_state") if state is not None else None
+        saved_ema = resumed_shadow_ema
         if isinstance(saved_ema, dict):
             ema.load_state_dict(saved_ema)
             log.info("[EMA] restored paired shadow from run state")
-        elif state is not None:
+        elif restored is not None:
             log.warning(
                 "[EMA] resumed state has no paired EMA payload; "
                 "rebuilding the shadow from restored weights"
             )
+    resumed_shadow_ema = None
+    if restored is not None:
+        restored.ema_state = None
 
     # --- reigning champion (regime-level pointer, Â§5.1) ---------------------
     # A resumed run first tries ITS OWN checkpoint for the restored champion
@@ -1342,9 +1367,9 @@ def run_training(
         run_id=resolved_run_id,
         regime=regime.name,
         root=paths.root,
-        steps=0 if state is None else int(state.get("steps", 0) or 0),
-        games_played=0 if state is None else int(state.get("games_played", 0) or 0),
-        resumed=state is not None,
+        steps=resumed_steps,
+        games_played=resumed_games_played,
+        resumed=restored is not None,
     )
     journal_slots = max(
         restored_journal_slots,
@@ -1501,10 +1526,11 @@ def run_training(
     pending_claim_starts: dict[str, int] = {}
     carry_claims: list[str] = []
     total_buffer_examples = len(buffer)
-    committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
+    committed_claims = resumed_spool_claims
     if not isinstance(committed_claims, (list, tuple)):
         committed_claims = []
     committed_claim_names = [str(name) for name in committed_claims]
+    resumed_spool_claims = None
     # Always reconcile claims against the persisted state/spool, independent of
     # the CURRENT backend: resuming a rust_workers lineage under python must
     # still commit/requeue its claimed files before the next state save.
@@ -1594,7 +1620,7 @@ def run_training(
         pointer: ModelPointer | None = None
         try:
             pointer = read_model_pointer(onnx_dir)
-        except ModelPointerError as exc:
+        except (ModelPointerError, OSError) as exc:
             log.warning("[RUST-EXPORT] unusable model pointer (%s); re-exporting", exc)
         if pointer is not None and _worker_pointer_is_usable(pointer, expected_version):
             current_weight_version = pointer.weight_version
@@ -1701,6 +1727,7 @@ def run_training(
                     search_kind=regime.search_kind,
                     gumbel_candidates=regime.gumbel_candidates,
                     search_backend=profile.search_backend,
+                    root_noise=regime.search_kind != "gumbel",
                 ),
                 max_plies=profile.max_plies,
                 temperature_plies=min(profile.temperature_plies, profile.max_plies),
@@ -1714,6 +1741,7 @@ def run_training(
                 encoder_version=encoder_version,
             )
             elapsed_minutes = _elapsed_minutes_now()
+            elapsed_before_collect = elapsed_minutes
             progress = (iteration + 1) / max(profile.iterations, 1)
             collect_started = time.monotonic()
             stream_context = StreamContext(
@@ -1852,6 +1880,11 @@ def run_training(
                     rng=play_rng,  # FS-5: the run's play stream, restored on resume
                     stream=stream_context,  # FS-6b: live per-move journal events
                 )
+                if profile.games_per_iteration > 0 and not games_this_iter:
+                    raise RuntimeError(
+                        f"data provider {provider.__class__.__name__} collected zero games "
+                        f"for iteration {iteration}; refusing to advance with no data"
+                    )
                 journal_slots += profile.games_per_iteration
                 game_claim_names = [None] * len(games_this_iter)
             collect_seconds = time.monotonic() - collect_started
@@ -1902,7 +1935,13 @@ def run_training(
                 # Never optimize/export a new weight version the fleet has not
                 # played: persist any claimed games already added, then retry
                 # the same iteration without advancing the iteration counter.
-                if games_this_iter or pending_claims or carry_claims:
+                if (
+                    games_this_iter
+                    or pending_claims
+                    or carry_claims
+                    or collect_seconds > 0.0
+                    or elapsed_minutes > elapsed_before_collect
+                ):
                     elapsed_minutes = _elapsed_minutes_now()
                     buffer_omitted: list[bool] = []
                     persisted_claims_out: list[list[str]] = []
@@ -2034,7 +2073,15 @@ def run_training(
                     "p_ul": p_ul,
                     "value_acc": value_acc,
                 }
-                journal.append({"kind": "metrics", "iteration": iteration, **health})
+                journal.append(
+                    {
+                        "kind": "metrics",
+                        "iteration": iteration,
+                        "regime": regime.name,
+                        "run_id": resolved_run_id,
+                        **health,
+                    }
+                )
                 log.info(
                     "[METRICS] iter %d: policy_ce %.3f entropy %.2f p_ul %.3f value_acc %.2f",
                     iteration, policy_ce, entropy, p_ul, value_acc,
@@ -2294,8 +2341,6 @@ def run_training(
                 iteration_games = 0
                 iteration_collect_seconds = 0.0
                 continue
-            last_snapshot_minute = max([elapsed_minutes, *due_markers])
-
             tag = _unique_checkpoint_tag(
                 paths.checkpoints,
                 f"ckpt-{summary.steps:06d}-{summary.games_played:04d}",
@@ -2650,7 +2695,12 @@ def run_training(
                 lambda fh, data=pending_gate_bytes: fh.write(data),
             )
             fsync_directory(paths.root)
+            # Refresh the wall clock AFTER the arena gate: gate runtime counts
+            # toward elapsed minutes and the snapshot marker must record the
+            # post-gate minute so a gate finishing just after a marker cannot
+            # leave the marker due for an immediate back-to-back gate.
             elapsed_minutes = _elapsed_minutes_now()
+            last_snapshot_minute = max([elapsed_minutes, *due_markers])
             buffer_omitted: list[bool] = []
             persisted_claims_out: list[list[str]] = []
             spool_claims_for_save, claim_distances = _spool_claim_state_for_save()
@@ -2774,9 +2824,14 @@ def _archive_selfplay_games(
             continue
         game_number = game_offset + index + 1
         ply_count = int(getattr(game, "ply_count", 0))
-        termination = getattr(game, "termination", None) or (
+        raw_termination = getattr(game, "termination", None)
+        termination = str(raw_termination) if raw_termination else (
             "max-plies" if ply_count >= profile.max_plies else "game-over"
         )
+        raw_opponent = getattr(game, "opponent", None)
+        opponent = str(raw_opponent) if raw_opponent else "self"
+        strength = str(raw_opponent) if raw_opponent else "self-play"
+        label = f"{run_id} self-play" if raw_opponent is None else f"{run_id} vs {opponent}"
         initial_fen = getattr(game, "opening_fen", None) or DEFAULT_INITIAL_FEN
         _archive_game_safe(
             db_path=db_path,
@@ -2784,13 +2839,13 @@ def _archive_selfplay_games(
             kind="selfplay",
             sans=list(getattr(game, "moves", ())),
             result=result,
-            termination=str(termination),
-            white=f"{run_id} self-play",
-            black=f"{run_id} self-play",
-            opponent="self",
-            strength="self-play",
+            termination=termination,
+            white=label,
+            black=label,
+            opponent=opponent,
+            strength=strength,
             model_id=run_id,
-            event=f"{run_id} self-play",
+            event=label,
             initial_fen=initial_fen,
         )
 

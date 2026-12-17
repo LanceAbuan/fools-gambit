@@ -242,9 +242,17 @@ class StockfishPlayer:
         """Get Stockfish's best move as UCI string."""
         def _inner():
             self._sync_engine_to_fen(board.fen())
-            if depth:
-                self._engine.set_depth(depth)
-            return self._engine.get_best_move()
+            if not depth:
+                return self._engine.get_best_move()
+            previous_depth = self._depth
+            self._engine.set_depth(depth)
+            try:
+                return self._engine.get_best_move()
+            finally:
+                try:
+                    self._engine.set_depth(previous_depth)
+                except Exception:
+                    pass
         try:
             return self._safe_call(_inner)
         except Exception:
@@ -490,20 +498,29 @@ class StockfishPlayer:
             legal_moves = list(board.legal_moves)
             eval_map = self.evaluate_legal_moves_batch(board, depth=self._depth)
 
-            # Position eval = best move eval (from the single search)
+            # Position eval = best move eval (from the single search). Both the
+            # position eval and emitted move evaluations are WHITE-positive,
+            # matching get_evaluation/get_top_moves; the engine's MultiPV map
+            # is mover-relative, so negate every value for Black to move.
             best_cp = max(eval_map.values()) if eval_map else 0
-            val = best_cp if board.turn == chess.WHITE else -best_cp
+            sign = 1 if board.turn == chess.WHITE else -1
+            val = sign * best_cp
 
             move_analysis = []
             for m in legal_moves:
                 uci = m.uci()
-                cp = eval_map.get(uci, 0)
+                cp_mover = eval_map.get(uci, 0)
                 move_analysis.append({
                     'san': board.san(m),
                     'uci': uci,
-                    'evaluation': cp,
+                    'evaluation': sign * cp_mover,
+                    '_mover_eval': cp_mover,
                 })
-            move_analysis.sort(key=lambda x: x['evaluation'], reverse=True)
+            # Preserve best-first ordering from the mover's perspective before
+            # dropping the helper key.
+            move_analysis.sort(key=lambda x: x['_mover_eval'], reverse=True)
+            for entry in move_analysis:
+                del entry['_mover_eval']
 
             # Top moves come from the same eval_map — no second search needed
             top_moves = []
@@ -566,11 +583,19 @@ class StockfishPlayer:
             except Exception:
                 break
         
+        if board.is_checkmate():
+            result = '1-0' if board.turn == chess.BLACK else '0-1'
+        elif board.is_insufficient_material() or board.is_fivefold_repetition() or board.can_claim_draw():
+            result = '1/2-1/2'
+        else:
+            result = '1/2-1/2'
+
         # Build PGN from a fresh board (one replay loop; the old two-loop
         # version pushed every SAN onto board2 first, so the PGN loop started
         # from the final position and produced an empty movetext).
         board2 = chess.Board()
         game = chess.pgn.Game()
+        game.headers["Result"] = result
         current = game
         for san in move_sans:
             try:
@@ -580,13 +605,6 @@ class StockfishPlayer:
             except Exception:
                 pass
         pgn = str(game)
-        
-        if board.is_checkmate():
-            result = '1-0' if board.turn == chess.BLACK else '0-1'
-        elif board.is_insufficient_material() or board.is_fivefold_repetition() or board.can_claim_draw():
-            result = '1/2-1/2'
-        else:
-            result = '1/2-1/2'
         
         return {
             'moves': move_sans,

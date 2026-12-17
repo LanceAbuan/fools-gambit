@@ -411,11 +411,13 @@ def _map_games(
                 raise
         return sequential
     results: list[SelfPlayResult | None] = [None] * num_games
+    failures: list[tuple[int, BaseException]] = []
 
     def _run(index: int) -> None:
         try:
             results[index] = play_one(index)
-        except Exception:
+        except Exception as exc:
+            failures.append((index, exc))
             _close_slot(index)
             log.exception("[PROVIDER] game %d failed and was skipped", index)
 
@@ -425,6 +427,9 @@ def _map_games(
             future.result()
     missing = [index for index, result in enumerate(results) if result is None]
     if missing:
+        if len(missing) == num_games:
+            first_error = failures[0][1] if failures else None
+            raise RuntimeError(f"all {num_games} provider games failed") from first_error
         log.warning("[PROVIDER] %d/%d games failed and were skipped", len(missing), num_games)
     return [result for result in results if result is not None]
 

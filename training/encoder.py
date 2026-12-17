@@ -293,29 +293,40 @@ def decode_index(board: chess.Board, index: int) -> chess.Move | None:
     if piece is None:
         return None
 
-    to_p: int
     promotion: chess.PieceType | None = None
+    from_rank = _sq_rank(from_p)
+    from_file = _sq_file(from_p)
     if plane >= _FIRST_UNDERPROMOTION_PLANE:
         if piece.piece_type != chess.PAWN:
             return None
         file_delta = (plane - _FIRST_UNDERPROMOTION_PLANE) // 3 - 1
         promotion = _UNDERPROMOTION_PIECES[(plane - _FIRST_UNDERPROMOTION_PLANE) % 3]
-        to_p = from_p + 8 + file_delta
+        dr, df = 1, file_delta
     elif plane >= _FIRST_KNIGHT_PLANE:
         dr, df = _KNIGHT_OFFSETS[plane - _FIRST_KNIGHT_PLANE]
-        to_p = from_p + dr * 8 + df
     else:
         direction, dist = divmod(plane, 7)
         dr, df = _DIRECTIONS[direction]
-        to_p = from_p + dr * (dist + 1) * 8 + df * (dist + 1)
+        dr *= dist + 1
+        df *= dist + 1
 
-    if not 0 <= to_p < 64:
+    to_rank = from_rank + dr
+    to_file = from_file + df
+    if not (0 <= to_rank < 8 and 0 <= to_file < 8):
         return None
+    to_p = to_rank * 8 + to_file
     to_sq = _from_perspective(to_p, flip)
     if piece.piece_type == chess.PAWN and _sq_rank(to_p) == 7 and promotion is None:
         promotion = chess.QUEEN
     move = chess.Move(from_sq, to_sq, promotion=promotion)
-    return move if move in board.legal_moves else None
+    if move not in board.legal_moves:
+        return None
+    try:
+        if encode_move(board, move) != index:
+            return None
+    except ValueError:
+        return None
+    return move
 
 
 def legal_move_map(board: chess.Board) -> dict[int, chess.Move]:

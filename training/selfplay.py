@@ -163,6 +163,18 @@ class BatchEvaluator:
         event.wait()  # blocks until worker sets the event — no GIL spinning
         return res_container['policy'], res_container['value']
 
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop the batching worker and wait briefly for it to exit.
+
+        Idempotent; safe to call from any thread. Callers must stop submitting
+        requests (and finish in-flight requests) before closing so waiting
+        callers are not left blocked on an event the worker will no longer set.
+        """
+        self.running = False
+        worker = self.worker
+        if worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=timeout)
+
 
 class MCTS:
     def __init__(self, model, stockfish=None, cpuct=1.0, noise_epsilon=0.25, noise_alpha=0.03, batch_size=512, use_stockfish=True, evaluator=None):
@@ -524,19 +536,6 @@ class SelfPlayGame:
                 'san': ex.get('san', ''),
             })
 
-        # Build PGN
-        game = chess.pgn.Game()
-        b = chess.Board()
-        current = game
-        for san in move_sans:
-            try:
-                move = b.parse_san(san)
-                current = current.add_variation(move)
-                b.push(move)
-            except Exception:  # noqa: BLE001 - legacy: tolerate PGN reparse drift
-                break
-        pgn = game.accept(chess.pgn.StringExporter())
-
         if board.is_checkmate():
             result = '1-0' if board.turn == chess.BLACK else '0-1'
         elif self.resigned_side == 'white':
@@ -548,6 +547,20 @@ class SelfPlayGame:
         else:
             # Game ended at max_moves without resolution — still a draw
             result = '1/2-1/2'
+
+        # Build PGN with the Result header set before export.
+        game = chess.pgn.Game()
+        game.headers["Result"] = result
+        b = chess.Board()
+        current = game
+        for san in move_sans:
+            try:
+                move = b.parse_san(san)
+                current = current.add_variation(move)
+                b.push(move)
+            except Exception:  # noqa: BLE001 - legacy: tolerate PGN reparse drift
+                break
+        pgn = game.accept(chess.pgn.StringExporter(headers=True))
 
         return {
             'examples': training_data,
@@ -849,6 +862,11 @@ class MCTSResult:
     # 4672 encoding (zeros off-policy, sums to 1). None for puct searches so
     # the flag-off self-play path is bit-identical to the pre-U1 pipeline.
     improved_policy: np.ndarray | None = None
+    # WP1: raw (unpruned) root visit counts. `visit_counts` may be pruned by
+    # forced playouts for the policy target; action sampling must use the raw
+    # counts. None means the search did not prune (sampling falls back to
+    # `visit_counts`).
+    raw_visit_counts: np.ndarray | None = None
 
 
 class Evaluator(Protocol):
@@ -1067,6 +1085,10 @@ class _Node:
     terminal: bool = False
     terminal_value: float = 0.0
     expanded: bool = False
+    # Un-noised policy probability from the NN (root Dirichlet noise only
+    # changes `prior`, the exploration prior). Gumbel candidate sampling and
+    # the Eq. 8/11 improved policy must use the raw policy prior.
+    raw_prior: float | None = None
 
     @property
     def value_mean(self) -> float:
@@ -1122,12 +1144,14 @@ class MCTSSearch:
         for _ in range(sims):
             self._simulate(root, board.copy())
 
-        visit_counts = np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32)
+        raw_visit_counts = np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32)
         for child in root.children:
-            visit_counts[encode_move(board, child.move)] = float(child.visit_count)
+            raw_visit_counts[encode_move(board, child.move)] = float(child.visit_count)
+        visit_counts = raw_visit_counts.copy()
 
         # WP1 (KataGo): policy target pruning — subtract the forced-playout
         # share from non-best root children (never below 1; drop at <=1).
+        # The raw counts stay on the result for action sampling.
         if self.config.forced_playouts and root.children:
             best_child = max(root.children, key=lambda c: c.visit_count)
             total = float(max(root.visit_count, 1))
@@ -1142,7 +1166,7 @@ class MCTSSearch:
                 visit_counts[encode_move(board, child.move)] = 0.0 if kept <= 1.0 else kept
 
         best = max(root.children, key=lambda c: c.visit_count)
-        return MCTSResult(visit_counts, root.value_mean, best.move, True)
+        return MCTSResult(visit_counts, root.value_mean, best.move, True, None, raw_visit_counts)
 
     # -- internals ---------------------------------------------------------
 
@@ -1262,8 +1286,14 @@ class MCTSSearch:
                 + self.config.dirichlet_epsilon * noise
             )
 
-        for index, prior in zip(legal_indices, priors):
-            node.children.append(_Node(move=legal_map[index], prior=float(prior)))
+        for index, raw_prior, prior in zip(legal_indices, probs, priors):
+            node.children.append(
+                _Node(
+                    move=legal_map[index],
+                    prior=float(prior),
+                    raw_prior=float(raw_prior),
+                )
+            )
         node.expanded = True
         return value, False
 
@@ -1283,7 +1313,11 @@ class MCTSSearch:
         """
         cfg = self.config
         root = _Node(move=None, prior=0.0)
-        root_value, _ = self._evaluate_and_expand(root, board, add_root_noise=cfg.root_noise)
+        # Dirichlet root noise is a PUCT exploration device and must not be
+        # consumed/recorded by the Gumbel path (it would consume the shared
+        # RNG stream before candidate sampling even though raw priors are
+        # used for Eq. 8/11).
+        root_value, _ = self._evaluate_and_expand(root, board, add_root_noise=False)
         if root.terminal:
             return MCTSResult(
                 np.zeros(NUM_POLICY_MOVES_V2, dtype=np.float32), root.terminal_value, None, False
@@ -1299,8 +1333,12 @@ class MCTSSearch:
             return MCTSResult(visit_counts, root_value, legal_children[0].move, True, one_hot)
 
         rng = self._rng if self._rng is not None else np.random.default_rng()
-        # Prior logits (post-noise when root_noise is on - the mctx pattern).
-        priors = np.array([max(child.prior, 1e-9) for child in legal_children], dtype=np.float64)
+        # Prior logits from the RAW policy probabilities (never the Dirichlet
+        # exploration prior): root noise must not leak into policy targets or
+        # action selection.
+        priors = np.array(
+            [max(_raw_prior(child), 1e-9) for child in legal_children], dtype=np.float64
+        )
         logits = np.log(priors)
         logits -= logits.max()
         gumbel = rng.gumbel(size=len(legal_children))
@@ -1381,7 +1419,9 @@ class MCTSSearch:
         mapping the [-1, 1] value range onto [0, 1] (mctx convention; paper
         chess values c_visit=50, c_scale=1.0).
         """
-        logits = np.log(np.array([max(c.prior, 1e-9) for c in cand], dtype=np.float64))
+        logits = np.log(
+            np.array([max(_raw_prior(c), 1e-9) for c in cand], dtype=np.float64)
+        )
         completed = self._completed_q(cand, root_value)
         q01 = (completed + 1.0) / 2.0
         max_n = int(visits.max()) if visits.size else 0
@@ -1429,7 +1469,9 @@ class MCTSSearch:
         the target - the paper and mctx both use the prior logits (the task
         brief's 'gumbel logits' wording is a documented deviation).
         """
-        logits = np.log(np.array([max(c.prior, 1e-9) for c in legal_children], dtype=np.float64))
+        logits = np.log(
+            np.array([max(_raw_prior(c), 1e-9) for c in legal_children], dtype=np.float64)
+        )
         completed = self._completed_q(legal_children, root_value)
         q01 = (completed + 1.0) / 2.0
         scale = (self.config.gumbel_c_visit + max_n) * self.config.gumbel_c_scale
@@ -1589,8 +1631,18 @@ def game_outcome(board: chess.Board, resigned_side: str | None = None) -> tuple[
     return 0.0, result_str
 
 
+def _raw_prior(child: _Node) -> float:
+    """Un-noised policy probability for Gumbel scoring (legacy fallback prior)."""
+    return child.raw_prior if child.raw_prior is not None else child.prior
+
+
 def build_pgn(sans: Sequence[str], result_str: str) -> str:
-    """Render a SAN move list as a minimal PGN string with the result header."""
+    """Render a SAN move list as a minimal PGN string with the result header.
+
+    ``StringExporter(headers=True)`` is required in python-chess: passing
+    ``headers=None`` is falsy and silently omits ALL headers, including the
+    Result header set below.
+    """
     game = chess.pgn.Game()
     node = game
     replay = chess.Board()
@@ -1599,7 +1651,7 @@ def build_pgn(sans: Sequence[str], result_str: str) -> str:
         node = node.add_variation(move)
         replay.push(move)
     game.headers["Result"] = result_str
-    return str(game.accept(chess.pgn.StringExporter(headers=None, variations=False, comments=False)))
+    return str(game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False)))
 
 
 def finalize_game_examples(
@@ -1684,16 +1736,27 @@ def self_play_game(
         legal_map = legal_move_map(board)
         # U1: gumbel results carry the Eq. 11 improved policy; it replaces the
         # visit distribution as the training target and the sampling basis.
-        basis = result.improved_policy if result.improved_policy is not None else result.visit_counts
-        total = basis.sum()
-        policy = basis / total if total > 0 else np.zeros_like(basis)
+        if result.improved_policy is not None:
+            target_basis = result.improved_policy
+            sampling_basis = result.improved_policy
+        else:
+            target_basis = result.visit_counts
+            # WP1: forced playouts prune `visit_counts` only for the policy
+            # target; action sampling uses the raw root visit counts.
+            sampling_basis = (
+                result.raw_visit_counts
+                if result.raw_visit_counts is not None
+                else result.visit_counts
+            )
+        total = target_basis.sum()
+        policy = target_basis / total if total > 0 else np.zeros_like(target_basis)
         temperature = config.temperature if ply < config.temperature_plies else 0.0
         if result.improved_policy is not None and temperature <= 1e-6:
             gumbel_move = result.chosen_move
             assert gumbel_move is not None, "gumbel search returned no action on a live position"
             move = gumbel_move  # A_{n+1}: the gumbel action (paper sec 3)
         else:
-            move = select_move_from_visits(basis, legal_map, temperature, rng)
+            move = select_move_from_visits(sampling_basis, legal_map, temperature, rng)
 
         # Resignation happens before recording the example/SAN: a resigned
         # game must keep moves, examples, PGN and stream ply counts aligned.
