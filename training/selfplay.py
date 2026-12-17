@@ -779,6 +779,10 @@ class SearchConfig:
     fp_k: float = 2.0
 
     def __post_init__(self) -> None:
+        if self.search_kind not in ("puct", "gumbel"):
+            raise ValueError(
+                f"search_kind must be 'puct' or 'gumbel', got {self.search_kind!r}"
+            )
         if self.search_backend not in ("python", "rust"):
             raise ValueError(
                 f"search_backend must be 'python' or 'rust', got {self.search_backend!r}"
@@ -788,6 +792,49 @@ class SearchConfig:
                 "search_backend='rust' implements the PUCT root policy only; "
                 f"got search_kind={self.search_kind!r} (gumbel stays python-only)"
             )
+        if (
+            isinstance(self.num_simulations, bool)
+            or not isinstance(self.num_simulations, int)
+            or self.num_simulations < 1
+        ):
+            raise ValueError(
+                f"num_simulations must be a positive integer, got {self.num_simulations!r}"
+            )
+        if (
+            isinstance(self.gumbel_candidates, bool)
+            or not isinstance(self.gumbel_candidates, int)
+            or self.gumbel_candidates < 1
+        ):
+            raise ValueError(
+                f"gumbel_candidates must be >= 1, got {self.gumbel_candidates!r}"
+            )
+        for name in (
+            "cpuct",
+            "dirichlet_alpha",
+            "dirichlet_epsilon",
+            "gumbel_c_visit",
+            "gumbel_c_scale",
+            "fp_k",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a finite number, got {value!r}")
+            if not math.isfinite(float(value)):
+                raise ValueError(f"{name} must be finite, got {value!r}")
+        if self.cpuct < 0.0:
+            raise ValueError(f"cpuct must be >= 0, got {self.cpuct!r}")
+        if self.dirichlet_alpha <= 0.0:
+            raise ValueError(f"dirichlet_alpha must be > 0, got {self.dirichlet_alpha!r}")
+        if not 0.0 <= self.dirichlet_epsilon <= 1.0:
+            raise ValueError(
+                f"dirichlet_epsilon must be in [0, 1], got {self.dirichlet_epsilon!r}"
+            )
+        if self.gumbel_c_visit <= 0.0:
+            raise ValueError(f"gumbel_c_visit must be > 0, got {self.gumbel_c_visit!r}")
+        if self.gumbel_c_scale <= 0.0:
+            raise ValueError(f"gumbel_c_scale must be > 0, got {self.gumbel_c_scale!r}")
+        if self.fp_k < 0.0:
+            raise ValueError(f"fp_k must be >= 0, got {self.fp_k!r}")
 
 
 @dataclass(frozen=True)
@@ -1259,6 +1306,10 @@ class MCTSSearch:
         gumbel = rng.gumbel(size=len(legal_children))
 
         m = min(cfg.gumbel_candidates, len(legal_children))
+        if m < 1:
+            raise ValueError(
+                f"gumbel search needs at least one candidate, got gumbel_candidates={cfg.gumbel_candidates!r}"
+            )
         top = np.argsort(gumbel + logits)[::-1][:m]
         cand: list[_Node] = [legal_children[i] for i in top]
         cand_g = gumbel[top]
@@ -1266,6 +1317,8 @@ class MCTSSearch:
         visits = np.zeros(m, dtype=np.int64)
         budget = sims
         survivors = list(range(m))  # candidate order == (g + logits) descending
+        if not survivors:
+            raise ValueError("gumbel search produced an empty candidate set")
         while budget > 0 and len(survivors) > 1:
             if len(survivors) == 2:
                 per_action = max(1, budget // 2)
@@ -1342,24 +1395,21 @@ class MCTSSearch:
         the child's own side to move, hence the negation); unvisited actions
         are imputed with the mixed value of paper Appendix D (mctx
         qtransform_completed_by_mix_value): (raw_value + sum_N * weighted_q)
-        / (sum_N + 1) with weighted_q the prior-weighted mean over visited
-        actions.
+        / (sum_N + 1) with weighted_q the VISIT-weighted mean over visited
+        actions; with no visits the mixed value is root_value.
         """
         q = np.zeros(len(children), dtype=np.float64)
         unvisited: list[int] = []
         sum_n = 0
         weighted = 0.0
-        sum_probs = 0.0
         for i, child in enumerate(children):
             if child.visit_count > 0:
                 q[i] = -child.value_mean
-                prior = max(child.prior, 1e-9)
                 sum_n += child.visit_count
-                weighted += prior * q[i]
-                sum_probs += prior
+                weighted += child.visit_count * q[i]
             else:
                 unvisited.append(i)
-        weighted_q = weighted / sum_probs if sum_probs > 0 else 0.0
+        weighted_q = weighted / sum_n if sum_n > 0 else float(root_value)
         mixed = (root_value + sum_n * weighted_q) / (sum_n + 1)
         for i in unvisited:
             q[i] = mixed
@@ -1403,16 +1453,26 @@ def select_move_from_visits(
 
     tau -> 0 degenerates to argmax; tau = 1 samples proportionally to visits.
     """
-    if temperature <= 1e-6:
-        best_index = max(legal_map, key=lambda idx: visit_counts[idx])
-        return legal_map[best_index]
     indices = list(legal_map.keys())
     counts = np.array([visit_counts[idx] for idx in indices], dtype=np.float64)
-    powered = counts ** (1.0 / temperature)
-    total = powered.sum()
-    if total <= 0:
+    if temperature <= 1e-6:
+        best_index = max(indices, key=lambda idx: visit_counts[idx])
+        return legal_map[best_index]
+    if counts.size == 0 or float(counts.max()) <= 0.0:
         return legal_map[indices[0]]
-    probs = powered / total
+    # Compute in log space: counts ** (1/temperature) overflows to inf for
+    # small temperatures (and inf/inf becomes nan -> invalid probabilities).
+    # Shifting by the max logit turns tiny temperatures into a stable argmax.
+    log_counts = np.full(counts.shape, -np.inf, dtype=np.float64)
+    positive = counts > 0.0
+    log_counts[positive] = np.log(counts[positive]) / float(temperature)
+    log_counts -= float(log_counts.max())
+    probs = np.exp(log_counts)
+    total = float(probs.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        best_index = max(indices, key=lambda idx: visit_counts[idx])
+        return legal_map[best_index]
+    probs /= total
     generator = rng if rng is not None else np.random.default_rng()
     chosen = int(generator.choice(len(probs), p=probs))
     return legal_map[indices[chosen]]
@@ -1914,6 +1974,8 @@ def play_match_game(
         if record_sans is not None:
             record_sans.append(board.san(outcome.chosen_move))
         board.push(outcome.chosen_move)
+    if board.is_game_over(claim_draw=True):
+        termination = "game-over"
     result = board.result(claim_draw=True)
     if result == "*":
         result = "1/2-1/2"  # capped games score as draws (arena aggregation)

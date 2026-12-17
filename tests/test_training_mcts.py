@@ -418,12 +418,13 @@ class TestLegacySignAndResignFixes:
         class FakeEngine:
             def __init__(self):
                 self.parameter_updates = []
+                self.depths = []
 
             def set_fen_position(self, fen):
                 pass
 
             def set_depth(self, depth):
-                pass
+                self.depths.append(depth)
 
             def update_engine_parameters(self, params):
                 self.parameter_updates.append(dict(params))
@@ -444,8 +445,92 @@ class TestLegacySignAndResignFixes:
         assert evals["e2e4"] == pytest.approx(30.0)
         assert evals["d2d4"] == pytest.approx(20000.0)
         assert len(evals) == len(list(board.legal_moves))
-        assert evals["a2a3"] == 0
+        # Omitted moves are filled with the worst observed eval (not 0.0,
+        # which would look best when all observed evals are negative).
+        assert evals["a2a3"] == pytest.approx(30.0)
         assert any(update.get("MultiPV") == 1 for update in engine.parameter_updates)
+        # Batch-local depth is restored to the player's configured depth.
+        assert engine.depths == [11, 10]
+
+    def test_stockfish_batch_eval_fills_omitted_moves_conservatively(self):
+        import threading
+
+        from training.stockfish_engine import StockfishPlayer
+
+        player = StockfishPlayer.__new__(StockfishPlayer)
+        player._lock = threading.RLock()
+        player._depth = 10
+        player._cached_fen = None
+        player._cached_board = None
+
+        class FakeEngine:
+            def set_fen_position(self, fen):
+                pass
+
+            def set_depth(self, depth):
+                pass
+
+            def update_engine_parameters(self, params):
+                pass
+
+            def get_top_moves(self, num):
+                return [{"Move": "e2e4", "Centipawn": -80, "Mate": None}]
+
+        player._engine = FakeEngine()
+        board = chess.Board()
+        evals = player.evaluate_legal_moves_batch(board)
+        assert len(evals) == len(list(board.legal_moves))
+        assert evals["e2e4"] == pytest.approx(-80.0)
+        assert all(value == pytest.approx(-80.0) for value in evals.values())
+
+    def test_stockfish_get_evaluation_failure_is_none(self):
+        import threading
+
+        from training.stockfish_engine import StockfishPlayer
+
+        player = StockfishPlayer.__new__(StockfishPlayer)
+        player._lock = threading.RLock()
+        player._cached_fen = None
+        player._cached_board = None
+
+        class DeadEngine:
+            def set_fen_position(self, fen):
+                pass
+
+            def get_evaluation(self):
+                raise RuntimeError("engine died")
+
+        restarts = []
+        player._engine = DeadEngine()
+        player._restart = lambda: restarts.append(True)
+        board = chess.Board()
+        assert player.get_evaluation(board) is None
+        assert restarts == [True]
+        assert player.get_evaluation_normalized(board) is None
+        assert len(restarts) == 2
+
+    def test_stockfish_play_game_builds_pgn_with_moves(self):
+        import threading
+
+        from training.stockfish_engine import StockfishPlayer
+
+        player = StockfishPlayer.__new__(StockfishPlayer)
+        player._lock = threading.RLock()
+        player._depth = 10
+        player._cached_fen = None
+        player._cached_board = None
+
+        class FakeEngine:
+            def set_fen_position(self, fen):
+                pass
+
+            def get_best_move(self):
+                return "e2e4"
+
+        player._engine = FakeEngine()
+        out = player.play_game(opponent_move_fn=lambda board: "e7e5", max_moves=2)
+        assert out["moves"] == ["e4", "e5"]
+        assert "e4" in out["pgn"] and "e5" in out["pgn"]
 
     def test_stop_engine_process_quits_or_kills_stuck_engine(self):
         import time
@@ -551,6 +636,40 @@ class TestSelfPlayDriver:
         assert result in ("1-0", "0-1", "1/2-1/2")
         assert termination == "max-plies"  # 6 plies cannot finish a real game
         assert len(white_eval.calls) > 0 and len(black_eval.calls) > 0
+
+    def test_play_match_game_terminal_on_last_ply_is_game_over(self):
+        """A checkmate delivered on the final allowed ply must not label max-plies."""
+        class MatePref:
+            def evaluate(self, boards):
+                logits = np.zeros((len(boards), 4672), dtype=np.float32)
+                for i, board in enumerate(boards):
+                    for index, move in legal_move_map(board).items():
+                        if move == chess.Move.from_uci("d1d8"):
+                            logits[i, index] = 50.0
+                return logits, np.zeros(len(boards), dtype=np.float32)
+
+        result, termination = play_match_game(
+            MatePref(),
+            MatePref(),
+            num_simulations=1,
+            max_plies=1,
+            opening_fen=MATE_IN_1_FEN,
+        )
+        assert result == "1-0"
+        assert termination == "game-over"
+
+    def test_select_move_from_visits_tiny_temperature_is_stable(self):
+        board = chess.Board()
+        legal_map = legal_move_map(board)
+        indices = list(legal_map)
+        counts = np.zeros(4672, dtype=np.float64)
+        counts[indices[0]] = 1000.0
+        counts[indices[1]] = 1.0
+        with np.errstate(over="raise", invalid="raise"):
+            move = select_move_from_visits(counts, legal_map, 1e-5, rng=np.random.default_rng(0))
+        assert move == legal_map[indices[0]]
+        empty = np.zeros(4672, dtype=np.float64)
+        assert select_move_from_visits(empty, legal_map, 1.0, rng=np.random.default_rng(0)) == legal_map[indices[0]]
 
     def test_match_game_respects_max_plies_and_finishes_games(self):
         """A position with a forced mate finishes with the right result."""

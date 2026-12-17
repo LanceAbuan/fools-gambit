@@ -60,7 +60,7 @@ from .ladder import (
     update_match_pair,
 )
 from .ledger import ArenaLedger, LedgerEntry, MetricsWriter, recompute_elos, recompute_glickos
-from .model import GambitNet, ModelConfig
+from .model import NUM_POLICY_MOVES_V2, GambitNet, ModelConfig
 from .openings import gate_opening_seed
 from .regimes import (
     MAX_PARALLEL_GAMES,
@@ -83,6 +83,7 @@ from .resume import (
 )
 from .rust_workers import (
     CLAIM_KEY,
+    ModelPointer,
     ModelPointerError,
     ack_spool_claims_status,
     claim_names,
@@ -265,11 +266,28 @@ class TrainingProfile:
                 f"selfplay_backend must be 'python' or 'rust_workers', "
                 f"got {self.selfplay_backend!r}"
             )
-        if self.selfplay_backend == "rust_workers" and self.model.in_channels != NUM_PLANES_V2:
-            raise ValueError(
-                "selfplay_backend='rust_workers' requires the 104-plane v2 "
-                f"encoder model, got in_channels={self.model.in_channels}"
-            )
+        if self.selfplay_backend == "rust_workers":
+            if self.model.in_channels != NUM_PLANES_V2:
+                raise ValueError(
+                    "selfplay_backend='rust_workers' requires the 104-plane v2 "
+                    f"encoder model, got in_channels={self.model.in_channels}"
+                )
+            if self.model.value_head != "wdl":
+                raise ValueError(
+                    "selfplay_backend='rust_workers' requires the WDL value head "
+                    f"(value_head='wdl'), got value_head={self.model.value_head!r}"
+                )
+            if self.model.policy_moves != NUM_POLICY_MOVES_V2:
+                raise ValueError(
+                    "selfplay_backend='rust_workers' requires the 4672-move policy "
+                    f"head, got policy_moves={self.model.policy_moves}"
+                )
+            if self.censored_value_policy != "root":
+                raise ValueError(
+                    "selfplay_backend='rust_workers' emits root-value labels for "
+                    "ply-capped games; censored_value_policy must be 'root', got "
+                    f"{self.censored_value_policy!r}"
+                )
         if self.model.in_channels == NUM_PLANES_V2:
             # The Rust search bridge passes leaf FENs without move history, so
             # a v2 (104-plane) evaluator would see zeroed history planes.
@@ -865,6 +883,50 @@ def _iteration_lr(
     return base
 
 
+def _worker_pointer_is_usable(pointer: ModelPointer, expected_version: int) -> bool:
+    """True when latest.json matches the restored state version and its model file.
+
+    A pointer is only trusted after the referenced ONNX file exists, is
+    readable, and hashes to the pointer's recorded sha256, and its version
+    matches the version corresponding to the restored training state.
+    """
+    if pointer.weight_version != expected_version:
+        log.warning(
+            "[RUST-EXPORT] pointer v%d does not match restored state v%d",
+            pointer.weight_version,
+            expected_version,
+        )
+        return False
+    try:
+        if not pointer.path.is_file():
+            log.warning(
+                "[RUST-EXPORT] pointer v%d names missing model file %s",
+                pointer.weight_version,
+                pointer.path,
+            )
+            return False
+        digest = hashlib.sha256()
+        with open(pointer.path, "rb") as handle:
+            while block := handle.read(1 << 20):
+                digest.update(block)
+    except OSError as exc:
+        log.warning(
+            "[RUST-EXPORT] pointer v%d model file %s is unreadable: %s",
+            pointer.weight_version,
+            pointer.path,
+            exc,
+        )
+        return False
+    if digest.hexdigest() != pointer.sha256:
+        log.warning(
+            "[RUST-EXPORT] pointer v%d model file %s failed sha256 verification",
+            pointer.weight_version,
+            pointer.path.name,
+        )
+        return False
+    return True
+
+
 def _effective_profile_metadata(
     profile: TrainingProfile,
     *,
@@ -1147,9 +1209,13 @@ def run_training(
             restored.games_played,
         )
         restored_journal_slots = restored.journal_slots
+        restored_iteration_games = restored.iteration_games
+        restored_iteration_collect_seconds = restored.iteration_collect_seconds
     else:
         iteration_start = 0
         restored_journal_slots = 0
+        restored_iteration_games = 0
+        restored_iteration_collect_seconds = 0.0
         if is_resume:
             log.warning(
                 "[RESUME] no persisted state for run %s â€” starting from iteration 0", resolved_run_id
@@ -1435,12 +1501,16 @@ def run_training(
     pending_claim_starts: dict[str, int] = {}
     carry_claims: list[str] = []
     total_buffer_examples = len(buffer)
-    if rust_backend:
-        committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
-        if not isinstance(committed_claims, (list, tuple)):
-            committed_claims = []
+    committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
+    if not isinstance(committed_claims, (list, tuple)):
+        committed_claims = []
+    committed_claim_names = [str(name) for name in committed_claims]
+    # Always reconcile claims against the persisted state/spool, independent of
+    # the CURRENT backend: resuming a rust_workers lineage under python must
+    # still commit/requeue its claimed files before the next state save.
+    if rust_backend or committed_claim_names or (spool_dir / "inbox").is_dir():
         _requeued, _moved, failed_committed = recover_spool_claims_status(
-            spool_dir, [str(name) for name in committed_claims]
+            spool_dir, committed_claim_names
         )
         # Committed claims whose move to processed/ failed remain in claimed/;
         # keep carrying them in future states until acknowledgement succeeds.
@@ -1517,30 +1587,49 @@ def run_training(
         # Resume must restore the staleness horizon too: otherwise the first
         # post-resume drain accepts arbitrarily old spool games. A fresh run
         # has no pointer yet, which means "no horizon" rather than a crash.
+        # An existing pointer is trusted only when its version matches the
+        # restored state and its referenced model exists, is readable, and
+        # hashes to the recorded sha256; otherwise publish the restored model.
+        expected_version = max(summary.steps, 0)
+        pointer: ModelPointer | None = None
         try:
             pointer = read_model_pointer(onnx_dir)
-            current_weight_version = pointer.weight_version if pointer is not None else -1
-        except ModelPointerError:
-            current_weight_version = -1
-        if current_weight_version < 0:
-            # Fresh rust_workers run: workers wait for latest.json and the
-            # trainer waits for the spool, so publish the initial model BEFORE
-            # entering the collect loop.
+        except ModelPointerError as exc:
+            log.warning("[RUST-EXPORT] unusable model pointer (%s); re-exporting", exc)
+        if pointer is not None and _worker_pointer_is_usable(pointer, expected_version):
+            current_weight_version = pointer.weight_version
+        else:
+            if pointer is not None:
+                log.warning(
+                    "[RUST-EXPORT] existing pointer v%d cannot be trusted for restored "
+                    "state v%d; re-exporting restored model",
+                    pointer.weight_version,
+                    expected_version,
+                )
+            # Fresh/invalid pointer: workers wait for latest.json and the
+            # trainer waits for the spool, so publish the model BEFORE entering
+            # the collect loop. Export failure is fatal (non-zero exit) rather
+            # than leaving workers deadlocked forever.
             try:
                 pointer = export_model_to_onnx(
                     model,
                     onnx_dir,
-                    weight_version=max(summary.steps, 0),
+                    weight_version=expected_version,
                 )
-                current_weight_version = pointer.weight_version
-                prune_exported_models(onnx_dir)
-                log.info(
-                    "[RUST-EXPORT] initial v%d -> %s",
-                    pointer.weight_version,
-                    pointer.path.name,
+            except Exception:
+                log.error(
+                    "[RUST-EXPORT] initial export v%d failed; aborting before collect",
+                    expected_version,
+                    exc_info=True,
                 )
-            except Exception as exc:  # noqa: BLE001 - export must not kill training
-                log.error("[RUST-EXPORT] initial export failed: %s", exc)
+                raise
+            current_weight_version = pointer.weight_version
+            prune_exported_models(onnx_dir)
+            log.info(
+                "[RUST-EXPORT] initial v%d -> %s",
+                pointer.weight_version,
+                pointer.path.name,
+            )
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
     queued_evaluator: QueuedNNEvaluator | None = None
     provider = build_data_provider(regime)
@@ -1586,9 +1675,10 @@ def run_training(
 
         iteration = iteration_start
         # Valid fresh games already collected for the current iteration across
-        # starved rust-spool retries (reset after each completed iteration).
-        iteration_games = 0
-        iteration_collect_seconds = 0.0
+        # starved rust-spool retries (persisted on starved saves, reset after
+        # each completed iteration).
+        iteration_games = restored_iteration_games
+        iteration_collect_seconds = restored_iteration_collect_seconds
         while iteration < profile.iterations:
             # --- collect (provider-driven, Â§5.2) ----------------------------
             _beat(
@@ -1847,6 +1937,8 @@ def run_training(
                         buffer_omitted_out=buffer_omitted,
                         spool_claim_distances_from_end=claim_distances,
                         committed_claims_out=persisted_claims_out,
+                        iteration_games=iteration_games,
+                        iteration_collect_seconds=iteration_collect_seconds,
                     )
                     _handle_claim_commit(
                         persisted_claims_out,

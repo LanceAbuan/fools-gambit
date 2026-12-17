@@ -26,7 +26,13 @@ from training.regimes import (
     get_regime,
 )
 from training.selfplay import BatchNNEvaluator, SearchConfig, SelfPlayConfig, SelfPlayResult
-from training.sf_data import sf_skill_for_progress, skill_share_plan
+from training.sf_data import (
+    _normalized_eval_from_mover_perspective,
+    distill_game,
+    play_nn_vs_sf,
+    sf_skill_for_progress,
+    skill_share_plan,
+)
 from training.stockfish_engine import TOOLS_DIR, resolve_stockfish_path
 
 POLICY_MOVES = 4672
@@ -337,6 +343,82 @@ class TestFinetuneProvider:
         provider = FinetuneProvider()
         provider.close()  # no engine, must not raise
         assert SelfPlayProvider().close() is None
+
+
+class _ConstEval:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def evaluate(self, boards):
+        n = len(boards)
+        return np.zeros((n, 4672), dtype=np.float32), np.full(n, self.value, dtype=np.float32)
+
+
+class TestSFDataRobustness:
+    def test_play_nn_vs_sf_capped_game_uses_root_censored_values(self):
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+            censored_value_policy="root",
+        )
+        result = play_nn_vs_sf(
+            _ConstEval(0.5), FakeSF(), chess.WHITE, config, skill=2,
+            rng=np.random.default_rng(1),
+        )
+        assert result.examples
+        assert all(ex.value == pytest.approx(-0.5) for ex in result.examples)
+
+    def test_distill_capped_fallback_uses_root_censored_values(self):
+        class NullEvalSF(FakeSF):
+            def get_evaluation(self, board: chess.Board) -> int | None:
+                self.eval_calls += 1
+                return None
+
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+            censored_value_policy="root",
+        )
+        result = distill_game(
+            _ConstEval(0.5), NullEvalSF(), config, rng=np.random.default_rng(2)
+        )
+        assert result.examples
+        assert any(ex.policy.sum() > 0 for ex in result.examples)
+        assert all(ex.value == pytest.approx(-0.5) for ex in result.examples)
+
+    def test_invalid_engine_uci_falls_back_instead_of_crashing(self):
+        class InvalidUciSF(FakeSF):
+            def get_move(self, board: chess.Board, depth: int | None = None) -> str | None:
+                self.move_calls += 1
+                return "not-a-uci"
+
+        config = SelfPlayConfig(
+            search=SearchConfig(num_simulations=2, root_noise=False),
+            max_plies=4,
+            temperature_plies=0,
+            censored_value_policy="root",
+        )
+        game = play_nn_vs_sf(
+            _ConstEval(0.0), InvalidUciSF(), chess.WHITE, config, skill=2,
+            rng=np.random.default_rng(3),
+        )
+        assert game.moves and game.ply_count == len(game.moves)
+        distill = distill_game(
+            _ConstEval(0.0), InvalidUciSF(), config, rng=np.random.default_rng(4)
+        )
+        assert distill.moves and len(distill.examples) == len(distill.moves)
+        assert _normalized_eval_from_mover_perspective(
+            InvalidUciSF(), chess.Board()
+        ) == pytest.approx(50 / 2000.0)
+
+    def test_normalized_eval_returns_none_on_engine_failure(self):
+        class FailedEvalSF(FakeSF):
+            def get_evaluation(self, board: chess.Board) -> int | None:
+                return None
+
+        assert _normalized_eval_from_mover_perspective(FailedEvalSF(), chess.Board()) is None
 
 
 def test_sf_data_gumbel_helpers_use_improved_policy_and_chosen_move():

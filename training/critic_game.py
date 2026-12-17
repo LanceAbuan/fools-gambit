@@ -53,6 +53,8 @@ class CriticGame:
             # returns white-positive values; negate for Black to match the
             # mover-perspective training target convention).
             current_eval = self.stockfish.get_evaluation(board)
+            if current_eval is None:
+                current_eval = 0  # engine unavailable: preserve legacy fallback
             if board.turn == chess.BLACK:
                 current_eval = -current_eval
 
