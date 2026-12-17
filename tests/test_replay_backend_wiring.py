@@ -1,6 +1,7 @@
 """Phase F slice F-3: replay backend selection + run-state RNG persistence."""
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -166,4 +167,57 @@ def test_resume_refuses_replay_backend_switch(tmp_path):
             data_dir=tmp_path / "data",
             resume=True,
             replay_backend="engine",
+        )
+
+
+def test_engine_run_records_backend_and_refuses_legacy_resume(tmp_path):
+    """The reverse switch is refused too, and the backend is stamped in run.json."""
+    profile = replace(SMOKE_PROFILE, iterations=1)
+    run_training(
+        profile,
+        run_id="engine-bind",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+        replay_backend="engine",
+    )
+    meta_path = tmp_path / "runs" / "scratch" / "engine-bind" / "run.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["effective_profile"]["replay_backend"] == "engine"
+
+    with pytest.raises(ValueError, match="replay_backend"):
+        run_training(
+            profile,
+            run_id="engine-bind",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            resume=True,
+            replay_backend="legacy",
+        )
+
+
+def test_prebinding_engine_state_still_refuses_legacy_resume(tmp_path):
+    """A pre-binding engine state (no key, but has RNG state) infers 'engine'."""
+    profile = replace(SMOKE_PROFILE, iterations=1)
+    run_training(
+        profile,
+        run_id="prebind-engine",
+        base_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+        replay_backend="engine",
+    )
+    paths = create_run(get_regime("scratch"), "prebind-engine", base_dir=tmp_path / "runs")
+    state_path = next(paths.state.glob("state-*.pt"))
+    state = torch.load(state_path, map_location="cpu", weights_only=False)
+    state.pop("replay_backend", None)
+    assert state["replay_rng_state"] is not None
+    torch.save(state, state_path)
+
+    with pytest.raises(ValueError, match="replay_backend"):
+        run_training(
+            profile,
+            run_id="prebind-engine",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            resume=True,
+            replay_backend="legacy",
         )
