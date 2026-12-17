@@ -530,7 +530,7 @@ async def _opponent_turn(session: Session) -> None:
                 await asyncio.wait_for(
                     asyncio.shield(future), timeout=OPPONENT_CANCEL_DRAIN_S
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - cancellation drain is best-effort
                 log.debug(
                     "opponent worker still running after cancel for %s", session.id
                 )

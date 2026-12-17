@@ -956,9 +956,7 @@ async def shutdown() -> bool:
     if executor is not None:
         executor.shutdown(wait=False, cancel_futures=True)
     if proc is None:
-        if await asyncio.to_thread(_force_drop_engine):
-            return True
-        return False
+        return bool(await asyncio.to_thread(_force_drop_engine))
     try:
         await asyncio.wait_for(asyncio.to_thread(proc.quit), stockfish.QUIT_TIMEOUT_S)
     except Exception:
