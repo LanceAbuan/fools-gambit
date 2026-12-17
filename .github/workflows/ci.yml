@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   pull_request:
 
 jobs:
@@ -80,17 +80,22 @@ jobs:
             # Export/benchmark tooling imports onnxruntime directly; fail fast
             # when the declared dependency is missing from the environment.
             uv run python -c "import onnxruntime; print('onnxruntime', onnxruntime.__version__)"
+            # Resolve the ONNX Runtime shared library from the installed
+            # Python package so the Rust ORT/selfplay tests never skip on
+            # Linux (the Rust job exports the same variable).
+            ORT_DYLIB_PATH="$(uv run python -c "import onnxruntime, pathlib; capi=pathlib.Path(onnxruntime.__file__).resolve().parent/'capi'; patterns=('onnxruntime.dll','libonnxruntime.dylib','libonnxruntime.so*'); print(next(p for p in (hit for pattern in patterns for hit in sorted(capi.glob(pattern))) if p.is_file()))")"
+            export ORT_DYLIB_PATH
             # Build the gambit_core Rust extension into the venv first, WITH the
             # ONNX Runtime feature: the default build omits selfplay_game and
             # the ORT tests silently skip. FSG_REQUIRE_ORT=1 turns any missing
             # model/dylib/feature into a hard failure instead of a skip.
             # Mirrors the documented local build:
-            #   uv run maturin develop --release -m gambit_core/Cargo.toml
+            #   uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml --features onnx
             uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml --features onnx
-            FSG_REQUIRE_ORT=1 uv run pytest -q tests/test_gambit_core_selfplay.py
+            FSG_REQUIRE_ORT=1 uv run pytest -q tests/test_gambit_core_selfplay.py tests/test_rust_workers.py
             uv run pytest -q
           else
-            echo "tests/ not present yet — pytest gate activates with WP-A (backend)"
+            echo "tests/ not present yet - pytest gate activates with WP-A (backend)"
           fi
 
   rust:
@@ -145,6 +150,46 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
+
+      - name: Parse PowerShell scripts (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName, [ref]$tokens, [ref]$errors
+            ) | Out-Null
+            if ($errors) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Error $_.Message }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Backup dry-run smoke test (temp sandbox, Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP ("fg-backup-smoke-" + [guid]::NewGuid().ToString('N'))
+          $root = Join-Path $sandbox 'repo'
+          $dest = Join-Path $sandbox 'dest'
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $root 'scripts'), `
+            (Join-Path $root 'runs\scratch\smoke-run'), `
+            (Join-Path $root 'data'), $dest | Out-Null
+          Copy-Item 'scripts\backup_run.ps1' (Join-Path $root 'scripts\backup_run.ps1')
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\run.json') -Value '{}' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'data\gambit.db') -Value '' -Encoding ascii
+          $script = Join-Path $root 'scripts\backup_run.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -RunId 'smoke-run' -Destination $dest -DryRun
+          if ($LASTEXITCODE -ne 0) { Write-Error 'backup dry-run ended with non-zero status'; exit 1 }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -RunId '..\escape' -Destination $dest -DryRun
+          if ($LASTEXITCODE -eq 0) { Write-Error 'invalid RunId was not rejected'; exit 1 }
+          # The expected rejection above left $LASTEXITCODE=1; reset it so the
+          # runner's trailing native-command exit check sees success.
+          $global:LASTEXITCODE = 0
+          Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 
       - uses: astral-sh/setup-uv@v5
 

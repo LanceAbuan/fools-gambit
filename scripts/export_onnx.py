@@ -24,7 +24,9 @@ MANUAL/backfill path (e.g. re-exporting a champion for a soak run).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -68,7 +70,7 @@ def load_checkpoint_model(ckpt_path: Path) -> GambitNet:
     """Build a GambitNet from a pipeline checkpoint (config + state dict)."""
     from training.model import ModelConfig
 
-    data = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    data = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     config = ModelConfig.from_dict(data["config"])
     model = GambitNet(config)
     model.load_state_dict(data["model_state"])
@@ -90,7 +92,23 @@ def export_model(model: GambitNet, onnx_path: Path) -> None:
         opset_version=17,
         dynamo=False,
     )
-    print(f"[onnx] exported {onnx_path} ({onnx_path.stat().st_size / 1e6:.1f} MB)")
+
+
+def verify_onnx_parity(
+    onnx_path: Path, planes: np.ndarray, t_policy: np.ndarray, t_value: np.ndarray
+) -> tuple[float, float]:
+    """Run the ONNX Runtime parity gate on a candidate export path."""
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    try:
+        o_policy, o_value = sess.run(None, {"input": planes})
+    finally:
+        del sess
+    return (
+        float(np.abs(o_policy - t_policy).max()),
+        float(np.abs(o_value - t_value).max()),
+    )
 
 
 def main() -> int:
@@ -127,34 +145,49 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    export_model(model, onnx_path)
+    # Export to a temp sibling and only publish after parity passes: a
+    # mid-export/parity failure must never overwrite the last good model.
+    temp_onnx = onnx_path.with_name(f".{onnx_path.stem}.{uuid.uuid4().hex}.tmp.onnx")
+    temp_fixture: Path | None = None
+    fixture: Path | None = None
+    try:
+        export_model(model, temp_onnx)
 
-    planes = probe_planes(1000, seed=20261123)
-    x = torch.from_numpy(planes)
-    with torch.no_grad():
-        t_policy, t_value = model(x)
-    t_policy, t_value = t_policy.numpy(), t_value.numpy()
+        planes = probe_planes(1000, seed=20261123)
+        x = torch.from_numpy(planes)
+        with torch.no_grad():
+            t_policy, t_value = model(x)
+        t_policy, t_value = t_policy.numpy(), t_value.numpy()
 
-    import onnxruntime as ort
+        dp, dv = verify_onnx_parity(temp_onnx, planes, t_policy, t_value)
+        print(f"[onnx] parity on {len(planes)} positions: max|dPolicy|={dp:.2e}  max|dValue|={dv:.2e}")
+        if dp > 1e-5 or dv > 1e-5:
+            print("[onnx] PARITY FAILED", file=sys.stderr)
+            return 1
 
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    o_policy, o_value = sess.run(None, {"input": planes})
-    dp = float(np.abs(o_policy - t_policy).max())
-    dv = float(np.abs(o_value - t_value).max())
-    print(f"[onnx] parity on {len(planes)} positions: max|dPolicy|={dp:.2e}  max|dValue|={dv:.2e}")
-    if dp > 1e-5 or dv > 1e-5:
-        print("[onnx] PARITY FAILED", file=sys.stderr)
-        return 1
+        if onnx_path == ROOT / "models" / "gambitnet-v2.onnx":
+            fixture = ROOT / "tests" / "fixtures" / "onnx_parity_v2.npz"
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            temp_fixture = fixture.with_name(
+                f".{fixture.stem}.{uuid.uuid4().hex}.tmp.npz"
+            )
+            np.savez(temp_fixture, inputs=planes[:128], policy=t_policy[:128], value=t_value[:128])
 
-    if onnx_path == ROOT / "models" / "gambitnet-v2.onnx":
-        fixture = ROOT / "tests" / "fixtures" / "onnx_parity_v2.npz"
-        fixture.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(fixture, inputs=planes[:128], policy=t_policy[:128], value=t_value[:128])
-        print(f"[onnx] wrote fixture {fixture} (128 rows)")
-    else:
-        print("[onnx] custom --out: fixture untouched")
-    print("[onnx] H1 GATE GREEN")
-    return 0
+        os.replace(temp_onnx, onnx_path)
+        print(f"[onnx] exported {onnx_path} ({onnx_path.stat().st_size / 1e6:.1f} MB)")
+        if fixture is not None and temp_fixture is not None:
+            os.replace(temp_fixture, fixture)
+            temp_fixture = None
+            print(f"[onnx] wrote fixture {fixture} (128 rows)")
+        else:
+            print("[onnx] custom --out: fixture untouched")
+        print("[onnx] H1 GATE GREEN")
+        return 0
+    finally:
+        if temp_onnx.exists():
+            temp_onnx.unlink(missing_ok=True)
+        if temp_fixture is not None and temp_fixture.exists():
+            temp_fixture.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

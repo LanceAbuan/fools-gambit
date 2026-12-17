@@ -27,6 +27,7 @@ $HeartbeatPath = Join-Path $LogDir 'trainer_heartbeat.json'
 $WatchdogStatePath = Join-Path $LogDir 'watchdog.state.json'
 $FleetStatePath = Join-Path $LogDir 'watchdog.fleet.json'
 $FeederStatePath = Join-Path $LogDir 'watchdog.feeder.json'
+$FeederHeartbeatPath = Join-Path $LogDir 'train_log.jsonl.feeder_heartbeat.json'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -62,10 +63,36 @@ function Get-Procs([string]$Pattern, [string]$PathFragment = '') {
 }
 
 function Get-ScopedProcs([string]$Pattern, [string]$RunId) {
-    if ($RunId) {
-        return @(Get-Procs $Pattern ("runs\scratch\{0}\" -f $RunId))
+    # Fail safe: without a valid run id, return nothing rather than matching
+    # processes from every run (cleanup must never become global).
+    if (-not $RunId) {
+        return @()
     }
-    return @(Get-Procs $Pattern)
+    return @(Get-Procs $Pattern ("runs\scratch\{0}\" -f $RunId))
+}
+
+function Test-RepoOwnedProcess([int]$ProcessId) {
+    # Port owners may be uvicorn reload children; verify this repository owns
+    # the process via executable path, root path in the command line, or a
+    # repo uvicorn/serve entrypoint before it is eligible to be killed.
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction SilentlyContinue
+    if (-not $proc) { return $false }
+    $rootPrefix = $Root.TrimEnd('\') + '\'
+    $exe = [string]$proc.ExecutablePath
+    $cmd = [string]$proc.CommandLine
+    if ($exe -and $exe.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    if ($cmd -and $cmd.IndexOf($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $true
+    }
+    if ($proc.Name -eq 'python.exe' -and $cmd -and (
+        $cmd -match '(?i)uvicorn\s+server\.main:app' -or
+        $cmd -match '(?i)scripts[\\/]serve\.py'
+    )) {
+        return $true
+    }
+    return $false
 }
 
 function Write-TextAtomic([string]$Path, [string]$Text) {
@@ -481,23 +508,28 @@ if ($alertFiles) {
 
 # A completed run owns no fleet/feeder processes or per-run retry state.
 if ($runCompleted) {
-    $completedFleet = @(
-        @(Get-ScopedProcs '*run_rust_workers*' $activeRunId) +
-        @(Get-ScopedProcs '*rust_worker.py*' $activeRunId)
-    )
-    if ($completedFleet.Count -gt 0) {
-        Write-Log ("ACTION trainer run {0} completed -> stopping {1} fleet process(es)" -f `
-            $activeRunId, $completedFleet.Count)
-        $completedFleet | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (-not $activeRunId) {
+        Write-Log 'WARN trainer run completed but active run id is missing/corrupt; skipping fleet/feeder cleanup (fail safe)'
     }
-    $completedFeeder = @(Get-ScopedProcs '*replay_latest_game*' $activeRunId)
-    if ($completedFeeder.Count -gt 0) {
-        Write-Log ("ACTION trainer run {0} completed -> stopping {1} feeder process(es)" -f `
-            $activeRunId, $completedFeeder.Count)
-        $completedFeeder | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    else {
+        $completedFleet = @(
+            @(Get-ScopedProcs '*run_rust_workers*' $activeRunId) +
+            @(Get-ScopedProcs '*rust_worker.py*' $activeRunId)
+        )
+        if ($completedFleet.Count -gt 0) {
+            Write-Log ("ACTION trainer run {0} completed -> stopping {1} fleet process(es)" -f `
+                $activeRunId, $completedFleet.Count)
+            $completedFleet | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        $completedFeeder = @(Get-ScopedProcs '*replay_latest_game*' $activeRunId)
+        if ($completedFeeder.Count -gt 0) {
+            Write-Log ("ACTION trainer run {0} completed -> stopping {1} feeder process(es)" -f `
+                $activeRunId, $completedFeeder.Count)
+            $completedFeeder | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        Save-FleetState 0 $activeRunId
+        Save-FeederState 0 0 0 $activeRunId
     }
-    Save-FleetState 0 $activeRunId
-    Save-FeederState 0 0 0 $activeRunId
 }
 
 # --- 3. worker fleet ---------------------------------------------------------
@@ -568,8 +600,16 @@ if (-not $healthy) {
     # owner so an orphaned reloader child cannot keep holding :8000.
     try {
         foreach ($conn in @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)) {
-            if ($conn.OwningProcess) {
-                $webPids[[int]$conn.OwningProcess] = $true
+            if (-not $conn.OwningProcess) { continue }
+            $ownerPid = [int]$conn.OwningProcess
+            if ($webPids.ContainsKey($ownerPid)) { continue }
+            if (Test-RepoOwnedProcess $ownerPid) {
+                $webPids[$ownerPid] = $true
+            }
+            else {
+                $owner = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ownerPid) -ErrorAction SilentlyContinue
+                $ownerName = if ($owner -and $owner.Name) { [string]$owner.Name } else { 'unknown' }
+                Write-Log ("NOTE web port 8000 listener PID {0} ({1}) is not a repo-owned process; not killing" -f $ownerPid, $ownerName)
             }
         }
     }
@@ -600,7 +640,8 @@ if ($useRustFleet -and -not $runCompleted) {
             $feederAlive = [int]$feederState.alive_observations
         }
     }
-    if (@(Get-ScopedProcs '*replay_latest_game*' $activeRunId).Count -eq 0) {
+    $feederProcs = @(Get-ScopedProcs '*replay_latest_game*' $activeRunId)
+    if ($feederProcs.Count -eq 0) {
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $backoffSeconds = [int][Math]::Min(3600, 300 * [Math]::Pow(2, [Math]::Min($feederAttempts, 4)))
         if ($feederLastStart -gt 0 -and ($nowEpoch - $feederLastStart) -lt $backoffSeconds) {
@@ -615,14 +656,64 @@ if ($useRustFleet -and -not $runCompleted) {
         }
     }
     else {
-        $nextAlive = $feederAlive + 1
-        if ($nextAlive -ge 2) {
-            if ($feederAttempts -ne 0 -or $feederAlive -ne 0 -or $feederStateRunId -ne $activeRunId) {
-                Save-FeederState 0 0 0 $activeRunId
+        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $lastActivityEpoch = 0
+        if (Test-Path -LiteralPath $FeederHeartbeatPath) {
+            $beat = Read-JsonFile $FeederHeartbeatPath
+            if ($beat -and ([string]$beat.run_id -eq $activeRunId)) {
+                if ($null -ne $beat.updated_at) {
+                    try { $lastActivityEpoch = [int64][Math]::Floor([double]$beat.updated_at) } catch { $lastActivityEpoch = 0 }
+                }
+                if ($lastActivityEpoch -le 0) {
+                    try {
+                        $lastActivityEpoch = [int64]([DateTimeOffset]::new(
+                            (Get-Item -LiteralPath $FeederHeartbeatPath).LastWriteTimeUtc
+                        )).ToUnixTimeSeconds()
+                    }
+                    catch { $lastActivityEpoch = 0 }
+                }
             }
         }
+        if ($lastActivityEpoch -le 0) {
+            $cursorPath = Join-Path $LogDir 'train_log.jsonl.feeder_cursor.json'
+            if (Test-Path -LiteralPath $cursorPath) {
+                $cursor = Read-JsonFile $cursorPath
+                if ($cursor -and ([string]$cursor.run_id -eq $activeRunId)) {
+                    try {
+                        $lastActivityEpoch = [int64]([DateTimeOffset]::new(
+                            (Get-Item -LiteralPath $cursorPath).LastWriteTimeUtc
+                        )).ToUnixTimeSeconds()
+                    }
+                    catch { $lastActivityEpoch = 0 }
+                }
+            }
+        }
+        if ($lastActivityEpoch -le 0) {
+            $lastActivityEpoch = if ($feederLastStart -gt 0) { $feederLastStart } else { $nowEpoch }
+        }
+        $feederIdleSeconds = $nowEpoch - $lastActivityEpoch
+        $feederRunningSeconds = if ($feederLastStart -gt 0) { $nowEpoch - $feederLastStart } else { $feederIdleSeconds }
+        $feederStaleLimitSeconds = 600
+        if ($feederIdleSeconds -gt $feederStaleLimitSeconds -and $feederRunningSeconds -gt 60) {
+            $feederPids = ($feederProcs | ForEach-Object { $_.ProcessId }) -join ','
+            Write-Log ("ACTION feeder alive (pid(s) {0}) but no progress for {1}s (limit {2}s) -> restarting" -f `
+                $feederPids, $feederIdleSeconds, $feederStaleLimitSeconds)
+            $feederProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 3
+            $nextAttempt = $feederAttempts + 1
+            Save-FeederState $nextAttempt $nowEpoch 0 $activeRunId
+            Start-Hidden $feederCmd $activeRunId
+        }
         else {
-            Save-FeederState $feederAttempts $feederLastStart $nextAlive $activeRunId
+            $nextAlive = $feederAlive + 1
+            if ($nextAlive -ge 2) {
+                if ($feederAttempts -ne 0 -or $feederAlive -ne 0 -or $feederStateRunId -ne $activeRunId) {
+                    Save-FeederState 0 0 0 $activeRunId
+                }
+            }
+            else {
+                Save-FeederState $feederAttempts $feederLastStart $nextAlive $activeRunId
+            }
         }
     }
 }

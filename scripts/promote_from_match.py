@@ -8,13 +8,14 @@ the review flagged, so the Elo comes from the ledger's own update rule.
 
     python scripts/promote_from_match.py \
         --candidate runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
-        --champion  runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000288-0192.pt \
+        --champion  runs/scratch/night-v2-2026-12-09d/checkpoints/ckpt-000256-0170.pt \
         --games 64 --wins 64 --draws 0 --losses 0
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import sys
@@ -36,6 +37,18 @@ def main() -> int:
     parser.add_argument("--run-id", default="night-v2-2026-12-09d")
     parser.add_argument("--regime", default="scratch")
     parser.add_argument("--min-score", type=float, default=0.55)
+    parser.add_argument(
+        "--min-games",
+        type=int,
+        default=None,
+        help="minimum total games floor (default: NIGHT_V2 production floor)",
+    )
+    parser.add_argument(
+        "--min-decisive-games",
+        type=int,
+        default=None,
+        help="minimum decisive games floor (default: NIGHT_V2 production floor)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -51,14 +64,82 @@ def main() -> int:
         recompute_glickos,
     )
     from training.model import ModelConfig
+    from training.pipeline import NIGHT_V2_PROFILE
+    from training.regimes import get_regime
 
     candidate = pathlib.Path(args.candidate).resolve()
     champion = pathlib.Path(args.champion).resolve()
     if not candidate.is_file() or not champion.is_file():
         print("candidate or champion checkpoint missing", file=sys.stderr)
         return 1
+    if candidate == champion:
+        print("candidate and champion checkpoints must differ (self-match evidence)", file=sys.stderr)
+        return 1
+    if args.games <= 0:
+        print("games must be > 0", file=sys.stderr)
+        return 1
+    if args.wins < 0 or args.draws < 0 or args.losses < 0:
+        print("wins/draws/losses must be non-negative", file=sys.stderr)
+        return 1
     if args.wins + args.draws + args.losses != args.games:
         print("wins+draws+losses must equal games", file=sys.stderr)
+        return 1
+    try:
+        get_regime(args.regime)
+    except ValueError as exc:
+        print(f"invalid regime/tier: {exc}", file=sys.stderr)
+        return 1
+    if (
+        not args.run_id
+        or args.run_id in (".", "..")
+        or "\\" in args.run_id
+        or "/" in args.run_id
+        or pathlib.Path(args.run_id).name != args.run_id
+    ):
+        print(f"invalid run id: {args.run_id!r}", file=sys.stderr)
+        return 1
+    target = ROOT / "runs" / args.regime / "champion.json"
+    try:
+        target.resolve().relative_to((ROOT / "runs" / args.regime).resolve())
+    except ValueError:
+        print("champion pointer target escapes the runs tree", file=sys.stderr)
+        return 1
+    production = NIGHT_V2_PROFILE.ladder
+    min_games = production.min_games if args.min_games is None else args.min_games
+    min_decisive = (
+        production.min_decisive_games
+        if args.min_decisive_games is None
+        else args.min_decisive_games
+    )
+    if min_games <= 0 or min_decisive <= 0:
+        print(
+            "min-games and min-decisive-games must be positive "
+            "(production floors or explicit non-zero floors)",
+            file=sys.stderr,
+        )
+        return 1
+
+    def _sha256_file(path: pathlib.Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    candidate_sha256 = _sha256_file(candidate)
+    champion_sha256 = _sha256_file(champion)
+    try:
+        checkpoint_payload = torch.load(candidate, map_location="cpu", weights_only=True)
+        if not isinstance(checkpoint_payload, dict) or not isinstance(
+            checkpoint_payload.get("config"), dict
+        ):
+            raise TypeError("checkpoint must carry a config dict")
+        cfg = ModelConfig.from_dict(checkpoint_payload["config"])
+        champion_payload = torch.load(champion, map_location="cpu", weights_only=True)
+        if not isinstance(champion_payload, dict):
+            raise TypeError("champion checkpoint is not a dict")
+    except Exception as exc:  # noqa: BLE001 - report bad evidence cleanly
+        print(f"checkpoint evidence invalid: {exc}", file=sys.stderr)
         return 1
 
     match = MatchResult(
@@ -77,7 +158,8 @@ def main() -> int:
     # champ, ...) and a literal RD of 60, fabricating both provenance fields.
     data_dir = ROOT / "data"
     ledger = ArenaLedger(data_dir / "arena.jsonl")
-    base = 800.0
+    base = float(production.base_elo)
+    k_factor = float(production.k_factor)
     existing = ledger.read()
     entry = LedgerEntry(
         run_id=args.run_id,
@@ -93,16 +175,20 @@ def main() -> int:
         promoted=False,
     )
     projected = [*existing, entry.to_dict()]
-    pre_elos = recompute_elos(existing, base, 32.0)
+    pre_elos = recompute_elos(existing, base, k_factor)
     champ_elo = pre_elos.get(champion.stem, base)
-    elos = recompute_elos(projected, base, 32.0)
+    elos = recompute_elos(projected, base, k_factor)
     glickos = recompute_glickos(projected)
     cand_elo = elos.get(candidate.stem, base)
     cand_glicko = glickos.get(candidate.stem, GlickoRating())
     decision = decide_promotion(
         match,
         cand_glicko,
-        LadderConfig(promote_win_rate=args.min_score),
+        LadderConfig(
+            promote_win_rate=args.min_score,
+            min_games=min_games,
+            min_decisive_games=min_decisive,
+        ),
     )
     promoted = decision.promote
     print(
@@ -113,18 +199,32 @@ def main() -> int:
     if not promoted:
         print(f"[promote] not promoting ({decision.reason})")
         return 0
-    cfg = ModelConfig.from_dict(
-        torch.load(candidate, map_location="cpu", weights_only=False)["config"]
-    )
+    evidence = {
+        "games": args.games,
+        "wins": args.wins,
+        "draws": args.draws,
+        "losses": args.losses,
+        "score": round(score, 6),
+        "min_games": min_games,
+        "min_decisive_games": min_decisive,
+        "decision": decision.reason,
+        "candidate_sha256": candidate_sha256,
+        "champion_sha256": champion_sha256,
+    }
     payload = {
         "tag": candidate.stem,
         "checkpoint_path": str(candidate),
+        "checkpoint_sha256": candidate_sha256,
         "elo": round(cand_elo, 1),
         "glicko": cand_glicko.to_dict(),
         "run_id": args.run_id,
         "model_config": cfg.to_dict(),
         "updated_at": time.time(),
-        "promoted_from": f"{args.games}-game match, score {score:.3f}",
+        "promoted_from": (
+            f"{args.games}-game match, score {score:.3f}, "
+            f"candidate_sha256={candidate_sha256[:12]}"
+        ),
+        "evidence": evidence,
     }
     if args.dry_run:
         print(json.dumps(payload, indent=2))
@@ -140,7 +240,6 @@ def main() -> int:
     )
     ledger.append(entry)
     # 2) champion.json (atomic) at the REGIME level, which is what the server scans.
-    target = ROOT / "runs" / args.regime / "champion.json"
     tmp = target.with_suffix(".json.tmp")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -156,7 +255,7 @@ def main() -> int:
         elo_estimator="per-game-v1",
     )
 
-    elos = recompute_elos(ledger.read(), base, 32.0)
+    elos = recompute_elos(ledger.read(), base, k_factor)
     print(f"[promote] champion.json -> {candidate.stem} (elo {payload['elo']}); "
           f"{len(elos)} checkpoints rated")
     return 0

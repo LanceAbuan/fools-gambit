@@ -78,8 +78,8 @@ cd fools-gambit
 # Python environment (uses pyproject.toml + uv.lock)
 uv sync --frozen
 
-# Build the Rust extension into the uv environment
-uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml
+# Build the Rust extension into the uv environment (with ONNX Runtime support)
+uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml --features onnx
 
 # Canonical web client
 cd web

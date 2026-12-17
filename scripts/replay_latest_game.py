@@ -10,7 +10,10 @@ Record shape mirrors the trainer's own live stream exactly:
   {"fen": <position AFTER the move>, "game": N, "kind": "live",
    "move": <uci>, "ply": i+1, "regime": ..., "run_id": ..., "ts": now}
 plus source="feeder" so the trainer's journal slot-cursor scan can ignore
-feeder-only slots, and one kind="game_end" frame per game.
+feeder-only slots, opening_fen (the spool game's starting position) so the
+journal verifier can replay non-startpos openings, and one kind="game_end"
+frame per game. A feeder_heartbeat sidecar beside the journal is refreshed
+every poll/ply so the watchdog can distinguish an idle feeder from a hung one.
 
 Usage:
   .venv/Scripts/python.exe scripts/replay_latest_game.py \
@@ -31,6 +34,7 @@ FEEDER_SOURCE = "feeder"
 GAME_SLOT_BASE = 1000
 VALID_RESULTS = {"1-0", "0-1", "1/2-1/2"}
 CURSOR_SUFFIX = ".feeder_cursor.json"
+HEARTBEAT_SUFFIX = ".feeder_heartbeat.json"
 
 
 def list_games(processed: Path) -> list[Path]:
@@ -48,6 +52,40 @@ def list_games(processed: Path) -> list[Path]:
 
 def cursor_path_for(journal: Path) -> Path:
     return journal.with_name(journal.name + CURSOR_SUFFIX)
+
+
+def heartbeat_path_for(journal: Path) -> Path:
+    return journal.with_name(journal.name + HEARTBEAT_SUFFIX)
+
+
+def write_heartbeat(
+    path: Path,
+    run_id: str,
+    state: str,
+    game_no: int | None = None,
+    ply: int | None = None,
+) -> None:
+    """Atomically refresh the feeder liveness sidecar (best-effort)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    payload = {
+        "run_id": run_id,
+        "pid": os.getpid(),
+        "state": state,
+        "game": game_no,
+        "ply": ply,
+        "updated_at": time.time(),
+    }
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload))
+            handle.flush()
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def load_next_game(cursor_path: Path) -> int:
@@ -136,6 +174,9 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
     result = str(rec.get("result") or "1/2-1/2")
     if result not in VALID_RESULTS:
         result = "1/2-1/2"
+    opening_fen = rec.get("opening_fen")
+    if not isinstance(opening_fen, str) or not opening_fen:
+        opening_fen = None
 
     print(
         f"[replay] game {game_no}: {path.name} - {len(fens)} plies, "
@@ -146,6 +187,7 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
     # Reserve the slot before emitting any live frame so a feeder restart
     # cannot reuse it; a crash mid-game leaves a gap instead of duplicates.
     save_next_game(cursor_path_for(journal), run_id, game_no + 1)
+    heartbeat = heartbeat_path_for(journal)
     for i, (fen, uci) in enumerate(zip(fens, ucis)):
         append_event(
             journal,
@@ -154,6 +196,7 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
                 "game": game_no,
                 "kind": "live",
                 "move": uci,
+                "opening_fen": opening_fen,
                 "ply": i + 1,
                 "regime": "scratch",
                 "run_id": run_id,
@@ -161,12 +204,14 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
                 "ts": time.time(),
             },
         )
+        write_heartbeat(heartbeat, run_id, "replaying", game_no, i + 1)
         if pacing > 0:
             time.sleep(pacing)
     append_event(
         journal,
         {
             "kind": "game_end",
+            "opening_fen": opening_fen,
             "run_id": run_id,
             "regime": "scratch",
             "game": game_no,
@@ -176,6 +221,7 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
             "ts": time.time(),
         },
     )
+    write_heartbeat(heartbeat, run_id, "game_end", game_no, len(fens))
     return game_no + 1
 
 
@@ -207,11 +253,13 @@ def main() -> int:
     seen: set[str] = set()
     game_no = load_next_game(cursor_path_for(journal))
     replayed_any = False
+    heartbeat = heartbeat_path_for(journal)
     # Startup: skip the backlog, start from the newest finished game.
     backlog = list_games(processed)
     if backlog:
         seen.update(g.name for g in backlog[:-1])
     while True:
+        write_heartbeat(heartbeat, args.run_id, "polling", game_no)
         games = list_games(processed)
         fresh = [g for g in games if g.name not in seen]
         if fresh:

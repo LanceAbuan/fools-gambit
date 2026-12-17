@@ -73,7 +73,7 @@ def load_champion(checkpoint: Path):
     from training.model import GambitNet, ModelConfig
     from training.selfplay import BatchNNEvaluator
 
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model_config = ModelConfig.from_dict(payload["config"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = GambitNet(model_config).to(device)
@@ -103,16 +103,33 @@ def random_openings(count: int, seed: int) -> list[str]:
     import chess
     import numpy as np
 
-    rng_seed = seed
+    if count < 0:
+        raise ValueError(f"count must be >= 0, got {count}")
+    if count == 0:
+        return []
     seen: set[str] = set()
     out: list[str] = []
+    attempts = 0
+    max_attempts = count * 200
     while len(out) < count:
-        rng_seed += 1
+        if attempts >= max_attempts:
+            raise RuntimeError(
+                f"random_openings could not find {count} unique positions "
+                f"after {attempts} attempts"
+            )
+        attempts += 1
+        rng_seed = seed + attempts
         board = chess.Board()
         rng = np.random.default_rng(rng_seed)
+        terminated = False
         for _ in range(OPENING_PLIES):
             moves = list(board.legal_moves)
+            if not moves:
+                terminated = True
+                break
             board.push(moves[int(rng.integers(len(moves)))])
+        if terminated or board.is_game_over(claim_draw=True):
+            continue
         fen = board.fen()
         if fen not in seen:
             seen.add(fen)
