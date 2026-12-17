@@ -41,7 +41,9 @@ def parse_puzzle_row(puzzle) -> tuple:
     import chess
 
     if not isinstance(puzzle, dict):
-        raise ValueError("puzzle row must be a JSON object")
+        raise ValueError(  # noqa: TRY004 - public parser contract
+            "puzzle row must be a JSON object"
+        )
     fen = puzzle.get("fen")
     moves = puzzle.get("moves")
     if not isinstance(fen, str) or not fen.strip():
@@ -114,7 +116,6 @@ def main() -> int:
         return 1
 
     sys.path.insert(0, str(ROOT))
-    import chess
     import torch
 
     from training.model import GambitNet, ModelConfig

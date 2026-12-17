@@ -162,7 +162,9 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
         with open(path, encoding="utf-8") as fh:
             rec = json.loads(fh.readline())
         if not isinstance(rec, dict):
-            raise ValueError(f"record must be a JSON object, got {type(rec).__name__}")
+            raise ValueError(  # noqa: TRY004 - handled by the replay error path
+                f"record must be a JSON object, got {type(rec).__name__}"
+            )
         fens = rec.get("fens")
         ucis = rec.get("ucis")
         if (

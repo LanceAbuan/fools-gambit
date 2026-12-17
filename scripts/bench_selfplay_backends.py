@@ -66,7 +66,7 @@ def _find_dylib() -> str | None:
             resolved = resolver()
             if resolved and pathlib.Path(resolved).is_file():
                 return str(resolved)
-    except Exception:  # noqa: BLE001 - optional/native lookup
+    except Exception:  # noqa: BLE001, S110 - optional/native lookup
         pass
     try:
         import onnxruntime
@@ -75,7 +75,7 @@ def _find_dylib() -> str | None:
         hit = _find_dylib_in_dir(capi)
         if hit is not None:
             return str(hit)
-    except Exception:  # noqa: BLE001 - onnxruntime python package optional
+    except Exception:  # noqa: BLE001, S110 - onnxruntime python package optional
         pass
     candidate_dirs = [
         ROOT / "target" / profile for profile in ("release", "debug")
