@@ -508,6 +508,52 @@ def test_create_game_enforces_cache_cap_evicting_finished_sessions(
         assert len(engine._sessions) <= 3
 
 
+def test_eviction_skips_finished_session_holding_mutation_lock(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+
+    engine.reset_for_tests()
+    monkeypatch.setattr(engine, "MAX_CACHED_SESSIONS", 2)
+    locked = engine.Session(
+        id="locked",
+        kind="play",
+        orientation="white",
+        opponent="fool",
+        status="finished",
+        last_activity=1.0,
+    )
+    evictable = engine.Session(
+        id="evictable",
+        kind="play",
+        orientation="white",
+        opponent="fool",
+        status="finished",
+        last_activity=2.0,
+    )
+    fresh = engine.Session(
+        id="fresh",
+        kind="play",
+        orientation="white",
+        opponent="fool",
+        status="active",
+        last_activity=3.0,
+    )
+    engine._sessions.update({locked.id: locked, evictable.id: evictable})
+
+    async def scenario() -> None:
+        async with locked.mutation_lock:
+            with engine._lock:
+                engine._insert_session_locked(fresh)
+
+    try:
+        asyncio.run(scenario())
+        assert locked.id in engine._sessions
+        assert evictable.id not in engine._sessions
+    finally:
+        engine.reset_for_tests()
+
+
 def test_lazy_restore_evicts_finished_sessions_before_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

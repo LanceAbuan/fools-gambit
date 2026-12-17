@@ -60,6 +60,9 @@ TAIL_CHUNK = 64 * 1024  # bytes per backward step when locating the backlog wind
 # consumed in bounded chunks instead of one unbounded synchronous read/parse.
 DELTA_MAX_BYTES = 1024 * 1024
 DELTA_MAX_LINES = 4096
+# Bound how far one tick scans past an overlong unterminated line before
+# advancing with a placeholder (keeps the cursor moving, never stalls).
+MAX_OVERSIZED_LINE_BYTES = 8 * 1024 * 1024
 
 LIVE_FRAME = "live"
 GAME_END_FRAME = "game_end"
@@ -113,14 +116,28 @@ def _as_str(value: Any, default: str = "") -> str:
     return default if value is None else str(value)
 
 
+def _first_line_prefix(path: Path) -> bytes:
+    """First complete line (bounded) for stable line ids as a short file grows."""
+    try:
+        with path.open("rb") as handle:
+            return handle.readline(4096)
+    except OSError:
+        return b""
+
+
 def _file_key(path: Path, st: os.stat_result | None = None) -> str:
-    """Stable-enough file namespace for journal line ids (rotation changes it)."""
+    """Stable-enough file namespace for journal line ids (rotation changes it).
+
+    Uses the first complete line rather than a fixed head slice: hashing fewer
+    than 64 bytes made every line_id change while a new journal was still
+    shorter than the head window.
+    """
     try:
         if st is None:
             st = path.stat()
     except OSError:
         return "0:0"
-    prefix = hashlib.sha256(_head_prefix(path)).hexdigest()[:12]
+    prefix = hashlib.sha256(_first_line_prefix(path)).hexdigest()[:12]
     return f"{st.st_dev}:{st.st_ino}:{prefix}"
 
 
@@ -359,7 +376,41 @@ def read_delta(
         return reconciled, [], next_identity
     cut = chunk.rfind(b"\n")
     if cut < 0:
-        return reconciled, [], next_identity
+        if end >= current_size:
+            return reconciled, [], next_identity  # incomplete trailing line at EOF
+        # The byte cap split an overlong line and more data follows: skip
+        # through the next newline in bounded chunks (bounded scan cap), then
+        # emit one placeholder log frame so the cursor always advances.
+        consumed = len(chunk)
+        found_newline = False
+        try:
+            with path.open("rb") as handle:
+                handle.seek(end)
+                remaining = MAX_OVERSIZED_LINE_BYTES
+                while remaining > 0:
+                    more = handle.read(min(TAIL_CHUNK, remaining))
+                    if not more:
+                        break
+                    idx = more.find(b"\n")
+                    if idx >= 0:
+                        consumed += idx + 1
+                        found_newline = True
+                        break
+                    consumed += len(more)
+                    remaining -= len(more)
+        except OSError:
+            log.exception("journal oversized-line scan failed at offset %d", end)
+            return reconciled, [], next_identity
+        stop = min(current_size, reconciled + consumed)
+        if not found_newline and stop >= current_size:
+            return reconciled, [], next_identity
+        file_key = _file_key(path, st)
+        payload: dict[str, Any] = {
+            "level": "warn",
+            "message": f"omitted oversized journal line ({consumed} bytes)",
+        }
+        payload["line_id"] = _log_line_id(file_key, reconciled)
+        return stop, [("log", payload)], next_identity
     raw_lines = chunk[: cut + 1].splitlines(keepends=True)
     if len(raw_lines) > line_limit:
         raw_lines = raw_lines[:line_limit]
