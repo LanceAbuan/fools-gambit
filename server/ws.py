@@ -20,6 +20,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Awaitable
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
@@ -119,14 +120,14 @@ async def _force_close_transport(ws: WebSocket, code: int) -> None:
 
 async def _cancel_and_await_tasks(
     tasks: list[asyncio.Task[Any]], *, timeout: float | None = None
-) -> None:
-    """Cancel tasks and await their termination (bounded when ``timeout`` set)."""
+) -> list[asyncio.Task[Any]]:
+    """Cancel tasks and await termination; returns tasks still running after timeout."""
     current = asyncio.current_task()
     pending = [task for task in tasks if task is not current and not task.done()]
     for task in pending:
         task.cancel()
     if not pending:
-        return
+        return []
     done, still = await asyncio.wait(pending, timeout=timeout)
     for task in still:
         task.cancel()
@@ -134,6 +135,23 @@ async def _cancel_and_await_tasks(
         if not task.cancelled():
             with suppress(Exception):
                 task.result()
+    return list(still)
+
+
+async def _close_wedged_transport(ws: WebSocket, code: int) -> None:
+    """Close a transport whose pump ignored cancellation (bounded + raw fallback)."""
+    try:
+        await asyncio.wait_for(
+            _close_socket_direct(ws, code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+        )
+    except Exception:
+        log.warning(
+            "hub: close of wedged transport failed or timed out (code %d); forcing transport close",
+            code,
+            exc_info=True,
+        )
+        with suppress(Exception):
+            await _force_close_transport(ws, code)
 
 
 def train_feed_lock() -> asyncio.Lock:
@@ -363,12 +381,15 @@ class Hub:
         if sub is not None and sub.task is not None:
             task = sub.task
             if task is not asyncio.current_task():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    try:
-                        await task
-                    except Exception:
-                        log.debug("hub: pump task stop failed", exc_info=True)
+                wedged = await _cancel_and_await_tasks(
+                    [task], timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                )
+                if wedged:
+                    log.warning(
+                        "hub: pump task for %s did not stop after cancel; closing transport",
+                        topic,
+                    )
+                    await _close_wedged_transport(ws, OVERFLOW_CLOSE_CODE)
 
     async def unsubscribe_all(self, ws: WebSocket) -> None:
         """Remove every topic subscription for one socket (overflow drop).
@@ -521,21 +542,38 @@ class Hub:
                 self._seq.pop(topic, None)
         if not connections:
             return 0
-        for ws, sub in connections.items():
-            if sub.task is not None:
-                sub.task.cancel()
-                with suppress(asyncio.CancelledError):
-                    try:
-                        await sub.task
-                    except Exception:
-                        log.debug("hub: revoke pump stop failed", exc_info=True)
-        for ws in connections:
+        pumps = [
+            (sub.task, ws)
+            for ws, sub in connections.items()
+            if sub.task is not None
+        ]
+        wedged = await _cancel_and_await_tasks(
+            [task for task, _ in pumps], timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+        )
+        wedged_set = set(wedged)
+
+        async def _close_one(sock: WebSocket) -> None:
             try:
                 await asyncio.wait_for(
-                    _ws_close(ws, code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                    _ws_close(sock, code), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
                 )
             except Exception:
                 log.warning("hub: revoke close failed for %s", topic, exc_info=True)
+                with suppress(Exception):
+                    await _force_close_transport(sock, code)
+
+        closers: list[Awaitable[None]] = []
+        for ws, sub in connections.items():
+            if sub.task is not None and sub.task in wedged_set:
+                log.warning(
+                    "hub: revoke pump for %s did not stop after cancel; closing transport",
+                    topic,
+                )
+                closers.append(_close_wedged_transport(ws, code))
+            else:
+                closers.append(_close_one(ws))
+        if closers:
+            await asyncio.gather(*closers)
         return len(connections)
 
     async def close(self) -> None:

@@ -33,6 +33,7 @@ The cache also carries the newest ledger row's ``ts`` — served additively as
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -65,8 +66,12 @@ def _replay(path: Path) -> tuple[dict[str, dict[str, float]], float | None]:
         if ckpt:
             regime_of[ckpt] = str(entry.get("regime", ""))
         ts = entry.get("ts")
-        if isinstance(ts, (int, float)) and (newest_ts is None or float(ts) > newest_ts):
-            newest_ts = float(ts)
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            ts_value = float(ts)
+            if math.isfinite(ts_value) and (
+                newest_ts is None or ts_value > newest_ts
+            ):
+                newest_ts = ts_value
     out: dict[str, dict[str, float]] = {}
     for ckpt, elo in elos.items():
         out.setdefault(regime_of.get(ckpt, ""), {})[ckpt] = elo

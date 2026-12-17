@@ -49,8 +49,16 @@ MAX_ACTIVE_SESSIONS_PER_IP = config.MAX_ACTIVE_GAMES_PER_IP
 # move, Fool demo) so gameplay never contends with the default executor used
 # by persistence/auth/reaper/stockfish stop calls.
 OPPONENT_EXECUTOR_WORKERS = 8
+# Bound on draining the dedicated opponent pool at shutdown: long NN searches
+# observe ``_opponents_closing`` through the wrapped evaluator and abort, so
+# this is only a hard ceiling against wedged workers.
+OPPONENT_SHUTDOWN_TIMEOUT_S = 3.0
 _opponent_executor_instance: ThreadPoolExecutor | None = None
 _opponent_executor_lock = threading.Lock()
+# Closing flag captured by each opponent search. Replaced (not cleared) at app
+# startup/reset so a late worker from a previous lifespan still observes its
+# own set event instead of being un-cancelled by the next app instance.
+_opponents_closing = threading.Event()
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
@@ -405,11 +413,27 @@ def build_pgn(
     return str(game)
 
 
+def startup() -> None:
+    """Reset lifespan-scoped opponent search state for a fresh app start."""
+    global _opponents_closing
+    stale = _detach_opponent_executor()
+    if stale is not None:
+        stale.shutdown(wait=False, cancel_futures=True)
+    _opponents_closing = threading.Event()
+
+
 def reset_for_tests() -> None:
+    """Drop cached sessions/secrets and reset the opponent search executor."""
+    global _opponents_closing
     with _lock:
         _sessions.clear()
     with _CLIENT_KEY_LOCK:
         _CLIENT_KEY_SECRETS.clear()
+    _opponents_closing.set()
+    executor = _detach_opponent_executor()
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+    _opponents_closing = threading.Event()
 
 
 def all_sessions() -> list[Session]:
@@ -493,6 +517,14 @@ def _opponent_executor() -> ThreadPoolExecutor:
         return _opponent_executor_instance
 
 
+def _detach_opponent_executor() -> ThreadPoolExecutor | None:
+    """Remove the global executor reference under its lock (returns old pool)."""
+    global _opponent_executor_instance
+    with _opponent_executor_lock:
+        executor, _opponent_executor_instance = _opponent_executor_instance, None
+    return executor
+
+
 def _opponent_move_sync(session: Session) -> chess.Move | None:
     """Blocking opponent move computation. Runs on a worker thread.
 
@@ -503,27 +535,36 @@ def _opponent_move_sync(session: Session) -> chess.Move | None:
     :class:`model_server.SearchCapacityError` so the caller can report a
     retryable 503 instead of silently substituting the Fool.
     """
+    stop_event = _opponents_closing
+    if stop_event.is_set() or session.status != "active":
+        return None
     if session.board.is_game_over(claim_draw=True):
         return None
     if session.opponent == "fool":
         return _fool_move(session.board)
     if session.opponent == "nn":
         try:
-            return model_server.best_move(session)
+            return model_server.best_move(session, stop_event=stop_event)
         except model_server.SearchCapacityError:
             raise
         except RuntimeError as exc:
             if "capacity" in str(exc).lower():
                 raise model_server.SearchCapacityError(str(exc)) from exc
+            if stop_event.is_set():
+                return None
             log.exception("nn model failed for game %s; falling back to the Fool", session.id)
             return _fool_move(session.board)
         except Exception:
+            if stop_event.is_set():
+                return None
             log.exception("nn model failed for game %s; falling back to the Fool", session.id)
             return _fool_move(session.board)
     if session.opponent == "stockfish":
         try:
             return stockfish.best_move(session)
         except Exception:
+            if stop_event.is_set():
+                return None
             log.exception("stockfish failed for game %s; falling back to the Fool", session.id)
             stockfish.drop(session)
             return _fool_move(session.board)
@@ -538,9 +579,13 @@ async def _opponent_turn(session: Session) -> None:
 
     Caller must hold ``session.lock`` and the game must be active.
     """
+    if session.status != "active" or _opponents_closing.is_set():
+        return
     # The blocking search runs on an immutable snapshot so a cancelled request
-    # cannot race a later mutation on the live session board.
-    search_session = replace(session, board=session.board.copy(stack=False))
+    # cannot race a later mutation on the live session board. Keep the move
+    # history (stack=True) so claimable repetition/fifty-move draws agree with
+    # the live board's is_game_over(claim_draw=True) check.
+    search_session = replace(session, board=session.board.copy(stack=True))
     loop = asyncio.get_running_loop()
     future = loop.run_in_executor(
         _opponent_executor(), _opponent_move_sync, search_session
@@ -734,6 +779,12 @@ async def _player_move_locked(
 ) -> str:
     """Apply one human turn. Caller must hold ``session.lock``."""
     san = _apply_human_move(session, from_sq, to_sq, promotion)
+    if session.status != "active":
+        # The human move ended the game (mate, stalemate, claimable
+        # repetition/fifty-move draw). Never search or append an opponent
+        # reply to a finished game; just release the UCI process if any.
+        await stockfish.stop(session)
+        return san
     try:
         await _opponent_turn(session)
     except EngineUnavailable:
@@ -889,6 +940,36 @@ async def shutdown_engines() -> int:
     if cancelled is not None:
         raise cancelled
     return stopped
+
+
+async def shutdown_opponent_executor(timeout: float | None = None) -> bool:
+    """Abort + boundedly drain the dedicated opponent executor before model shutdown.
+
+    Sets the closing event (long NN searches observe it through the wrapped
+    evaluator and abort at their next evaluation), detaches the executor so a
+    later app startup creates a fresh pool, then waits up to ``timeout``
+    seconds for running worker threads to exit. Returns True when an executor
+    existed.
+    """
+    if timeout is None:
+        timeout = OPPONENT_SHUTDOWN_TIMEOUT_S
+    _opponents_closing.set()
+    executor = _detach_opponent_executor()
+    if executor is None:
+        return False
+    executor.shutdown(wait=False, cancel_futures=True)
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(executor.shutdown, wait=True),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        log.warning(
+            "opponent searches still running after %.1fs shutdown drain", timeout
+        )
+    except Exception:
+        log.warning("opponent executor shutdown drain failed", exc_info=True)
+    return True
 
 
 def get_session(gid: str) -> Session:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from typing import Any
 
@@ -144,6 +145,16 @@ def metrics_snapshot() -> dict[str, Any]:
     return snapshot
 
 
+def _checkpoint_sort_ts(entry: dict[str, Any]) -> float:
+    """Finite numeric ``updated_at`` for checkpoint sorting (NaN/Inf -> 0)."""
+    value = entry.get("updated_at")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return 0.0
+
+
 def _checkpoints() -> list[dict[str, Any]]:
     """Registry-backed checkpoint listing (plan §9 step 3).
 
@@ -198,6 +209,12 @@ def _checkpoints() -> list[dict[str, Any]]:
     # (the server never guesses trainer paths).
     onnx = resolve_onnx_export(config.ONNX_MODELS_DIR)
     if onnx is not None:
+        try:
+            exported_at = float(onnx.exported_at)
+        except (TypeError, ValueError):
+            exported_at = 0.0
+        if not math.isfinite(exported_at):
+            exported_at = 0.0
         entries.setdefault(
             onnx.model_id,
             {
@@ -209,12 +226,12 @@ def _checkpoints() -> list[dict[str, Any]]:
                 "regime": None,
                 "generation": onnx.weight_version,
                 "checkpoint": str(onnx.path),
-                "updated_at": onnx.exported_at,
+                "updated_at": exported_at,
                 "is_channel_head": True,
             },
         )
 
-    return sorted(entries.values(), key=lambda entry: entry["updated_at"], reverse=True)
+    return sorted(entries.values(), key=_checkpoint_sort_ts, reverse=True)
 
 
 @router.get("/metrics")
