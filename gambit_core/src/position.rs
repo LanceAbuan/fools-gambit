@@ -1079,7 +1079,7 @@ mod tests {
         // A consistent ep field still reaches the crate and generates the ep
         // capture (black to move after 1.e4, black pawn d4 can capture e3).
         let consistent = Position::from_fen(
-            "4k3/8/8/8/3pP3/8/8/4K3 b - - e3 0 1",
+            "4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1",
         )
         .expect("consistent ep FEN parses");
         assert!(consistent.legal_moves_uci().iter().any(|m| m == "d4e3"));
