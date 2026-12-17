@@ -56,6 +56,47 @@ SF_HASH = 256
 _MAX_RESTART = 1  # How many times to auto-restart a dead engine per call
 
 
+def _stop_engine_process(engine, timeout: float = 5.0) -> None:
+    """Best-effort bounded shutdown of a python-stockfish wrapper process.
+
+    ``stockfish.Stockfish`` exposes ``send_quit_command`` / ``__del__`` (no
+    ``close``), and a wedged engine can block the quit path indefinitely. Run
+    the graceful command in a daemon thread, then fall back to killing the
+    underlying Popen handle when the timeout expires.
+    """
+    proc = getattr(engine, "_stockfish", None)
+    stopper = getattr(engine, "send_quit_command", None)
+    if not callable(stopper):
+        stopper = getattr(engine, "close", None)
+    if callable(stopper):
+        done = threading.Event()
+
+        def _run() -> None:
+            try:
+                stopper()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_run, name="stockfish-stop", daemon=True)
+        thread.start()
+        if not done.wait(timeout):
+            print("[SF] engine shutdown timed out; killing subprocess", flush=True)
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    if proc is not None and hasattr(proc, "poll"):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
 class StockfishPlayer:
     def __init__(self, depth=SF_DEPTH, threads=SF_THREADS, hash_mb=SF_HASH, skill=None):
         """Create the shared-style Stockfish wrapper.
@@ -119,9 +160,10 @@ class StockfishPlayer:
     def _restart(self):
         """Kill the dead subprocess and spawn a fresh one."""
         with self._lock:
+            old_engine = self._engine
+            self._engine = None
             try:
-                # Use a timeout for close() to prevent hanging if the engine is already stuck
-                self._call_with_timeout(self._engine.close, restart_on_timeout=False)
+                _stop_engine_process(old_engine)
             except Exception:
                 pass
             self._engine = self._create_engine()
@@ -189,8 +231,9 @@ class StockfishPlayer:
         """Safely close the Stockfish engine subprocess."""
         with self._lock:
             try:
-                self._ensure_multipv_1()
-                self._engine.close()
+                engine = self._engine
+                self._engine = None
+                _stop_engine_process(engine)
                 self._alive = False
             except Exception:
                 pass

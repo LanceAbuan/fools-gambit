@@ -38,7 +38,7 @@ import zipfile
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 import numpy as np
 import torch
@@ -423,6 +423,8 @@ def save_run_state(
     journal_slots: int = 0,
     regime: object | None = None,
     buffer_omitted_out: list[bool] | None = None,
+    spool_claim_example_counts: Mapping[str, int] | None = None,
+    committed_claims_out: list[list[str]] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -460,6 +462,37 @@ def save_run_state(
     champion_elo_value = float(champion_elo)
     if not math.isfinite(champion_elo_value):
         raise ValueError(f"refusing to save non-finite champion_elo {champion_elo!r}")
+    raw_claims = list(spool_claims or ())
+    persisted_claim_names: list[str] = []
+    if not buffer_omitted and raw_claims:
+        if spool_claim_example_counts is None:
+            persisted_claim_names = raw_claims
+        else:
+            missing_counts = [
+                claim for claim in raw_claims if claim not in spool_claim_example_counts
+            ]
+            if missing_counts:
+                raise ValueError(
+                    "missing example count for spool claim(s): "
+                    + ", ".join(repr(name) for name in missing_counts[:5])
+                )
+            # The npz keeps only the newest MAX_PERSISTED_EXAMPLES rows. Walk
+            # pending claims newest-first and commit only claims whose rows
+            # are wholly inside that persisted window; older claims stay in
+            # claimed/ for recovery instead of being acknowledged as ingested.
+            budget = min(len(examples), MAX_PERSISTED_EXAMPLES)
+            committed_reversed: list[str] = []
+            for claim in reversed(raw_claims):
+                count = int(spool_claim_example_counts[claim])
+                if count <= 0:
+                    raise ValueError(
+                        f"spool claim {claim!r} has non-positive example count {count}"
+                    )
+                if count > budget:
+                    break
+                budget -= count
+                committed_reversed.append(claim)
+            persisted_claim_names = list(reversed(committed_reversed))
     payload = {
         "iterations_completed": iterations_completed,
         "steps": steps,
@@ -481,9 +514,10 @@ def save_run_state(
         "ema_state": ema_state,
         # TRN-005: claims whose games are in this state's replay buffer. On
         # resume, claimed/ files named here are committed to processed/;
-        # all other claims are re-queued. If the buffer blob was omitted, no
-        # claims are committed so those files requeue instead of vanishing.
-        "spool_claims": [] if buffer_omitted else list(spool_claims or ()),
+        # all other claims are re-queued. If the buffer blob was omitted, or
+        # a claim's rows fell outside the persisted window, no claim is
+        # committed so those files requeue instead of vanishing.
+        "spool_claims": persisted_claim_names,
         "profile_signature": profile_signature(profile, regime),
         # Which replay stream replay_rng_state belongs to. Resume refuses
         # to silently drop an engine stream by restoring into the legacy
@@ -528,6 +562,8 @@ def save_run_state(
     _prune_state_files(paths)
     if buffer_omitted_out is not None:
         buffer_omitted_out.append(buffer_omitted)
+    if committed_claims_out is not None:
+        committed_claims_out.append(list(persisted_claim_names))
     log.info(
         "[RESUME] state saved: %s (iter %d, steps %d, buffer %d%s)",
         target,
@@ -539,19 +575,18 @@ def save_run_state(
     return target
 
 
-def load_latest_run_state(paths: RunPaths) -> dict[str, object] | None:
-    """Newest READABLE persisted state; None only when no state file exists.
+def iter_run_state_candidates(paths: RunPaths):
+    """Yield readable (path, state) pairs newest-first, one at a time.
 
-    Transient load failures are retried and then FALL BACK TO THE NEXT-NEWEST
-    state file. A 2 GB state can fail to load under memory pressure (that is
-    exactly what happened on 2026-11-27: an OpenBLAS allocation error made the
-    newest state unreadable, the caller treated None as "new run" and silently
-    restarted the lineage at iteration 0). Falling back one step loses two
-    iterations; starting over loses nine hundred.
+    Transient load failures are retried and then the next-newest file is tried.
+    Yielding lazily keeps only one multi-GB state dict resident while the
+    caller tries semantic restore and can fall back to an older candidate.
+    Raises RuntimeError only when state files exist but none load at all.
     """
     candidates = sorted(paths.state.glob(f"{STATE_PREFIX}*.pt"))
     if not candidates:
-        return None
+        return
+    any_loaded = False
     for latest in reversed(candidates):
         for attempt in (1, 2):
             try:
@@ -569,19 +604,38 @@ def load_latest_run_state(paths: RunPaths) -> dict[str, object] | None:
                 continue
             log.info("[RESUME] loaded state %s", latest)
             if isinstance(state, dict):
-                return state
-            log.error("[RESUME] state file %s is not a dict; trying an older state", latest.name)
+                any_loaded = True
+                yield latest, state
+                state = None
+            else:
+                log.error("[RESUME] state file %s is not a dict; trying an older state", latest.name)
             break
-    log.error(
-        "[RESUME] NO readable state under %s (%d candidate files) - refusing to start "
-        "from scratch; move the unreadable files aside and re-run resume",
-        paths.state,
-        len(candidates),
-    )
-    raise RuntimeError(
-        f"no readable resume state for run {paths.run_id!r} despite {len(candidates)} "
-        "state file(s); refusing to silently restart the lineage"
-    )
+    if not any_loaded:
+        log.error(
+            "[RESUME] NO readable state under %s (%d candidate files) - refusing to start "
+            "from scratch; move the unreadable files aside and re-run resume",
+            paths.state,
+            len(candidates),
+        )
+        raise RuntimeError(
+            f"no readable resume state for run {paths.run_id!r} despite {len(candidates)} "
+            "state file(s); refusing to silently restart the lineage"
+        )
+
+
+def load_latest_run_state(paths: RunPaths) -> dict[str, object] | None:
+    """Newest READABLE persisted state; None only when no state file exists.
+
+    Transient load failures are retried and then FALL BACK TO THE NEXT-NEWEST
+    state file. A 2 GB state can fail to load under memory pressure (that is
+    exactly what happened on 2026-11-27: an OpenBLAS allocation error made the
+    newest state unreadable, the caller treated None as "new run" and silently
+    restarted the lineage at iteration 0). Falling back one step loses two
+    iterations; starting over loses nine hundred.
+    """
+    for _path, state in iter_run_state_candidates(paths):
+        return state
+    return None
 
 
 def restore_run_state(

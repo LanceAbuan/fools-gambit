@@ -39,6 +39,7 @@ from .selfplay import (
     SelfPlayConfig,
     SelfPlayResult,
     StreamContext,
+    derive_game_rngs,
     parallel_self_play,
 )
 from .sf_data import (
@@ -362,9 +363,9 @@ class DataProvider(Protocol):
 
 
 def _game_rngs(rng: np.random.Generator | None, count: int) -> list[np.random.Generator]:
-    """Per-game generators: spawned children of the run stream (or entropy)."""
+    """Per-game generators: derived from the persisted run stream (or entropy)."""
     if rng is not None:
-        return list(rng.spawn(count))
+        return derive_game_rngs(rng, count)
     return [_np_random_generator() for _ in range(count)]
 
 

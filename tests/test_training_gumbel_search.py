@@ -146,6 +146,16 @@ class TestGumbelSearch:
         visited = {idx for idx in legal if result.visit_counts[idx] > 0}
         assert len(visited) <= 4
 
+    def test_full_simulation_budget_even_with_odd_rounding(self):
+        board = chess.Board()
+        for sims, candidates in ((5, 16), (10, 3), (7, 2)):
+            ev = CountingStubEvaluator()
+            result = MCTSSearch(ev, gumbel_config(sims, candidates=candidates)).search(
+                board
+            )
+            assert result.visit_counts.sum() == sims
+            assert ev.calls == 1 + sims
+
     def test_single_legal_move(self):
         board = chess.Board(SINGLE_MOVE_FEN)
         result = MCTSSearch(

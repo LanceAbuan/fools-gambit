@@ -74,7 +74,7 @@ from .regimes import (
 )
 from .replay_backend import EngineReplayBackend
 from .resume import (
-    load_latest_run_state,
+    iter_run_state_candidates,
     profile_signature,
     resolve_warmstart,
     restore_run_state,
@@ -82,6 +82,7 @@ from .resume import (
     validate_profile_signature,
 )
 from .rust_workers import (
+    CLAIM_KEY,
     ModelPointerError,
     ack_spool_claims_status,
     claim_names,
@@ -93,7 +94,7 @@ from .rust_workers import (
     read_model_pointer,
     record_to_selfplay_result,
     recover_spool_claims,
-    reject_spool_claims,
+    reject_spool_claims_status,
 )
 from .selfplay import (
     ArenaConfig,
@@ -995,36 +996,47 @@ def run_training(
     ledger = ArenaLedger(Path(data_dir) / "arena.jsonl")
     metrics = MetricsWriter(Path(data_dir) / "metrics.json")
     journal = TrainingJournal(Path(data_dir) / "train_log.jsonl")
-    play_rng = (
-        np.random.default_rng(profile.seed) if profile.seed is not None else np.random.default_rng()
+    initial_lr = profile.base_lr if profile.base_lr is not None else regime.learning_rate
+    replay_seed = (
+        profile.seed
+        if profile.seed is not None
+        else int.from_bytes(
+            hashlib.sha256(resolved_run_id.encode("utf-8")).digest()[:8], "big"
+        )
     )
 
-    model = GambitNet(profile.model).to(device)
-    initial_lr = profile.base_lr if profile.base_lr is not None else regime.learning_rate
-    if profile.optimizer_kind == "adamw":
-        optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=initial_lr,
-            weight_decay=profile.weight_decay,
-            fused=(device.type == "cuda"),
-        )
-    else:
-        optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
-    tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
-    if replay_backend == "engine":
-        replay_seed = (
-            profile.seed
+    def _new_play_rng() -> np.random.Generator:
+        return (
+            np.random.default_rng(profile.seed)
             if profile.seed is not None
-            else int.from_bytes(
-                hashlib.sha256(resolved_run_id.encode("utf-8")).digest()[:8], "big"
+            else np.random.default_rng()
+        )
+
+    def _new_model() -> GambitNet:
+        return GambitNet(profile.model).to(device)
+
+    def _new_optimizer(model_for_optimizer: GambitNet) -> torch.optim.Optimizer:
+        if profile.optimizer_kind == "adamw":
+            return torch.optim.AdamW(
+                model_for_optimizer.parameters(),
+                lr=initial_lr,
+                weight_decay=profile.weight_decay,
+                fused=(device.type == "cuda"),
             )
-        )
-        buffer: TrainingBuffer | EngineReplayBackend = EngineReplayBackend(
-            max_size=profile.buffer_size, seed=replay_seed
-        )
+        return torch.optim.Adam(model_for_optimizer.parameters(), lr=initial_lr)
+
+    def _new_buffer() -> TrainingBuffer | EngineReplayBackend:
+        if replay_backend == "engine":
+            return EngineReplayBackend(max_size=profile.buffer_size, seed=replay_seed)
+        return TrainingBuffer(max_size=profile.buffer_size)
+
+    play_rng = _new_play_rng()
+    model = _new_model()
+    optimizer = _new_optimizer(model)
+    tb_corrector = TablebaseCorrector(profile.tb_path) if profile.tb_path else None
+    buffer: TrainingBuffer | EngineReplayBackend = _new_buffer()
+    if replay_backend == "engine":
         log.info("[REPLAY] engine backend (seed=%d)", replay_seed)
-    else:
-        buffer = TrainingBuffer(max_size=profile.buffer_size)
     # WP-B: encoder-layout stamp for every journal record this run writes.
     encoder_version = encoder_version_for(model.config.in_channels)
 
@@ -1045,28 +1057,75 @@ def run_training(
     def _elapsed_minutes_now() -> float:
         return elapsed_offset_minutes + (time.monotonic() - started) / 60.0
 
-    state = load_latest_run_state(paths) if is_resume else None
-    if state is not None:
-        saved_backend = state.get("replay_backend")
-        if saved_backend is None:
-            # Pre-binding state: engine states carried replay_rng_state; those
-            # without it came from the legacy buffer and must not silently
-            # switch to a fresh engine RNG stream.
-            saved_backend = "engine" if state.get("replay_rng_state") is not None else "legacy"
-        if saved_backend is not None and saved_backend != replay_backend:
-            raise ValueError(
-                f"cannot resume run {resolved_run_id!r}: replay_backend "
-                f"{saved_backend!r} wrote the state, but resume requested "
-                f"{replay_backend!r}; the replay stream would change"
-            )
+    state: dict[str, object] | None = None
+    restored = None
+    if is_resume:
+        expected_signature = profile_signature(profile, regime)
+        had_candidates = False
+        last_error_type: type[Exception] | None = None
+        last_error_message = ""
+        for candidate_path, candidate_state in iter_run_state_candidates(paths):
+            had_candidates = True
+            candidate_model = _new_model()
+            candidate_optimizer = _new_optimizer(candidate_model)
+            candidate_buffer = _new_buffer()
+            candidate_rng = _new_play_rng()
+            try:
+                saved_backend = candidate_state.get("replay_backend")
+                if saved_backend is None:
+                    # Pre-binding state: engine states carried replay_rng_state;
+                    # those without it came from the legacy buffer and must not
+                    # silently switch to a fresh engine RNG stream.
+                    saved_backend = (
+                        "engine"
+                        if candidate_state.get("replay_rng_state") is not None
+                        else "legacy"
+                    )
+                if saved_backend is not None and saved_backend != replay_backend:
+                    raise ValueError(
+                        f"cannot resume run {resolved_run_id!r}: replay_backend "
+                        f"{saved_backend!r} wrote the state, but resume requested "
+                        f"{replay_backend!r}; the replay stream would change"
+                    )
+                saved_signature = candidate_state.get("profile_signature")
+                if isinstance(saved_signature, dict):
+                    validate_profile_signature(saved_signature, expected_signature)
+                candidate_restored = restore_run_state(
+                    candidate_state,
+                    model=candidate_model,
+                    optimizer=candidate_optimizer,
+                    buffer=candidate_buffer,
+                    play_rng=candidate_rng,
+                )
+            except Exception as exc:  # noqa: BLE001 - try the older state
+                last_error_type = type(exc)
+                last_error_message = str(exc)
+                log.error(
+                    "[RESUME] state %s failed semantic restore: %s; trying older state",
+                    candidate_path.name,
+                    exc,
+                )
+                # Drop references before the next multi-GB state is loaded.
+                candidate_state = None
+                candidate_model = None
+                candidate_optimizer = None
+                candidate_buffer = None
+                candidate_rng = None
+                continue
+            model = candidate_model
+            optimizer = candidate_optimizer
+            buffer = candidate_buffer
+            play_rng = candidate_rng
+            state = candidate_state
+            restored = candidate_restored
+            log.info("[RESUME] restored from %s", candidate_path.name)
+            break
+        if had_candidates and state is None:
+            assert last_error_type is not None
+            raise last_error_type(last_error_message)
+    if state is not None and restored is not None:
         if init_checkpoint is not None:
             log.warning("[INIT] --init-checkpoint ignored on a resumed run (state rebuild wins)")
-        saved_signature = state.get("profile_signature")
-        if isinstance(saved_signature, dict):
-            validate_profile_signature(saved_signature, profile_signature(profile, regime))
-        restored = restore_run_state(
-            state, model=model, optimizer=optimizer, buffer=buffer, play_rng=play_rng
-        )
         iteration_start = restored.iterations_completed
         champion_tag = restored.champion_tag
         champion_elo = restored.champion_elo
@@ -1373,11 +1432,53 @@ def run_training(
     # TRN-005: claims are acknowledged only after a run state containing them
     # is durable. Recover any in-flight claims from a previous process now.
     pending_claims: list[str] = []
+    pending_claim_example_counts: dict[str, int] = {}
     if rust_backend:
         committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
         if not isinstance(committed_claims, (list, tuple)):
             committed_claims = []
         recover_spool_claims(spool_dir, [str(name) for name in committed_claims])
+
+    def _handle_claim_commit(
+        persisted_claims_out: list[list[str]],
+        buffer_omitted: bool,
+        *,
+        context: str,
+    ) -> None:
+        nonlocal pending_claims, pending_claim_example_counts
+        if buffer_omitted:
+            log.warning(
+                "[RUST-SPOOL] %s state saved without replay buffer; "
+                "withholding %d claim(s) for retry",
+                context,
+                len(pending_claims),
+            )
+            return
+        committed = (
+            persisted_claims_out[0] if persisted_claims_out else list(pending_claims)
+        )
+        committed_set = set(committed)
+        withheld = [claim for claim in pending_claims if claim not in committed_set]
+        if withheld:
+            log.warning(
+                "[RUST-SPOOL] %d claim(s) fell outside the persisted buffer window; "
+                "leaving them in claimed/ for recovery",
+                len(withheld),
+            )
+        _moved, failed_claims = ack_spool_claims_status(spool_dir, committed)
+        if failed_claims:
+            log.error(
+                "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                len(failed_claims),
+            )
+            pending_claim_example_counts = {
+                name: pending_claim_example_counts.get(name, 0)
+                for name in failed_claims
+            }
+            pending_claims = list(failed_claims)
+        else:
+            pending_claims.clear()
+            pending_claim_example_counts.clear()
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
@@ -1554,9 +1655,7 @@ def run_training(
                 bad_records = []
                 for record in spool_records:
                     try:
-                        games_this_iter.append(
-                            record_to_selfplay_result(record, tb=tb_corrector)
-                        )
+                        result = record_to_selfplay_result(record, tb=tb_corrector)
                     except Exception:
                         # One poison record must not abort the whole batch
                         # after every claim was already moved. Quarantine it
@@ -1566,14 +1665,25 @@ def run_training(
                             record.get("worker_id", "?"),
                         )
                         bad_records.append(record)
-                # Claims stay in claimed/ until the run state containing these
-                # games is durable (see save_run_state below).
-                pending_claims.extend(claim_names(spool_records))
+                        continue
+                    games_this_iter.append(result)
+                    # Claims stay in claimed/ until the run state containing
+                    # this game's rows is durable (see save_run_state below).
+                    claim = record.get(CLAIM_KEY)
+                    if isinstance(claim, str):
+                        pending_claims.append(claim)
+                        pending_claim_example_counts[claim] = len(result.examples)
                 if bad_records:
                     bad_names = claim_names(bad_records)
-                    reject_spool_claims(spool_dir, bad_names)
-                    bad_set = set(bad_names)
-                    pending_claims = [c for c in pending_claims if c not in bad_set]
+                    _rejected, failed_rejects = reject_spool_claims_status(
+                        spool_dir, bad_names
+                    )
+                    if failed_rejects:
+                        log.error(
+                            "[RUST-SPOOL] %d poison claim(s) not quarantined; "
+                            "left in claimed/ for recovery",
+                            len(failed_rejects),
+                        )
                 previous_games = iteration_games
                 iteration_games += len(games_this_iter)
                 if iteration_games < min_fresh:
@@ -1647,6 +1757,7 @@ def run_training(
                 if games_this_iter or pending_claims:
                     elapsed_minutes = _elapsed_minutes_now()
                     buffer_omitted: list[bool] = []
+                    persisted_claims_out: list[list[str]] = []
                     save_run_state(
                         paths,
                         iterations_completed=iteration,
@@ -1674,25 +1785,14 @@ def run_training(
                         journal_slots=journal_slots,
                         regime=regime,
                         buffer_omitted_out=buffer_omitted,
+                        spool_claim_example_counts=pending_claim_example_counts,
+                        committed_claims_out=persisted_claims_out,
                     )
-                    if buffer_omitted and buffer_omitted[0]:
-                        log.warning(
-                            "[RUST-SPOOL] state saved without replay buffer; "
-                            "withholding %d claim(s) for retry",
-                            len(pending_claims),
-                        )
-                    else:
-                        _moved, failed_claims = ack_spool_claims_status(
-                            spool_dir, pending_claims
-                        )
-                        if failed_claims:
-                            log.error(
-                                "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                                len(failed_claims),
-                            )
-                            pending_claims = failed_claims
-                        else:
-                            pending_claims.clear()
+                    _handle_claim_commit(
+                        persisted_claims_out,
+                        bool(buffer_omitted and buffer_omitted[0]),
+                        context="starved",
+                    )
                 _beat("collect", iteration=iteration, shortfall=True, progress=False)
                 continue
             _beat("train", iteration=iteration, collected=len(games_this_iter))
@@ -1997,6 +2097,7 @@ def run_training(
                     summary.checkpoints.append(tag)
                     elapsed_minutes = _elapsed_minutes_now()
                     buffer_omitted: list[bool] = []
+                    persisted_claims_out: list[list[str]] = []
                     save_run_state(
                         paths,
                         iterations_completed=iteration + 1,
@@ -2024,25 +2125,14 @@ def run_training(
                         journal_slots=journal_slots,
                         regime=regime,
                         buffer_omitted_out=buffer_omitted,
+                        spool_claim_example_counts=pending_claim_example_counts,
+                        committed_claims_out=persisted_claims_out,
                     )
-                    if buffer_omitted and buffer_omitted[0]:
-                        log.warning(
-                            "[RUST-SPOOL] checkpoint state saved without replay buffer; "
-                            "withholding %d claim(s) for retry",
-                            len(pending_claims),
-                        )
-                    else:
-                        _moved, failed_claims = ack_spool_claims_status(
-                            spool_dir, pending_claims
-                        )
-                        if failed_claims:
-                            log.error(
-                                "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                                len(failed_claims),
-                            )
-                            pending_claims = failed_claims
-                        else:
-                            pending_claims.clear()
+                    _handle_claim_commit(
+                        persisted_claims_out,
+                        bool(buffer_omitted and buffer_omitted[0]),
+                        context="checkpoint",
+                    )
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
                         tag,
@@ -2410,6 +2500,7 @@ def run_training(
             fsync_directory(paths.root)
             elapsed_minutes = _elapsed_minutes_now()
             buffer_omitted: list[bool] = []
+            persisted_claims_out: list[list[str]] = []
             save_run_state(
                 paths,
                 iterations_completed=iteration + 1,
@@ -2435,6 +2526,8 @@ def run_training(
                 journal_slots=journal_slots,
                 regime=regime,
                 buffer_omitted_out=buffer_omitted,
+                spool_claim_example_counts=pending_claim_example_counts,
+                committed_claims_out=persisted_claims_out,
             )
             _apply_gate_pending(
                 pending_gate_payload,
@@ -2446,24 +2539,11 @@ def run_training(
                 champion_model=champion_model,
             )
             pending_gate_path.unlink(missing_ok=True)
-            if buffer_omitted and buffer_omitted[0]:
-                log.warning(
-                    "[RUST-SPOOL] gate state saved without replay buffer; "
-                    "withholding %d claim(s) for retry",
-                    len(pending_claims),
-                )
-            else:
-                _moved, failed_claims = ack_spool_claims_status(
-                    spool_dir, pending_claims
-                )
-                if failed_claims:
-                    log.error(
-                        "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                        len(failed_claims),
-                    )
-                    pending_claims = failed_claims
-                else:
-                    pending_claims.clear()
+            _handle_claim_commit(
+                persisted_claims_out,
+                bool(buffer_omitted and buffer_omitted[0]),
+                context="gate",
+            )
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
             if regime.hf_repo:

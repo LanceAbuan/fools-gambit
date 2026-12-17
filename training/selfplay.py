@@ -1288,6 +1288,17 @@ class MCTSSearch:
             ranked = sorted(survivors, key=lambda i: scores[i], reverse=True)
             survivors = sorted(ranked[:keep])
 
+        # Spend any leftover budget (odd remainder or a single-candidate set)
+        # round-robin over the surviving candidates instead of silently running
+        # fewer simulations than configured.
+        while budget > 0:
+            for idx in survivors:
+                if budget <= 0:
+                    break
+                self._simulate(root, board.copy(), force_root_child=cand[idx])
+                budget -= 1
+                visits[idx] += 1
+
         final_scores = self._gumbel_scores(cand_g, cand, visits, root_value)
         best_idx = max(survivors, key=lambda i: (float(final_scores[i]), int(visits[i])))
         best_move = cand[best_idx].move
@@ -1692,6 +1703,21 @@ def self_play_game(
     )
 
 
+def derive_game_rngs(rng: np.random.Generator, count: int) -> list[np.random.Generator]:
+    """Deterministic per-game generators drawn from the persisted RNG stream.
+
+    ``Generator.spawn`` keeps its SeedSequence child counter outside the
+    bit-generator state that run-state snapshots persist, so a resumed run
+    reissues child streams from index 0 (or unrelated entropy when seed=None).
+    Drawing explicit child seeds advances the saved bit-generator state and
+    makes reset + continue reproduce the same stream.
+    """
+    if count <= 0:
+        return []
+    seeds = rng.integers(0, 2**63, size=count, dtype=np.uint64)
+    return [np.random.default_rng(int(seed)) for seed in seeds]
+
+
 def parallel_self_play(
     evaluator: Evaluator,
     num_games: int,
@@ -1745,7 +1771,7 @@ def parallel_self_play(
 
     game_rngs: list[np.random.Generator | None]
     if rng is not None:
-        game_rngs = rng.spawn(num_games)  # deterministic per-game children
+        game_rngs = list(derive_game_rngs(rng, num_games))
     else:
         game_rngs = [None] * num_games
 

@@ -401,6 +401,21 @@ def test_claim_recovery_requeues_uncommitted_and_commits_named(tmp_path):
     assert again[0]["_spool_claim"] != names[0]
 
 
+def test_claim_recovery_preserves_file_when_move_fails(tmp_path, monkeypatch):
+    from training import rust_workers as rw
+
+    write_game_record(tmp_path, _fake_record(weight_version=1))
+    games = collect_from_spool(tmp_path, want=1, timeout_s=2.0, poll_s=0.05)
+    claimed_name = claim_names(games)[0]
+
+    def fail_replace(src, dst):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(rw.os, "replace", fail_replace)
+    assert rw.recover_spool_claims(tmp_path, committed_names=[]) == (0, 0)
+    assert (tmp_path / "inbox" / "claimed" / claimed_name).is_file()
+
+
 def test_collect_timeout_returns_shortfall(tmp_path):
     write_game_record(tmp_path, _fake_record())
     games = collect_from_spool(tmp_path, want=4, timeout_s=0.3, poll_s=0.05)

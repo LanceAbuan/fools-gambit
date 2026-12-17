@@ -372,6 +372,46 @@ class TestLegacySignAndResignFixes:
         assert player._cached_fen is None
         assert restarts == [True]
 
+    def test_stop_engine_process_quits_or_kills_stuck_engine(self):
+        import time
+
+        from training.stockfish_engine import _stop_engine_process
+
+        class FakeProc:
+            def __init__(self):
+                self.killed = False
+
+            def poll(self):
+                return None if not self.killed else 0
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        class GracefulEngine:
+            def __init__(self):
+                self._stockfish = FakeProc()
+                self.quit_calls = 0
+
+            def send_quit_command(self):
+                self.quit_calls += 1
+
+        graceful = GracefulEngine()
+        _stop_engine_process(graceful, timeout=1.0)
+        assert graceful.quit_calls == 1
+
+        class StuckEngine(GracefulEngine):
+            def send_quit_command(self):
+                self.quit_calls += 1
+                while not self._stockfish.killed:
+                    time.sleep(0.001)
+
+        stuck = StuckEngine()
+        _stop_engine_process(stuck, timeout=0.01)
+        assert stuck._stockfish.killed is True
+
 
 class TestSelfPlayDriver:
     def test_examples_labelled_from_mover_perspective(self):
