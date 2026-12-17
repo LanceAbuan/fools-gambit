@@ -348,7 +348,9 @@ def test_throttle_bounds_logs_and_game_ends_under_queue_cap():
 
 def test_read_delta_skips_oversized_line_without_stalling(tmp_path: Path):
     path = tmp_path / "train_log.jsonl"
-    path.write_bytes(b"x" * 200 + b"\n" + json.dumps({"message": "after"}) + b"\n")
+    path.write_bytes(
+        b"x" * 200 + b"\n" + json.dumps({"message": "after"}).encode("utf-8") + b"\n"
+    )
     cursor, events, _identity = journal_mod.read_delta(path, 0, None, max_bytes=50)
     assert cursor == 201
     assert len(events) == 1 and "omitted oversized" in events[0][1]["message"]
