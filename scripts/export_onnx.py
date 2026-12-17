@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -111,6 +112,42 @@ def verify_onnx_parity(
     )
 
 
+def _replace_staged_outputs(staged: list[tuple[Path, Path]]) -> None:
+    """Publish pre-written sibling outputs back-to-back with rollback backups.
+
+    Model + fixture cannot be replaced by one filesystem operation; replacing
+    both from fully written siblings minimizes the mismatch window and backs
+    up existing targets so a failure midway restores the previous pair.
+    """
+    backups: list[tuple[Path | None, Path]] = []
+    try:
+        for _temp, target in staged:
+            backup = None
+            if target.exists():
+                backup = target.with_name(f".{target.name}.{uuid.uuid4().hex}.bak")
+                shutil.copy2(target, backup)
+            backups.append((backup, target))
+        for (temp, target), (_backup, _target) in zip(staged, backups):
+            os.replace(temp, target)
+    except BaseException:
+        for backup, target in reversed(backups):
+            try:
+                if backup is not None and backup.exists():
+                    os.replace(backup, target)
+                elif target.exists():
+                    target.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        for backup, _target in backups:
+            if backup is not None:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export the v2 GambitNet to ONNX (WP-H H1/H4).")
     parser.add_argument(
@@ -165,7 +202,8 @@ def main() -> int:
             print("[onnx] PARITY FAILED", file=sys.stderr)
             return 1
 
-        if onnx_path == ROOT / "models" / "gambitnet-v2.onnx":
+        default_model_path = (ROOT / "models" / "gambitnet-v2.onnx").resolve()
+        if onnx_path.resolve() == default_model_path:
             fixture = ROOT / "tests" / "fixtures" / "onnx_parity_v2.npz"
             fixture.parent.mkdir(parents=True, exist_ok=True)
             temp_fixture = fixture.with_name(
@@ -173,10 +211,13 @@ def main() -> int:
             )
             np.savez(temp_fixture, inputs=planes[:128], policy=t_policy[:128], value=t_value[:128])
 
-        os.replace(temp_onnx, onnx_path)
+        staged_outputs: list[tuple[Path, Path]] = [(temp_onnx, onnx_path)]
+        if fixture is not None and temp_fixture is not None:
+            staged_outputs.append((temp_fixture, fixture))
+        _replace_staged_outputs(staged_outputs)
+        temp_onnx = None  # moved into place by _replace_staged_outputs
         print(f"[onnx] exported {onnx_path} ({onnx_path.stat().st_size / 1e6:.1f} MB)")
         if fixture is not None and temp_fixture is not None:
-            os.replace(temp_fixture, fixture)
             temp_fixture = None
             print(f"[onnx] wrote fixture {fixture} (128 rows)")
         else:
@@ -184,7 +225,7 @@ def main() -> int:
         print("[onnx] H1 GATE GREEN")
         return 0
     finally:
-        if temp_onnx.exists():
+        if temp_onnx is not None and temp_onnx.exists():
             temp_onnx.unlink(missing_ok=True)
         if temp_fixture is not None and temp_fixture.exists():
             temp_fixture.unlink(missing_ok=True)

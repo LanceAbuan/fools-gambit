@@ -58,6 +58,26 @@ def latest_model() -> pathlib.Path:
     return models[-1]
 
 
+def _mover_sign(game: dict, index: int) -> float:
+    """+1 when White made the move at `index`, -1 when Black did."""
+    fens = game.get("fens")
+    if isinstance(fens, list) and index < len(fens) and isinstance(fens[index], str):
+        parts = fens[index].split()
+        if len(parts) >= 2 and parts[1] in ("w", "b"):
+            # fens[index] is the position AFTER the move: the side to move in
+            # that FEN is the opponent, so the mover is the opposite color.
+            mover = "b" if parts[1] == "w" else "w"
+            return 1.0 if mover == "w" else -1.0
+    opening = game.get("opening_fen")
+    if isinstance(opening, str):
+        parts = opening.split()
+        if len(parts) >= 2 and parts[1] in ("w", "b"):
+            start = parts[1]
+            mover = start if index % 2 == 0 else ("b" if start == "w" else "w")
+            return 1.0 if mover == "w" else -1.0
+    return 1.0 if index % 2 == 0 else -1.0
+
+
 def run_config(model_path: pathlib.Path, batch: int, games: int, sims: int) -> dict:
     import gambit_core
 
@@ -88,7 +108,7 @@ def run_config(model_path: pathlib.Path, batch: int, games: int, sims: int) -> d
         plies_total += int(game["ply_count"])
         result = game["result"]
         final = 1.0 if result == "1-0" else -1.0 if result == "0-1" else 0.0
-        for ex in game["examples"]:
+        for index, ex in enumerate(game["examples"]):
             policy = np.asarray(ex["policy"], dtype=np.float64)
             total = float(policy.sum())
             if total <= 0.0:
@@ -98,9 +118,11 @@ def run_config(model_path: pathlib.Path, batch: int, games: int, sims: int) -> d
             entropies.append(float(-(nz * np.log(nz)).sum()))
             max_probs.append(float(prob.max()))
             root_value = float(ex.get("root_value", 0.0))
-            if abs(root_value) > 0.2 and abs(final) > 0.5:
+            # root_value is mover-perspective; `final` is White-perspective.
+            target = final * _mover_sign(game, index)
+            if abs(root_value) > 0.2 and abs(target) > 0.5:
                 sign_total += 1
-                sign_hits += int(np.sign(root_value) == np.sign(final))
+                sign_hits += int(np.sign(root_value) == np.sign(target))
 
     elapsed = time.perf_counter() - started
     return {

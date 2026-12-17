@@ -27,6 +27,7 @@ Usage (repo root):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import sys
@@ -96,6 +97,12 @@ def champion_checkpoint() -> Path:
         if path.is_file():
             return path
     raise FileNotFoundError("no readable champion checkpoint under runs/*/champion.json")
+
+
+def _stable_seed(seed: int, label: str) -> int:
+    """Deterministic per-label seed offset (Python built-in string hashing is randomized)."""
+    digest = hashlib.sha256(label.encode("utf-8")).digest()
+    return seed + (int.from_bytes(digest[:4], "big") % 1000)
 
 
 def random_openings(count: int, seed: int) -> list[str]:
@@ -236,9 +243,9 @@ def run_bench(args) -> int:
             preset = PRESETS[preset_name]
             n = args.games_per_preset + (args.games_per_preset % 2)  # balance colors
             openings = (
-                book_openings(n // 2, args.seed + abs(hash(preset_name)) % 1000)
+                book_openings(n // 2, _stable_seed(args.seed, preset_name))
                 if args.openings == "book"
-                else random_openings(n // 2, args.seed + abs(hash(preset_name)) % 1000)
+                else random_openings(n // 2, _stable_seed(args.seed, preset_name))
             )
             engine.configure({**SF_OPTIONS, "Skill Level": preset["skill"]})
 
@@ -356,7 +363,7 @@ def run_calibrate(args) -> int:
     try:
         for lo, hi in pair_specs:
             n = args.games_per_pair + (args.games_per_pair % 2)
-            openings = random_openings(n // 2, args.seed + abs(hash(lo + ">" + hi)) % 1000)
+            openings = random_openings(n // 2, _stable_seed(args.seed, f"{lo}>{hi}"))
             wins_hi = draws = 0
             for fen in openings:
                 for white, black in ((hi, lo), (lo, hi)):
@@ -417,7 +424,7 @@ def run_fit(args) -> int:
     cal = json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
     ratings = cal["ratings"]
 
-    games: list[tuple[float, float]] = []  # (score, opponent_rating)
+    games: list[tuple[float, int, float]] = []  # (score_sum, games, opponent_rating)
     for line in (ROOT / args.out).read_text(encoding="utf-8").splitlines():
         rec = json.loads(line)
         if rec.get("kind") != "sf_bench" or rec.get("preset") not in ratings:
@@ -427,6 +434,13 @@ def run_fit(args) -> int:
         if not played:
             continue
         games.append((rec["wins"] + 0.5 * rec["draws"], played, opp))
+    if not games:
+        print(
+            f"[fit] no usable sf_bench games in {ROOT / args.out} "
+            f"(presets must match {CALIBRATION_PATH})",
+            file=sys.stderr,
+        )
+        return 1
 
     def neg_ll(r_bot: float) -> float:
         ll = 0.0
@@ -447,9 +461,9 @@ def run_fit(args) -> int:
     total_score = sum(g[0] for g in games)
     total_n = sum(g[1] for g in games)
     if total_score == 0.0:
-        bound = min(g[2] for g in games) - elo_gap(0.02)
+        bound = min(g[2] for g in games) + elo_gap(0.02)
         print(f"[fit] 0/{total_n} scored — point estimate undefined (NLL saturated).")
-        print(f"[fit] honest bound: bot Elo <= {bound:.0f} (clamp limit vs strongest rung played)")
+        print(f"[fit] honest bound: bot Elo <= {bound:.0f} (clamp limit vs weakest rung played)")
         return 0
     if total_score == total_n:
         bound = max(g[2] for g in games) + elo_gap(0.98)

@@ -69,8 +69,9 @@ pub struct PyBoard {
 
 #[pymethods]
 impl PyBoard {
-    /// Build a Board from a FEN (4-6 fields; halfmove defaults to 0, fullmove
-    /// to 1). Raises ValueError on invalid FENs.
+    /// Build a Board from a FEN (1-6 fields; python-chess defaults fill
+    /// missing turn/castling/ep/halfmove/fullmove fields). Raises ValueError
+    /// on invalid FENs.
     #[new]
     #[pyo3(signature = (fen = position::START_FEN))]
     fn new(fen: &str) -> PyResult<Self> {

@@ -8,8 +8,11 @@ exact in fp16, so resume-reproduces-fresh semantics are unchanged; policy
 targets take ~1e-3 relative rounding, asserted (and thereby documented)
 below.
 """
+import importlib.util
 import io
+import json
 import os
+import pathlib
 import sys
 import zipfile
 
@@ -399,3 +402,91 @@ def test_state_restores_arena_totals_and_ladder_clock(tmp_path):
     assert restored.arena_games_total == 9
     assert restored.last_snapshot_minute == 15.0
     assert restored.elapsed_minutes == 42.0
+
+
+def test_state_metadata_sidecar_written_and_pruned(tmp_path):
+    from training.resume import state_metadata_path
+
+    paths = create_run(get_regime("scratch"), "meta-sidecar", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=10)
+    first = save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=1,
+        champion_tag="ckpt-abc",
+        champion_elo=912.5,
+        champion_glicko={"r": 1500.0, "rd": 80.0, "sigma": 0.07},
+        profile=tiny_profile(),
+    )
+    meta_path = state_metadata_path(first)
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["champion_tag"] == "ckpt-abc"
+    assert meta["champion_elo"] == pytest.approx(912.5)
+    assert meta["champion_glicko"]["sigma"] == pytest.approx(0.07)
+    for step in (2, 3):
+        save_run_state(
+            paths,
+            iterations_completed=step,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+            steps=step,
+            games_played=step,
+            champion_tag="ckpt-abc",
+            champion_elo=912.5,
+            profile=tiny_profile(),
+        )
+    assert not first.exists()
+    assert not meta_path.exists()
+
+
+def test_restore_champion_reads_safe_state_metadata_with_numpy_rng(tmp_path):
+    script = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "restore_champion.py"
+    spec = importlib.util.spec_from_file_location("restore_champion_under_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    state_path = tmp_path / "state-000123.pt"
+    payload = {
+        "champion_tag": "ckpt-target",
+        "champion_elo": 812.5,
+        "champion_glicko": {"r": 1600.0, "rd": 75.0, "sigma": 0.08},
+        "numpy_rng_state": np.random.get_state(),
+        "play_rng_state": np.random.default_rng(0).bit_generator.state,
+        "torch_rng_state": torch.get_rng_state(),
+        "model_state": {"w": torch.zeros(2)},
+    }
+    torch.save(payload, state_path)
+    # weights_only=True fails on real state files (numpy arrays); safe metadata
+    # extraction must still recover the plain rating keys.
+    metadata = module._load_state_metadata(state_path)
+    assert isinstance(metadata, dict)
+    assert metadata["champion_tag"] == "ckpt-target"
+    assert metadata["champion_elo"] == pytest.approx(812.5)
+    assert metadata["champion_glicko"] == pytest.approx(
+        {"r": 1600.0, "rd": 75.0, "sigma": 0.08}
+    )
+
+    sidecar = module._state_meta_path(state_path)
+    sidecar.write_text(
+        json.dumps(
+            {
+                "champion_tag": "ckpt-sidecar",
+                "champion_elo": 900.0,
+                "champion_glicko": {"r": 1550.0, "rd": 90.0, "sigma": 0.06},
+            }
+        ),
+        encoding="utf-8",
+    )
+    preferred = module._load_state_metadata(state_path)
+    assert preferred is not None and preferred["champion_tag"] == "ckpt-sidecar"

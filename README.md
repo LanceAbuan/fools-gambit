@@ -184,9 +184,19 @@ Windows PowerShell/launcher checks). Locally:
 uv run ruff check .
 uv run pytest -q
 
-# Rust
-cargo test --manifest-path gambit_core/Cargo.toml
-cargo clippy --manifest-path gambit_core/Cargo.toml --all-targets -- -D warnings
+# Rust (CI-equivalent: build/test the onnx feature against an ORT dylib)
+# Linux/macOS setup; Windows PowerShell uses $env:ORT_DYLIB_PATH instead:
+#   $env:ORT_DYLIB_PATH = ".venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"
+pip install onnxruntime
+export ORT_DYLIB_PATH="$(python -c "import onnxruntime, pathlib; capi=pathlib.Path(onnxruntime.__file__).resolve().parent/'capi'; patterns=('onnxruntime.dll','libonnxruntime.dylib','libonnxruntime.so*'); print(next(p for p in (hit for pattern in patterns for hit in sorted(capi.glob(pattern))) if p.is_file()))")"
+cargo test --manifest-path gambit_core/Cargo.toml --features onnx
+cargo clippy --manifest-path gambit_core/Cargo.toml --features onnx --all-targets -- -D warnings
+# The default (no-feature) cargo test remains hermetic; the onnx feature and
+# ORT_DYLIB_PATH are what CI's Rust job uses to exercise ORT/selfplay parity.
+
+# Rust extension + ORT-gated Python tests (same gate as CI's python job)
+uv run --with maturin maturin develop --release -m gambit_core/Cargo.toml --features onnx
+FSG_REQUIRE_ORT=1 uv run pytest -q tests/test_gambit_core_selfplay.py tests/test_rust_workers.py
 
 # React
 cd web
