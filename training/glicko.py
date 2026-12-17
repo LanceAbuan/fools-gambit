@@ -63,13 +63,17 @@ class GlickoRating:
     def __post_init__(self) -> None:
         for name in ("r", "rd", "sigma"):
             value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-            ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"GlickoRating {name} must be a finite number, got {value!r}")
-            object.__setattr__(self, name, float(value))
+            try:
+                numeric = float(value)
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"GlickoRating {name} must be a finite number, got {value!r}"
+                ) from exc
+            if not math.isfinite(numeric):
+                raise ValueError(f"GlickoRating {name} must be a finite number, got {value!r}")
+            object.__setattr__(self, name, numeric)
         if self.rd <= 0.0:
             raise ValueError(f"GlickoRating rd must be > 0, got {self.rd!r}")
         if self.sigma <= 0.0:
@@ -91,7 +95,7 @@ class GlickoRating:
                 return default
             try:
                 value = float(raw)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return default
             if not math.isfinite(value):
                 return default

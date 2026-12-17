@@ -7,12 +7,19 @@ position quality from Stockfish's evals.
 
 This lets the NN develop its own style while still being guided toward good moves.
 """
+import math
+from collections.abc import Mapping
+
 import chess
 import numpy as np
 import time
 import torch
 
 from .tensorize import board_to_tensor, move_to_idx, NUM_POSSIBLE_MOVES
+
+
+class CriticUnavailableError(RuntimeError):
+    """Stockfish critic cannot supply a usable evaluation for this game."""
 
 
 class CriticGame:
@@ -33,6 +40,10 @@ class CriticGame:
 
         Returns dict with examples, moves, pgn, result.
         """
+        if self.stockfish is None:
+            raise CriticUnavailableError(
+                "CriticGame requires a Stockfish critic; none is available"
+            )
         board = chess.Board()
         examples = []
         move_sans = []
@@ -47,21 +58,64 @@ class CriticGame:
                 break
 
             # Single batch eval covers everything — position + all legal moves
-            eval_map = self.stockfish.evaluate_legal_moves_batch(board)
+            try:
+                eval_map = self.stockfish.evaluate_legal_moves_batch(board)
+            except Exception as exc:  # noqa: BLE001 - explicit critic failure
+                raise CriticUnavailableError(
+                    f"Stockfish critic batch evaluation failed at ply {i}: {exc}"
+                ) from exc
+            if not isinstance(eval_map, Mapping) or not eval_map:
+                raise CriticUnavailableError(
+                    f"Stockfish critic returned no move evaluations at ply {i}"
+                )
 
             # Current position eval in mover-relative centipawns (the wrapper
             # returns white-positive values; negate for Black to match the
             # mover-perspective training target convention).
-            current_eval = self.stockfish.get_evaluation(board)
-            if current_eval is None:
-                current_eval = 0  # engine unavailable: preserve legacy fallback
+            try:
+                raw_current = self.stockfish.get_evaluation(board)
+            except Exception as exc:  # noqa: BLE001 - explicit critic failure
+                raise CriticUnavailableError(
+                    f"Stockfish critic position evaluation failed at ply {i}: {exc}"
+                ) from exc
+            if raw_current is None:
+                raise CriticUnavailableError(
+                    f"Stockfish critic returned no position evaluation at ply {i}"
+                )
+            try:
+                current_eval = float(raw_current)
+            except (TypeError, ValueError) as exc:
+                raise CriticUnavailableError(
+                    f"Stockfish critic returned non-numeric evaluation at ply {i}: "
+                    f"{raw_current!r}"
+                ) from exc
+            if not math.isfinite(current_eval):
+                raise CriticUnavailableError(
+                    f"Stockfish critic returned non-finite evaluation at ply {i}"
+                )
             if board.turn == chess.BLACK:
                 current_eval = -current_eval
 
-            # Build move evals list
+            # Build move evals list; every legal move must have a finite
+            # critic value, otherwise abort instead of emitting zero targets.
             move_evals = []
             for m in board.legal_moves:
-                cp = eval_map.get(m.uci(), 0)
+                key = m.uci()
+                if key not in eval_map or eval_map[key] is None:
+                    raise CriticUnavailableError(
+                        f"Stockfish critic missing evaluation for move {key} at ply {i}"
+                    )
+                try:
+                    cp = float(eval_map[key])
+                except (TypeError, ValueError) as exc:
+                    raise CriticUnavailableError(
+                        f"Stockfish critic returned non-numeric evaluation for {key}: "
+                        f"{eval_map[key]!r}"
+                    ) from exc
+                if not math.isfinite(cp):
+                    raise CriticUnavailableError(
+                        f"Stockfish critic returned non-finite evaluation for {key}"
+                    )
                 move_evals.append((m, board.san(m), cp))
 
             # Build weighted policy target from evals

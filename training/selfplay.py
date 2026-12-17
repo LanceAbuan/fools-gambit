@@ -112,8 +112,18 @@ class BatchEvaluator:
             input_tensor = torch.from_numpy(
                 np.stack([np.asarray(b) for b in batch])
             ).to(self.device)
-            with torch.inference_mode():
-                policy_logits, values = self.model(input_tensor)
+            # Inference must never mutate BatchNorm stats or race with a
+            # training-mode forward: evaluate under eval() and restore the
+            # caller's mode afterwards.
+            was_training = self.model.training
+            if was_training:
+                self.model.eval()
+            try:
+                with torch.inference_mode():
+                    policy_logits, values = self.model(input_tensor)
+            finally:
+                if was_training:
+                    self.model.train()
             # WP-C: a wdl head returns (B, 3) logits; derive the scalar the
             # search consumes (p_win - p_loss). Scalar heads pass through.
             scalar_values = value_head_scalar(values)
@@ -438,7 +448,7 @@ class SelfPlayGame:
         # RESIGN_MIN_PLY.
         self.resign_enabled = resign_enabled
         self.resigned_side = None
-        self._resign_streak = 0
+        self._resign_streaks = {chess.WHITE: 0, chess.BLACK: 0}
 
     def play(self, on_move=None):
         """Play a complete self-play game.
@@ -456,7 +466,7 @@ class SelfPlayGame:
         examples = []
         move_sans = []
         self.resigned_side = None
-        self._resign_streak = 0
+        self._resign_streaks = {chess.WHITE: 0, chess.BLACK: 0}
         log.info(f'[GAME] Starting self-play, sims={self.num_mcts_simulations}')
         try:
             for i in range(self.max_moves):
@@ -478,16 +488,18 @@ class SelfPlayGame:
                 # RESIGN_CONSECUTIVE consecutive sub-threshold evals past ply
                 # RESIGN_MIN_PLY. A single eval can no longer end a game.
                 if self.resign_enabled and (i + 1) >= RESIGN_MIN_PLY and nn_value < RESIGN_THRESHOLD:
-                    self._resign_streak += 1
-                    if self._resign_streak >= RESIGN_CONSECUTIVE:
-                        self.resigned_side = 'white' if board.turn == chess.WHITE else 'black'
+                    color = board.turn
+                    self._resign_streaks[color] += 1
+                    streak = self._resign_streaks[color]
+                    if streak >= RESIGN_CONSECUTIVE:
+                        self.resigned_side = 'white' if color == chess.WHITE else 'black'
                         log.info(
                             f'[GAME] Resigning at move {i + 1} '
-                            f'({self._resign_streak} consecutive evals < {RESIGN_THRESHOLD})'
+                            f'({streak} consecutive same-side evals < {RESIGN_THRESHOLD})'
                         )
                         break
                 else:
-                    self._resign_streak = 0
+                    self._resign_streaks[board.turn] = 0
 
                 legal_moves = list(board.legal_moves)
                 if not legal_moves:
@@ -512,10 +524,9 @@ class SelfPlayGame:
                 if on_move:
                     on_move(list(move_sans))
 
-        except Exception as e:  # noqa: BLE001 - legacy: a game error must not kill the trainer thread
-            log.error(f'[GAME] ERROR: {e}')
-            import traceback
-            traceback.print_exc()
+        except Exception:  # noqa: BLE001 - re-raise: never label a partial game as a draw
+            log.exception('[GAME] error during self-play; discarding partial game')
+            raise
 
         outcome = self._get_outcome(board)
         if self.resigned_side is not None:
@@ -1705,7 +1716,9 @@ def self_play_game(
     pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float]] = []
     sans: list[str] = []
     resigned_side: str | None = None
-    streak = 0
+    # Per-color streaks: only the side to move's evaluation updates its own
+    # streak, so a positive opponent-turn eval cannot reset the losing side.
+    resign_streaks: dict[chess.Color, int] = {chess.WHITE: 0, chess.BLACK: 0}
 
     for ply in range(config.max_plies):
         if board.is_game_over(claim_draw=True):
@@ -1765,12 +1778,13 @@ def self_play_game(
             and (ply + 1) >= config.resign_min_ply
             and result.root_value < config.resign_threshold
         ):
-            streak += 1
-            if streak >= config.resign_consecutive:
-                resigned_side = 'white' if board.turn == chess.WHITE else 'black'
+            turn_color = board.turn
+            resign_streaks[turn_color] += 1
+            if resign_streaks[turn_color] >= config.resign_consecutive:
+                resigned_side = 'white' if turn_color == chess.WHITE else 'black'
                 break
         else:
-            streak = 0
+            resign_streaks[board.turn] = 0
 
         if full_search or config.playout_cap_record_fast:
             if config.encoder_version == 2:

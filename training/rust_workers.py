@@ -53,6 +53,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -289,7 +290,7 @@ def read_game_record_header(path: Path) -> dict[str, Any]:
     try:
         text = Path(path).read_text(encoding="utf-8")
         record = json.loads(text)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
         raise RecordError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(record, dict):
         raise RecordError("record must be a JSON object")
@@ -313,6 +314,30 @@ def read_game_record(path: Path) -> dict[str, Any]:
 # --- spool directory I/O -----------------------------------------------------
 
 
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _safe_filename_component(value: object, fallback: str) -> str:
+    """Sanitize one filename component (no separators / '..' / dots)."""
+    text = _UNSAFE_FILENAME_CHARS.sub("_", str(value)).strip("_-")
+    if not text or text in (".", ".."):
+        return fallback
+    return text[:64]
+
+
+def _safe_weight_version_component(value: object) -> str:
+    """Weight version as a safe, parseable decimal filename component."""
+    if isinstance(value, bool):
+        return "0"
+    try:
+        version = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return "0"
+    if version < 0:
+        return "0"
+    return str(version)[:18]
+
+
 def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
     """Write ONE game record as ``<spool>/inbox/<name>.jsonl`` - atomically.
 
@@ -322,10 +347,9 @@ def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
     """
     inbox = Path(spool_dir) / INBOX_DIRNAME
     inbox.mkdir(parents=True, exist_ok=True)
-    name = (
-        f"game-{record.get('worker_id', 'w')}-{record.get('weight_version', 0)}"
-        f"-{uuid.uuid4().hex}.jsonl"
-    )
+    worker_component = _safe_filename_component(record.get("worker_id", "w"), "w")
+    version_component = _safe_weight_version_component(record.get("weight_version", 0))
+    name = f"game-{worker_component}-{version_component}-{uuid.uuid4().hex}.jsonl"
     final = inbox / name
     tmp = inbox / f".tmp-{uuid.uuid4().hex}"
     try:
@@ -386,6 +410,13 @@ def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPla
     pgn = str(
         game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
     )
+    raw_opponent = record.get("opponent")
+    if isinstance(raw_opponent, str) and raw_opponent:
+        opponent: str | None = raw_opponent
+    elif record.get("worker_id") == "sf":
+        opponent = "stockfish"
+    else:
+        opponent = None
     return SelfPlayResult(
         # TrainingExample objects - the exact thing the python self-play
         # path returns, so pipeline.py's buffer.add loop is untouched.
@@ -406,6 +437,7 @@ def record_to_selfplay_result(record: dict[str, Any], tb: Any = None) -> SelfPla
         pgn=pgn,
         result=record["result"],
         ply_count=int(record["ply_count"]),
+        opponent=opponent,
         opening_fen=str(record["opening_fen"]),
         termination=str(record["termination"]),
     )
@@ -626,9 +658,15 @@ def reject_spool_claims_status(
     spool_dir: Path | str, names: list[str]
 ) -> tuple[int, list[str]]:
     """Move poison claims ``claimed/ -> rejected/``; report failed names."""
+    if not names:
+        return 0, []
     claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
     rejected = Path(spool_dir) / INBOX_DIRNAME / REJECTED_DIRNAME
-    rejected.mkdir(parents=True, exist_ok=True)
+    try:
+        rejected.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.error("[RUST-SPOOL] cannot create rejected dir: %s", exc)
+        return 0, list(names)
     moved = 0
     failed: list[str] = []
     for name in names:
@@ -785,7 +823,17 @@ def collect_from_spool(
             except FileNotFoundError:
                 # A concurrent purge/claim removed it after the scan.
                 continue
-            except (RecordError, OSError) as exc:
+            except OSError as exc:
+                # Transient read error (Windows sharing/permission): leave the
+                # file in the inbox and retry on a later poll instead of
+                # permanently quarantining a valid game.
+                log.warning(
+                    "[RUST-SPOOL] transient read error for %s; will retry: %s",
+                    path.name,
+                    exc,
+                )
+                continue
+            except (RecordError, RecursionError) as exc:
                 log.error("[RUST-SPOOL] rejecting %s: %s", path.name, exc)
                 try:
                     os.replace(path, rejected / path.name)

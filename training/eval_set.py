@@ -60,13 +60,30 @@ def _file_sha256(path: pathlib.Path) -> str:
 
 
 def load_eval_set_manifest(path: pathlib.Path | str) -> dict[str, Any] | None:
-    """Read the sidecar provenance manifest, or None when absent/unreadable."""
+    """Read the sidecar provenance manifest.
+
+    Returns None only when the sidecar is genuinely absent (legacy set without
+    provenance). A present-but-unreadable/corrupt/non-object sidecar raises
+    ValueError so it can never silently disable manifest hash verification.
+    """
     manifest_path = eval_set_manifest_path(path)
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not manifest_path.exists():
         return None
-    return data if isinstance(data, dict) else None
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"eval set manifest unreadable for {path}: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"eval set manifest invalid JSON for {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"eval set manifest for {path} must be a JSON object, got {type(data).__name__}"
+        )
+    return data
 
 
 def verify_eval_set_file(path: pathlib.Path | str) -> None:

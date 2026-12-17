@@ -1,4 +1,5 @@
 """Flask API for training management, live SSE streaming, and Stockfish integration."""
+import copy
 import logging
 import os
 import sys
@@ -29,6 +30,7 @@ training_bp = Blueprint('training', __name__)
 trainer = None
 training_thread = None
 _lock = threading.Lock()
+_training_lifecycle_lock = threading.Lock()
 recent_games = []
 sse_event_queue = queue.Queue(maxsize=5000)
 
@@ -573,9 +575,13 @@ def start_side_games(trainer):
         )
         consumer.start()
 
-        # One model on GPU, one shared BatchEvaluator for all side games
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        model = trainer.model  # already on GPU from Trainer init
+        # Side games run concurrently with the training loop's optimizer
+        # steps / model mutation: give them a frozen eval copy so inference
+        # never races with training or mutates BatchNorm statistics.
+        model = copy.deepcopy(trainer.model)
+        model.eval()
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
         shared_evaluator = BatchEvaluator(model, batch_size=512, max_wait_time=0.010)
 
         _side_game_stop_event = stop_event
@@ -670,15 +676,21 @@ def train_start():
     """Start the training loop in a background thread."""
     global training_thread
     global _games_per_cycle, _steps_per_cycle
-    data = request.get_json(silent=True)
-    if data is None:
+    raw_body = request.get_data(cache=True)
+    if not raw_body or not raw_body.strip():
         data = {}
+    else:
+        data = request.get_json(silent=True, force=True)
+        if data is None:
+            return jsonify({"error": "malformed JSON body"}), 400
     if not isinstance(data, dict):
         return jsonify({"error": "JSON body must be an object"}), 400
     games_per_cycle = data.get('games_per_cycle', 10)
     steps_per_cycle = data.get('steps_per_cycle', 20)
     mcts_sims = data.get('mcts_simulations', 400)
     use_stockfish = data.get('use_stockfish', True)
+    if not isinstance(use_stockfish, bool):
+        return jsonify({"error": "use_stockfish must be a boolean"}), 400
 
     for name, value in (
         ('games_per_cycle', games_per_cycle),
@@ -688,200 +700,224 @@ def train_start():
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             return jsonify({"error": f"{name} must be a positive integer"}), 400
 
-    if training_thread and training_thread.is_alive():
-        return jsonify({"status": "already running"})
+    with _training_lifecycle_lock:
+        if training_thread and training_thread.is_alive():
+            return jsonify({"status": "already running"})
 
-    t = get_trainer()
-    # Inputs are validated before mutating globals or starting a thread: a bad
-    # value must never leave trainer.running stuck True.
-    _games_per_cycle = games_per_cycle
-    _steps_per_cycle = steps_per_cycle
+        t = get_trainer()
+        # Inputs are validated before mutating globals or starting a thread: a bad
+        # value must never leave trainer.running stuck True.
+        _games_per_cycle = games_per_cycle
+        _steps_per_cycle = steps_per_cycle
 
-    # Reconfigure MCTS simulations if the selfplay engine supports it
-    try:
-        t.selfplay.num_mcts_simulations = mcts_sims
-    except AttributeError:
-        pass
-
-    # Train a few steps after each batch of 10 total games (1 main + 9 side)
-    steps_per_batch = max(1, steps_per_cycle // games_per_cycle)
-
-    def _training_loop():
-        global training_thread, _games_this_cycle, _steps_this_cycle, _games_per_cycle, _steps_per_cycle
-        global _side_at_last_train
-        global _throughput_games, _throughput_positions, _throughput_train_steps
+        # Reconfigure MCTS simulations if the selfplay engine supports it
         try:
-            t.running = True
-            _throughput_start_time = time.time()
-            while t.running:
-                t.status = "critic" if use_stockfish else "self-play"
+            t.selfplay.num_mcts_simulations = mcts_sims
+        except AttributeError:
+            pass
 
-                # Notify frontend that a new main game is starting
-                try:
-                    sse_event_queue.put_nowait({
-                        "_sse_event": "game_start",
-                        "game_id": 0,
-                        "timestamp": time.time(),
-                    })
-                except queue.Full:
-                    pass
+        # Train a few steps after each batch of 10 total games (1 main + 9 side)
+        steps_per_batch = max(1, steps_per_cycle // games_per_cycle)
 
-                global current_game_status, current_game_moves
-                current_game_status = "playing"
+        def _training_loop():
+            global training_thread, _games_this_cycle, _steps_this_cycle, _games_per_cycle, _steps_per_cycle
+            global _side_at_last_train
+            global _throughput_games, _throughput_positions, _throughput_train_steps
+            try:
+                t.running = True
+                _throughput_start_time = time.time()
+                while t.running:
+                    t.status = "critic" if use_stockfish else "self-play"
 
-                def on_move_callback(moves):
-                    global current_game_moves, _throughput_positions
-                    current_game_moves = moves
-                    _throughput_positions += 1
+                    # Notify frontend that a new main game is starting
                     try:
                         sse_event_queue.put_nowait({
-                            "_sse_event": "game_progress",
+                            "_sse_event": "game_start",
                             "game_id": 0,
-                            "move": moves[-1],  # single latest SAN for smooth animation
-                            "status": "playing",
                             "timestamp": time.time(),
                         })
                     except queue.Full:
                         pass
 
-                # ── Play ONE game ──
-                game_data = t.play_game(on_move=on_move_callback)
-                result = game_data.get('result', '*')
-                moves = game_data.get('moves', [])
-                _throughput_games += 1
+                    global current_game_status, current_game_moves
+                    current_game_status = "playing"
 
-                current_game_moves = moves
-                recent_games.append({
-                    'result': result,
-                    'moves': moves[:20],
-                    'timestamp': time.time(),
-                    'game_num': 1,
-                    'mode': 'critic' if use_stockfish else 'self-play',
-                })
-                if len(recent_games) > 100:
-                    recent_games.pop(0)
-
-                # Track opening for this game
-                try:
-                    opening_tracker.record_game(moves, result, result == '1-0')
-                except Exception as e:
-                    log.warning(f'[TRAINING] Opening tracking error: {e}')
-
-                # Check for improvements
-                try:
-                    prev_elo = t.estimate_elo()
-                    sf_results = t._sf_results
-                    total_sf = len(sf_results)
-                    wins_sf = sum(1 for r in sf_results[-10:] if r == 1.0)
-                    prev_win_rate = (wins_sf / max(total_sf, 1)) * 100
-                    prev_loss = t.loss
-
-                    # After game, check new values
-                    curr_elo = t.estimate_elo()
-                    curr_sf_results = t._sf_results
-                    curr_wins = sum(1 for r in curr_sf_results[-10:] if r == 1.0)
-                    curr_win_rate = (curr_wins / max(len(curr_sf_results), 1)) * 100
-                    curr_loss = t.loss
-
-                    improvement_tracker.check_and_record(
-                        prev_elo, curr_elo,
-                        prev_win_rate, curr_win_rate,
-                        prev_loss, curr_loss,
-                    )
-                except Exception as e:
-                    log.warning(f'[TRAINING] Improvement tracking error: {e}')
-
-                # Record game metrics to history
-                metric_history.record({
-                    'loss': t.loss,
-                    'policy_loss': t.policy_loss,
-                    'value_loss': t.value_loss,
-                    'elo': t.estimate_elo(),
-                    'buffer_size': len(t.buffer),
-                    'games_played': t.games_played,
-                })
-
-                # Push game-finished event to SSE
-                try:
-                    elapsed = time.time() - _throughput_start_time
-                    games_per_hour = (_throughput_games / elapsed * 3600) if elapsed > 0 else 0
-                    positions_per_sec = (_throughput_positions / elapsed) if elapsed > 0 else 0
-                    train_steps_per_sec = (_throughput_train_steps / elapsed) if elapsed > 0 else 0
-
-                    sse_event_queue.put_nowait({
-                        "_sse_event": "game_progress",
-                        "game_id": 0,
-                        "moves": moves,
-                        "result": result,
-                        "status": "finished",
-                        "timestamp": time.time(),
-                    })
-                    sse_event_queue.put_nowait({
-                        "_sse_event": "status_update",
-                        "data": {
-                            "status": "playing",
-                            "games_played": t.games_played,
-                            "result": result,
-                            "buffer_size": len(t.buffer),
-                            "loss": t.loss,
-                            "policy_loss": t.policy_loss,
-                            "value_loss": t.value_loss,
-                            "step": t.step,
-                            "estimated_elo": t.estimate_elo(),
-                            "throughput": {
-                                "games_per_hour": round(games_per_hour, 1),
-                                "positions_per_sec": round(positions_per_sec, 0),
-                                "train_steps_per_sec": round(train_steps_per_sec, 1),
-                            },
-                            "cycle": {
-                                "games_this_cycle": _games_this_cycle,
-                                "games_per_cycle": _games_per_cycle,
-                                "steps_this_cycle": _steps_this_cycle,
-                                "steps_per_cycle": _steps_per_cycle,
-                                "min_buffer_for_train": MIN_BATCH_SIZE,
-                            },
-                        },
-                    })
-                except queue.Full:
-                    log.warning('[SSE] Queue full, dropping training events')
-
-                # ── Train only when 10 total games have completed ──
-                with _side_games_lock:
-                    side_completed = _side_games_completed
-                    side_at_last_train = _side_at_last_train
-                total_games = t.games_played + side_completed
-                if total_games >= side_at_last_train + 10:
-                    _games_this_cycle += 1
-                    with _side_games_lock:
-                        _side_at_last_train += 10
-
-                    for _ in range(steps_per_batch):
-                        if not t.running:
-                            break
-                        training_result = t.train_step()
-                        if training_result:
-                            _steps_this_cycle += 1
-                            _throughput_train_steps += 1
-                            # Record training metrics
-                            metric_history.record({
-                                'loss': training_result['loss'],
-                                'policy_loss': training_result.get('policy_loss'),
-                                'value_loss': training_result.get('value_loss'),
-                                'elo': t.estimate_elo(),
-                                'buffer_size': training_result.get('buffer_size', 0),
-                                'games_played': t.games_played,
+                    def on_move_callback(moves):
+                        global current_game_moves, _throughput_positions
+                        current_game_moves = moves
+                        _throughput_positions += 1
+                        try:
+                            sse_event_queue.put_nowait({
+                                "_sse_event": "game_progress",
+                                "game_id": 0,
+                                "move": moves[-1],  # single latest SAN for smooth animation
+                                "status": "playing",
+                                "timestamp": time.time(),
                             })
+                        except queue.Full:
+                            pass
+
+                    # ── Play ONE game ──
+                    game_data = t.play_game(on_move=on_move_callback)
+                    result = game_data.get('result', '*')
+                    moves = game_data.get('moves', [])
+                    _throughput_games += 1
+
+                    current_game_moves = moves
+                    recent_games.append({
+                        'result': result,
+                        'moves': moves[:20],
+                        'timestamp': time.time(),
+                        'game_num': 1,
+                        'mode': 'critic' if use_stockfish else 'self-play',
+                    })
+                    if len(recent_games) > 100:
+                        recent_games.pop(0)
+
+                    # Track opening for this game
+                    try:
+                        opening_tracker.record_game(moves, result, result == '1-0')
+                    except Exception as e:
+                        log.warning(f'[TRAINING] Opening tracking error: {e}')
+
+                    # Check for improvements
+                    try:
+                        prev_elo = t.estimate_elo()
+                        sf_results = t._sf_results
+                        total_sf = len(sf_results)
+                        wins_sf = sum(1 for r in sf_results[-10:] if r == 1.0)
+                        prev_win_rate = (wins_sf / max(total_sf, 1)) * 100
+                        prev_loss = t.loss
+
+                        # After game, check new values
+                        curr_elo = t.estimate_elo()
+                        curr_sf_results = t._sf_results
+                        curr_wins = sum(1 for r in curr_sf_results[-10:] if r == 1.0)
+                        curr_win_rate = (curr_wins / max(len(curr_sf_results), 1)) * 100
+                        curr_loss = t.loss
+
+                        improvement_tracker.check_and_record(
+                            prev_elo, curr_elo,
+                            prev_win_rate, curr_win_rate,
+                            prev_loss, curr_loss,
+                        )
+                    except Exception as e:
+                        log.warning(f'[TRAINING] Improvement tracking error: {e}')
+
+                    # Record game metrics to history
+                    metric_history.record({
+                        'loss': t.loss,
+                        'policy_loss': t.policy_loss,
+                        'value_loss': t.value_loss,
+                        'elo': t.estimate_elo(),
+                        'buffer_size': len(t.buffer),
+                        'games_played': t.games_played,
+                    })
+
+                    # Push game-finished event to SSE
+                    try:
+                        elapsed = time.time() - _throughput_start_time
+                        games_per_hour = (_throughput_games / elapsed * 3600) if elapsed > 0 else 0
+                        positions_per_sec = (_throughput_positions / elapsed) if elapsed > 0 else 0
+                        train_steps_per_sec = (_throughput_train_steps / elapsed) if elapsed > 0 else 0
+
+                        sse_event_queue.put_nowait({
+                            "_sse_event": "game_progress",
+                            "game_id": 0,
+                            "moves": moves,
+                            "result": result,
+                            "status": "finished",
+                            "timestamp": time.time(),
+                        })
+                        sse_event_queue.put_nowait({
+                            "_sse_event": "status_update",
+                            "data": {
+                                "status": "playing",
+                                "games_played": t.games_played,
+                                "result": result,
+                                "buffer_size": len(t.buffer),
+                                "loss": t.loss,
+                                "policy_loss": t.policy_loss,
+                                "value_loss": t.value_loss,
+                                "step": t.step,
+                                "estimated_elo": t.estimate_elo(),
+                                "throughput": {
+                                    "games_per_hour": round(games_per_hour, 1),
+                                    "positions_per_sec": round(positions_per_sec, 0),
+                                    "train_steps_per_sec": round(train_steps_per_sec, 1),
+                                },
+                                "cycle": {
+                                    "games_this_cycle": _games_this_cycle,
+                                    "games_per_cycle": _games_per_cycle,
+                                    "steps_this_cycle": _steps_this_cycle,
+                                    "steps_per_cycle": _steps_per_cycle,
+                                    "min_buffer_for_train": MIN_BATCH_SIZE,
+                                },
+                            },
+                        })
+                    except queue.Full:
+                        log.warning('[SSE] Queue full, dropping training events')
+
+                    # ── Train only when 10 total games have completed ──
+                    with _side_games_lock:
+                        side_completed = _side_games_completed
+                        side_at_last_train = _side_at_last_train
+                    total_games = t.games_played + side_completed
+                    if total_games >= side_at_last_train + 10:
+                        _games_this_cycle += 1
+                        with _side_games_lock:
+                            _side_at_last_train += 10
+
+                        for _ in range(steps_per_batch):
+                            if not t.running:
+                                break
+                            training_result = t.train_step()
+                            if training_result:
+                                _steps_this_cycle += 1
+                                _throughput_train_steps += 1
+                                # Record training metrics
+                                metric_history.record({
+                                    'loss': training_result['loss'],
+                                    'policy_loss': training_result.get('policy_loss'),
+                                    'value_loss': training_result.get('value_loss'),
+                                    'elo': t.estimate_elo(),
+                                    'buffer_size': training_result.get('buffer_size', 0),
+                                    'games_played': t.games_played,
+                                })
+                                try:
+                                    sse_event_queue.put_nowait({
+                                        "_sse_event": "status_update",
+                                        "data": {
+                                            "status": "training",
+                                            "step": training_result['step'],
+                                            "loss": training_result['loss'],
+                                            "policy_loss": training_result.get('policy_loss'),
+                                            "value_loss": training_result.get('value_loss'),
+                                            "buffer_size": training_result.get('buffer_size', 0),
+                                            "estimated_elo": t.estimate_elo(),
+                                            "cycle": {
+                                                "games_this_cycle": _games_this_cycle,
+                                                "games_per_cycle": _games_per_cycle,
+                                                "steps_this_cycle": _steps_this_cycle,
+                                                "steps_per_cycle": _steps_per_cycle,
+                                                "min_buffer_for_train": MIN_BATCH_SIZE,
+                                            },
+                                        },
+                                    })
+                                except queue.Full:
+                                    pass
+
+                        # ── Checkpoint at cycle boundary ──
+                        if _games_this_cycle >= games_per_cycle:
+                            t.save_checkpoint()
+                            t.status = "idle"
                             try:
                                 sse_event_queue.put_nowait({
                                     "_sse_event": "status_update",
                                     "data": {
-                                        "status": "training",
-                                        "step": training_result['step'],
-                                        "loss": training_result['loss'],
-                                        "policy_loss": training_result.get('policy_loss'),
-                                        "value_loss": training_result.get('value_loss'),
-                                        "buffer_size": training_result.get('buffer_size', 0),
-                                        "estimated_elo": t.estimate_elo(),
+                                        "status": "idle",
+                                        "games_played": t.games_played,
+                                        "step": t.step,
                                         "cycle": {
                                             "games_this_cycle": _games_this_cycle,
                                             "games_per_cycle": _games_per_cycle,
@@ -893,50 +929,28 @@ def train_start():
                                 })
                             except queue.Full:
                                 pass
+                            _games_this_cycle = 0
+                            _steps_this_cycle = 0
 
-                    # ── Checkpoint at cycle boundary ──
-                    if _games_this_cycle >= games_per_cycle:
-                        t.save_checkpoint()
-                        t.status = "idle"
-                        try:
-                            sse_event_queue.put_nowait({
-                                "_sse_event": "status_update",
-                                "data": {
-                                    "status": "idle",
-                                    "games_played": t.games_played,
-                                    "step": t.step,
-                                    "cycle": {
-                                        "games_this_cycle": _games_this_cycle,
-                                        "games_per_cycle": _games_per_cycle,
-                                        "steps_this_cycle": _steps_this_cycle,
-                                        "steps_per_cycle": _steps_per_cycle,
-                                        "min_buffer_for_train": MIN_BATCH_SIZE,
-                                    },
-                                },
-                            })
-                        except queue.Full:
-                            pass
-                        _games_this_cycle = 0
-                        _steps_this_cycle = 0
+            except Exception as e:
+                log.error(f'[TRAINING] Loop error: {e}')
+                t.status = "error"
+            finally:
+                t.running = False
 
-        except Exception as e:
-            log.error(f'[TRAINING] Loop error: {e}')
-            t.status = "error"
-        finally:
-            t.running = False
-
-    training_thread = threading.Thread(target=_training_loop, daemon=True)
-    training_thread.start()
-    log.info('[TRAINING] Training loop started')
-    return jsonify({"status": "started"})
+        training_thread = threading.Thread(target=_training_loop, daemon=True)
+        training_thread.start()
+        log.info('[TRAINING] Training loop started')
+        return jsonify({"status": "started"})
 
 
 @training_bp.route('/api/train/stop', methods=['POST'])
 def train_stop():
     """Stop the training loop."""
-    t = get_trainer()
-    t.running = False
-    t.status = "stopped"
+    with _training_lifecycle_lock:
+        t = get_trainer()
+        t.running = False
+        t.status = "stopped"
     log.info('[TRAINING] Training loop stopped')
     return jsonify({"status": "stopped"})
 
@@ -1088,54 +1102,58 @@ def train_reset():
     global _side_games_completed, _side_at_last_train
     global sse_event_queue, _side_game_event_queue
 
-    # 1. Stop training loop
-    if trainer is not None:
-        trainer.running = False
-    if training_thread is not None and training_thread.is_alive():
-        training_thread.join(timeout=10)
+    with _training_lifecycle_lock:
+        # 1. Stop training loop
+        if trainer is not None:
+            trainer.running = False
+        if training_thread is not None and training_thread.is_alive():
+            training_thread.join(timeout=10)
+            if training_thread.is_alive():
+                log.error('[RESET] training loop did not stop within 10s; reset aborted')
+                return jsonify({"error": "training loop did not stop; reset aborted"}), 500
         training_thread = None
-    log.info('[RESET] Training loop stopped')
+        log.info('[RESET] Training loop stopped')
 
-    # 2. Stop side game threads (explicit shutdown + evaluator close; do not
-    # rebind globals while old threads are still alive).
-    with _side_game_lifecycle_lock:
-        stopped = _shutdown_side_games()
-    if not stopped:
-        return jsonify({"error": "side games did not stop; reset aborted"}), 500
-    with _side_games_lock:
-        _side_games_completed = 0
-        _side_at_last_train = 0
-    log.info('[RESET] Side game threads stopped')
+        # 2. Stop side game threads (explicit shutdown + evaluator close; do not
+        # rebind globals while old threads are still alive).
+        with _side_game_lifecycle_lock:
+            stopped = _shutdown_side_games()
+        if not stopped:
+            return jsonify({"error": "side games did not stop; reset aborted"}), 500
+        with _side_games_lock:
+            _side_games_completed = 0
+            _side_at_last_train = 0
+        log.info('[RESET] Side game threads stopped')
 
-    # 3. Side-game queue was detached by _shutdown_side_games.
+        # 3. Side-game queue was detached by _shutdown_side_games.
 
-    # 4. Delete all checkpoint files
-    import glob
-    for f in glob.glob(os.path.join(LOCAL_MODEL_DIR, '*.pt')):
-        os.remove(f)
-        log.info(f'[RESET] Deleted checkpoint: {f}')
+        # 4. Delete all checkpoint files
+        import glob
+        for f in glob.glob(os.path.join(LOCAL_MODEL_DIR, '*.pt')):
+            os.remove(f)
+            log.info(f'[RESET] Deleted checkpoint: {f}')
 
-    # 5. Clear state
-    trainer = None
-    recent_games = []
-    current_game_moves = []
-    for gid in range(NUM_GAMES):
-        side_game_snapshots[gid] = {"status": "idle", "moves": []}
-    log.info('[RESET] State cleared')
+        # 5. Clear state
+        trainer = None
+        recent_games = []
+        current_game_moves = []
+        for gid in range(NUM_GAMES):
+            side_game_snapshots[gid] = {"status": "idle", "moves": []}
+        log.info('[RESET] State cleared')
 
-    # 6. Drain SSE queue
-    if sse_event_queue is not None:
-        while not sse_event_queue.empty():
-            try:
-                sse_event_queue.get_nowait()
-            except queue.Empty:
-                break
+        # 6. Drain SSE queue
+        if sse_event_queue is not None:
+            while not sse_event_queue.empty():
+                try:
+                    sse_event_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-    # 7. Clear eval cache
-    with eval_cache_lock:
-        eval_cache.clear()
+        # 7. Clear eval cache
+        with eval_cache_lock:
+            eval_cache.clear()
 
-    return jsonify({"status": "reset", "message": "Training fully reset. Use POST /api/train/start to begin fresh."}), 200
+        return jsonify({"status": "reset", "message": "Training fully reset. Use POST /api/train/start to begin fresh."}), 200
 
 def init_and_start(trainer_ref=None):
     """Initialize the trainer and start side games.

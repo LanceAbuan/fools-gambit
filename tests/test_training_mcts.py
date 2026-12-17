@@ -290,11 +290,12 @@ class TestLegacySignAndResignFixes:
             evaluator=LosingEvaluator(), resign_enabled=True,
         )
         result = game.play()
-        # Strikes land on plies 1, 2, 3; resignation happens before the third
-        # move is played, so exactly two moves reach the board.
-        assert game.resigned_side is not None
-        assert result["result"] in ("1-0", "0-1")
-        assert len(result["moves"]) == 2
+        # Streaks are tracked per color now: White's evaluations land on plies
+        # 1, 3 and 5 (Black's moves no longer update/reset White's streak), so
+        # resignation happens before the fifth move is played.
+        assert game.resigned_side == "white"
+        assert result["result"] == "0-1"
+        assert len(result["moves"]) == 4
 
     def test_legacy_mcts_stockfish_leaf_is_mover_pov_without_black_flip(self, monkeypatch):
         import threading
