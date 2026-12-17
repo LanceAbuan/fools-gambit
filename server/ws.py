@@ -311,8 +311,12 @@ class Hub:
             sub = connections.pop(ws, None)
             if not connections:
                 self._subs.pop(topic, None)
-                # Keep the sequence counter: reconnect/resubscribe must resume
-                # the topic's monotonic stream, not restart at seq 1.
+                # Keep the sequence counter for long-lived feeds: reconnect/
+                # resubscribe must resume the topic's monotonic stream, not
+                # restart at seq 1. Per-game topics are ephemeral; drop their
+                # counter once nobody is listening so churn cannot grow _seq.
+                if topic.startswith("game:"):
+                    self._seq.pop(topic, None)
         if sub is not None and sub.task is not None:
             task = sub.task
             if task is not asyncio.current_task():
@@ -390,8 +394,12 @@ class Hub:
         # before seq N; per-subscriber order must match the topic sequence.
         async with self._lock:
             subscribers = list(self._subs.get(topic, {}).values())
-            seq = self._seq.get(topic, 0) + 1
-            self._seq[topic] = seq
+            if subscribers or not topic.startswith("game:"):
+                # Long-lived feeds allocate even while idle (tested stream
+                # semantics); per-game topics with no subscribers skip the
+                # allocation so abandoned-game broadcasts cannot grow _seq.
+                seq = self._seq.get(topic, 0) + 1
+                self._seq[topic] = seq
             if subscribers:
                 message = {
                     "seq": seq,
@@ -437,6 +445,8 @@ class Hub:
         """Disconnect every subscriber of a topic (token rotation)."""
         async with self._lock:
             connections = self._subs.pop(topic, {})
+            if topic.startswith("game:"):
+                self._seq.pop(topic, None)
         if not connections:
             return 0
         for ws, sub in connections.items():
@@ -471,6 +481,8 @@ class Hub:
                 sub for connections in self._subs.values() for sub in connections.values()
             ]
             self._subs.clear()
+            for topic in [name for name in self._seq if name.startswith("game:")]:
+                self._seq.pop(topic, None)
         for sub in subscribers:
             if sub.task is not None:
                 sub.task.cancel()
@@ -483,19 +495,26 @@ hub = Hub()
 
 
 async def _reject(ws: WebSocket, message: str, *, topic: str = "") -> None:
-    await asyncio.wait_for(
-        _ws_send_json(
-            ws,
-            {
-                "seq": 0,
-                "topic": topic,
-                "type": "error",
-                "payload": {"message": message},
-                "ts": _now(),
-            },
-        ),
-        timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
-    )
+    try:
+        await asyncio.wait_for(
+            _ws_send_json(
+                ws,
+                {
+                    "seq": 0,
+                    "topic": topic,
+                    "type": "error",
+                    "payload": {"message": message},
+                    "ts": _now(),
+                },
+            ),
+            timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        # A stalled send lock/transport must not raise out of the endpoint as
+        # an ASGI traceback; treat the client as disconnected and let the
+        # endpoint's cleanup/finally release its admission slot.
+        log.debug("ws: reject send timed out; treating client as disconnected", exc_info=True)
+        raise WebSocketDisconnect(1008) from None
 
 
 async def _subscribe_train(ws: WebSocket) -> None:
@@ -580,9 +599,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             except _FrameTooLarge:
                 await _reject(ws, "frame too large")
                 continue
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except (ValueError, RecursionError, UnicodeDecodeError):
                 # Reject malformed input without a traceback and keep the
-                # socket usable.
+                # socket usable. json.loads can raise RecursionError on deep
+                # nesting and plain ValueError for huge integer literals, not
+                # only JSONDecodeError.
                 await _reject(ws, "malformed JSON")
                 continue
             if not isinstance(raw, dict):

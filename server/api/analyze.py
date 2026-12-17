@@ -727,18 +727,28 @@ def _collect_lines(
     watchdog.daemon = True
     watchdog.start()
     try:
-        limit = chess.engine.Limit(depth=depth, time=ANALYSIS_TIME_LIMIT_S)
-        with engine.analysis(board, limit, multipv=multipv) as analysis:
-            for info in analysis:
-                score = info.get("score")
-                pv = info.get("pv")
-                if score is None or not pv:
-                    continue
-                index = int(info.get("multipv", 1))
-                if 1 <= index <= multipv:
-                    lines[index] = info  # later (deeper) lines supersede earlier ones
+        try:
+            limit = chess.engine.Limit(depth=depth, time=ANALYSIS_TIME_LIMIT_S)
+            with engine.analysis(board, limit, multipv=multipv) as analysis:
+                for info in analysis:
+                    score = info.get("score")
+                    pv = info.get("pv")
+                    if score is None or not pv:
+                        continue
+                    index = int(info.get("multipv", 1))
+                    if 1 <= index <= multipv:
+                        lines[index] = info  # later (deeper) lines supersede earlier ones
+                if timed_out.is_set():
+                    raise TimeoutError("stockfish analysis timed out")
+        except TimeoutError:
+            raise
+        except Exception:
+            # _abort kills the engine, so python-chess raises
+            # EngineTerminatedError out of the iterator before the post-loop
+            # check; report the watchdog timeout rather than a generic crash.
             if timed_out.is_set():
-                raise TimeoutError("stockfish analysis timed out")
+                raise TimeoutError("stockfish analysis timed out") from None
+            raise
     finally:
         watchdog.cancel()
     if timed_out.is_set():
