@@ -11,6 +11,7 @@ export const livePayloadSchema = z
     move: z.string(),
     fen: z.string(),
     run_id: z.string(),
+    source: z.string().optional(),
     ts: z.number(),
   })
   .passthrough();
@@ -21,6 +22,7 @@ export const gameEndPayloadSchema = z
     result: z.string(),
     plies: z.number().int().nonnegative(),
     run_id: z.string(),
+    source: z.string().optional(),
     ts: z.number(),
   })
   .passthrough();

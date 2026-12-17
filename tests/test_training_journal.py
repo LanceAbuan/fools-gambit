@@ -216,8 +216,8 @@ class TestPipelineJournalIntegration:
 
 STREAM_CONFIG = SelfPlayConfig(search=SearchConfig(num_simulations=4, root_noise=False), max_plies=6)
 
-LIVE_KEYS = {"kind", "run_id", "regime", "game", "ply", "move", "fen", "ts"}
-GAME_END_KEYS = {"kind", "run_id", "regime", "game", "result", "plies", "ts"}
+LIVE_KEYS = {"kind", "run_id", "regime", "source", "game", "ply", "move", "fen", "ts"}
+GAME_END_KEYS = {"kind", "run_id", "regime", "source", "game", "result", "plies", "ts"}
 
 
 def tiny_model_evaluator() -> BatchNNEvaluator:
@@ -244,6 +244,7 @@ class TestLiveStreaming:
         assert live, "streaming must emit live events"
         for event in live:
             assert LIVE_KEYS <= set(event)
+            assert event["source"] == "trainer"
             assert isinstance(event["game"], int) and event["game"] >= 0
             assert isinstance(event["ply"], int) and event["ply"] >= 1
             chess.Move.from_uci(event["move"])  # valid UCI
@@ -276,6 +277,7 @@ class TestLiveStreaming:
                 live_by_game[event["game"]] = live_by_game.get(event["game"], 0) + 1
         for end in ends:
             assert GAME_END_KEYS <= set(end)
+            assert end["source"] == "trainer"
             assert end["result"] in {"1-0", "0-1", "1/2-1/2"}
             # (c) live-event count per game == that game's final ply count
             assert live_by_game[end["game"]] == end["plies"] == results[end["game"]].ply_count

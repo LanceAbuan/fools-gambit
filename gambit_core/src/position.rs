@@ -208,10 +208,42 @@ impl Position {
         // via `clean_castling_rights()`. Sanitize the normalized flags against
         // the actual placement, then parse the cleaned FEN.
         let base_fen = format!(
-            "{placement} {turn} - {ep_field} {halfmove_clock} {fullmove_number}"
+            "{placement} {turn} - - {halfmove_clock} {fullmove_number}"
         );
         let base_board = Board::from_str(&base_fen)
             .map_err(|e| format!("invalid FEN {fen:?}: {e}"))?;
+        // Python-chess accepts FENs with an ep square that is not consistent
+        // with the side to move / a matching double-pushed pawn (it simply
+        // never generates an ep capture from it). The chess crate parses only
+        // the ep FILE and reconstructs the rank from the side to move, so an
+        // inconsistent raw field would manufacture phantom ep moves (and even
+        // remove the wrong pawn). Validate the relationship against the
+        // placement and pass '-' to the crate when it is inconsistent, while
+        // retaining `raw_ep` for FEN round-tripping and encoder plane 28.
+        let crate_ep_consistent = match raw_ep {
+            None => false,
+            Some(ep) => {
+                let ep_sq = square_from_index(ep as usize);
+                let file = ep % 8;
+                let rank = ep / 8;
+                let target_empty = base_board.piece_on(ep_sq).is_none();
+                // Side to move white: black just pushed from rank 7 to rank 5,
+                // ep target on rank 6 (index 5), black pawn one rank behind it.
+                // Side to move black: white pushed rank 2 -> 4, ep target on
+                // rank 3 (index 2), white pawn one rank ahead of it.
+                let (expected_rank, pawn_rank, pawn_color) = match turn {
+                    "w" => (5u8, 4u8, Color::Black),
+                    "b" => (2u8, 3u8, Color::White),
+                    _ => unreachable!("turn validated above"),
+                };
+                let pushed_sq = square_from_index((pawn_rank as usize) * 8 + file as usize);
+                rank == expected_rank
+                    && target_empty
+                    && base_board.piece_on(pushed_sq) == Some(Piece::Pawn)
+                    && base_board.color_on(pushed_sq) == Some(pawn_color)
+            }
+        };
+        let crate_ep_field = if crate_ep_consistent { ep_field } else { "-" };
         let mut cleaned_castling = String::new();
         if castling != "-" {
             let white_king_ok = base_board.piece_on(Square::E1) == Some(Piece::King)
@@ -244,7 +276,7 @@ impl Position {
             placement.to_string(),
             turn.to_string(),
             cleaned_castling,
-            ep_field.to_string(),
+            crate_ep_field.to_string(),
             halfmove_clock.to_string(),
             fullmove_number.to_string(),
         ];
@@ -1027,5 +1059,29 @@ mod tests {
     fn perft_rejects_absurd_depth() {
         assert!(perft_fen(START_FEN, MAX_PERFT_DEPTH + 1).is_err());
         assert!(perft_fen(START_FEN, 0).is_ok());
+    }
+
+    #[test]
+    fn inconsistent_ep_field_does_not_create_phantom_ep_moves() {
+        // White to move with an ep target on rank 3 (black-side ep square) is
+        // accepted by python-chess but yields no ep captures. The crate would
+        // reconstruct e6 from the file + side to move and invent d5e6/f5e6.
+        let fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - - e3 0 1";
+        let pos = Position::from_fen(fen).expect("inconsistent ep FEN is accepted");
+        assert_eq!(pos.raw_ep(), Some(Square::E3.to_index() as u8));
+        assert!(pos.to_fen().contains(" e3 "), "raw ep field is retained");
+        let moves = pos.legal_moves_uci();
+        assert!(
+            !moves.iter().any(|m| m == "d5e6" || m == "f5e6"),
+            "phantom ep moves generated: {moves:?}"
+        );
+
+        // A consistent ep field still reaches the crate and generates the ep
+        // capture (black to move after 1.e4, black pawn d4 can capture e3).
+        let consistent = Position::from_fen(
+            "4k3/8/8/8/3pP3/8/8/4K3 b - - e3 0 1",
+        )
+        .expect("consistent ep FEN parses");
+        assert!(consistent.legal_moves_uci().iter().any(|m| m == "d4e3"));
     }
 }

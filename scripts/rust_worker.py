@@ -76,7 +76,73 @@ def parse_args() -> argparse.Namespace:
 
 
 _DLL_DIRECTORY_HANDLES: list[object] = []
+_PRELOADED_LIBRARY_HANDLES: list[object] = []
 _DYLIB_NAMES = ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib")
+
+
+def _dylib_version_key(path: pathlib.Path) -> tuple[int, ...]:
+    """Numeric version suffix for versioned libonnxruntime.{so,dylib}.X.Y.Z."""
+    name = path.name
+    for prefix in ("libonnxruntime.so.", "libonnxruntime.dylib."):
+        if name.startswith(prefix):
+            return tuple(
+                int(part) if part.isdigit() else 0
+                for part in name[len(prefix):].split(".")
+            )
+    return ()
+
+
+def _preload_posix_libs(dirs: list[pathlib.Path]) -> int:
+    """Preload shared libraries with RTLD_GLOBAL on POSIX.
+
+    Mutating LD_LIBRARY_PATH/DYLD_LIBRARY_PATH after process start does not
+    affect the already-running loader, so dlopen from ORT would miss the CUDA
+    libs torch ships. Preloading them globally satisfies their SONAMEs.
+    """
+    if os.name == "nt":
+        return 0
+    import ctypes
+
+    pending: list[pathlib.Path] = []
+    seen: set[str] = set()
+    for directory in dirs:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_file = entry.is_file()
+            except OSError:
+                is_file = False
+            if not is_file:
+                continue
+            name = entry.name.lower()
+            if ".so" not in name and not name.endswith(".dylib"):
+                continue
+            key = str(entry)
+            if key not in seen:
+                seen.add(key)
+                pending.append(entry)
+    mode = getattr(ctypes, "RTLD_GLOBAL", 0)
+    loaded = 0
+    # Dependencies can appear later in sorted order: retry until no progress.
+    for _ in range(4):
+        remaining: list[pathlib.Path] = []
+        progressed = False
+        for lib in pending:
+            try:
+                handle = ctypes.CDLL(str(lib), mode=mode)
+            except OSError:
+                remaining.append(lib)
+                continue
+            _PRELOADED_LIBRARY_HANDLES.append(handle)
+            loaded += 1
+            progressed = True
+        pending = remaining
+        if not progressed or not pending:
+            break
+    return loaded
 
 
 def _cuda_lib_dirs() -> list[pathlib.Path]:
@@ -118,13 +184,17 @@ def register_cuda_dlls() -> str:
     torch already ships every DLL the ORT 1.32 CUDA build links against
     (cublasLt64_13, cudart64_13, cudnn*64_9, cufft64_12, curand64_10), so
     registering torch's lib dir avoids a system CUDA install entirely. On
-    POSIX `os.add_dll_directory` does not exist; the PATH/LD_LIBRARY_PATH
-    prepends still apply and the attribute is guarded. Returns a short
-    description for the log line.
+    Windows this uses `os.add_dll_directory` + PATH. On POSIX
+    `os.add_dll_directory` does not exist and LD_LIBRARY_PATH/DYLD_LIBRARY_PATH
+    changes only affect child processes after start, so libraries are also
+    preloaded with `ctypes.CDLL(..., RTLD_GLOBAL)`. For any ORT dependency not
+    covered by preloading, set LD_LIBRARY_PATH before launching the worker.
+    Returns a short description for the log line.
     """
+    dirs = _cuda_lib_dirs()
     add_dll_directory = getattr(os, "add_dll_directory", None)
     added: list[str] = []
-    for path in _cuda_lib_dirs():
+    for path in dirs:
         if add_dll_directory is not None:
             try:
                 # CPython removes the DLL directory when the returned handle is
@@ -143,6 +213,8 @@ def register_cuda_dlls() -> str:
             added.append(path.parent.name)
         else:
             added.append(path.name)
+    if os.name != "nt":
+        _preload_posix_libs(dirs)
     return ",".join(added) if added else "none"
 
 
@@ -162,10 +234,15 @@ def _find_dylib_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
         hit = directory / name
         if hit.is_file():
             return hit
-    for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*"):
-        for hit in sorted(directory.glob(pattern)):
-            if hit.is_file():
-                return hit
+    versioned = [
+        hit
+        for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*")
+        for hit in directory.glob(pattern)
+        if hit.is_file()
+    ]
+    versioned.sort(key=_dylib_version_key, reverse=True)
+    if versioned:
+        return versioned[0]
     return None
 
 

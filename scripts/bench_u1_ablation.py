@@ -235,9 +235,11 @@ def main() -> None:
             "acceptance": ">= 4.0x games/h AND win-rate >= 0.35",
         },
     }
-    Path(args.out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary["u1_gate"], indent=2), flush=True)
-    print(f"[bench] results written to {args.out}", flush=True)
+    print(f"[bench] results written to {out_path}", flush=True)
 
 
 if __name__ == "__main__":

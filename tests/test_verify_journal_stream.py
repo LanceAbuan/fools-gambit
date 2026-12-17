@@ -70,3 +70,30 @@ def test_malformed_lines_and_bad_results_are_contract_failures(tmp_path):
     ]
     journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert module.verify(journal) == 1
+
+def test_bool_ply_and_wrong_field_types_are_contract_failures(tmp_path):
+    module = _load_module()
+    after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+    base = {
+        "kind": "live",
+        "run_id": "run-x",
+        "regime": "scratch",
+        "game": 0,
+        "ply": 1,
+        "move": "e2e4",
+        "fen": after_e4,
+        "ts": 1.0,
+    }
+    bad_events = [
+        {**base, "ply": True},
+        {**base, "move": 42},
+        {**base, "fen": None},
+        {**base, "game": False},
+        {**base, "ts": "soon"},
+    ]
+    journal = tmp_path / "train_log.jsonl"
+    journal.write_text(
+        "\n".join(json.dumps(event) for event in bad_events) + "\n",
+        encoding="utf-8",
+    )
+    assert module.verify(journal) == 1

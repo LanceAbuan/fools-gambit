@@ -270,7 +270,7 @@ def test_classify_routes_live_game_end_and_log():
     )
     assert routed == (
         "live",
-        {"game": 1, "ply": 5, "move": "e2e4", "fen": "F", "run_id": "r", "ts": 100.5},
+        {"game": 1, "ply": 5, "move": "e2e4", "fen": "F", "run_id": "r", "source": "trainer", "ts": 100.5},
     )
     routed = journal_mod.classify_line(
         '{"kind": "game_end", "game": 2, "result": "1-0", "plies": 84,'
@@ -278,7 +278,7 @@ def test_classify_routes_live_game_end_and_log():
     )
     assert routed == (
         "game_end",
-        {"game": 2, "result": "1-0", "plies": 84, "run_id": "r-end", "ts": 7.0},
+        {"game": 2, "result": "1-0", "plies": 84, "run_id": "r-end", "source": "trainer", "ts": 7.0},
     )
     # The schema key is stable even for older writer lines without a run id.
     routed = journal_mod.classify_line(
@@ -286,7 +286,7 @@ def test_classify_routes_live_game_end_and_log():
     )
     assert routed == (
         "game_end",
-        {"game": 2, "result": "1-0", "plies": 84, "run_id": "", "ts": 7.0},
+        {"game": 2, "result": "1-0", "plies": 84, "run_id": "", "source": "trainer", "ts": 7.0},
     )
     # alias-tolerant: other field names + string numerics still route
     routed = journal_mod.classify_line(
@@ -294,8 +294,13 @@ def test_classify_routes_live_game_end_and_log():
     )
     assert routed == (
         "live",
-        {"game": 3, "ply": 7, "move": "d2d4", "fen": "P", "run_id": "r2", "ts": 9.0},
+        {"game": 3, "ply": 7, "move": "d2d4", "fen": "P", "run_id": "r2", "source": "trainer", "ts": 9.0},
     )
+    routed = journal_mod.classify_line(
+        '{"kind": "live", "game": 1000, "ply": 1, "move": "e2e4", "fen": "F",'
+        ' "run_id": "r", "source": "feeder", "ts": 10.0}'
+    )
+    assert routed is not None and routed[1]["source"] == "feeder"
     # live line without a routable game degrades to a log frame (never dropped)
     fallback = journal_mod.classify_line('{"kind": "live", "ply": 3, "fen": "X"}')
     assert fallback is not None
@@ -326,6 +331,28 @@ def test_throttle_coalesces_per_game_and_caps():
         ("live", 3, 2),
         ("game_end", 1, None),  # ends always last and never dropped
     ]
+
+
+def test_throttle_coalesces_per_run_and_source():
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("live", {"game": 5, "ply": 1, "move": "m", "fen": "trainer-1",
+                  "run_id": "r1", "source": "trainer", "ts": 1.0}),
+        ("live", {"game": 5, "ply": 2, "move": "m", "fen": "trainer-2",
+                  "run_id": "r1", "source": "trainer", "ts": 2.0}),
+        ("live", {"game": 5, "ply": 1, "move": "m", "fen": "feeder-1",
+                  "run_id": "r1", "source": "feeder", "ts": 1.5}),
+        ("live", {"game": 5, "ply": 1, "move": "m", "fen": "other-run",
+                  "run_id": "r2", "source": "trainer", "ts": 1.6}),
+    ]
+    out = telemetry.throttle_frames(events, interval=1.0)
+    lives = sorted(
+        (p["run_id"], p["source"], p["fen"]) for t, p in out if t == "live"
+    )
+    assert lives == sorted([
+        ("r1", "trainer", "trainer-2"),
+        ("r1", "feeder", "feeder-1"),
+        ("r2", "trainer", "other-run"),
+    ])
 
 
 def test_throttle_bounds_logs_and_game_ends_under_queue_cap():
@@ -427,8 +454,8 @@ def test_live_frames_forwarded_with_schema(client: TestClient, tmp_path: Path):
         )
         assert log_payload["line_id"]
         assert by_type["live"] == [  # exact documented schema, ts-ascending
-            {"game": 1, "ply": 5, "move": "0005", "fen": "FEN-A", "run_id": "run-1", "ts": 100.5},
-            {"game": 2, "ply": 3, "move": "0003", "fen": "FEN-B", "run_id": "run-1", "ts": 100.6},
+            {"game": 1, "ply": 5, "move": "0005", "fen": "FEN-A", "run_id": "run-1", "source": "trainer", "ts": 100.5},
+            {"game": 2, "ply": 3, "move": "0003", "fen": "FEN-B", "run_id": "run-1", "source": "trainer", "ts": 100.6},
         ]
         assert "game_end" not in by_type
 
@@ -465,6 +492,7 @@ def test_game_end_frame_forwarded(client: TestClient, tmp_path: Path):
             "result": "0-1",
             "plies": 84,
             "run_id": "run-end",
+            "source": "trainer",
             "ts": 200.25,
         }
 
@@ -534,7 +562,7 @@ def test_unknown_kind_line_does_not_crash_tail(client: TestClient, tmp_path: Pat
         assert any("not even json" in message for message in logs)
         lives = [f for f in frames if f["type"] == "live"]
         assert [f["payload"] for f in lives] == [
-            {"game": 4, "ply": 2, "move": "0002", "fen": "fen-g4-p2", "run_id": "run-1", "ts": 10.0}
+            {"game": 4, "ply": 2, "move": "0002", "fen": "fen-g4-p2", "run_id": "run-1", "source": "trainer", "ts": 10.0}
         ]
 
 

@@ -55,8 +55,24 @@ const DYLIB_NAMES: [&str; 3] = [
     "libonnxruntime.dylib",
 ];
 
+/// Numeric version key for a versioned ONNX Runtime dylib filename
+/// (`libonnxruntime.so.1.3.0` -> `[1, 3, 0]`), so `.1.22.0` sorts above
+/// `.1.3.0` instead of lexicographically below it.
+fn versioned_dylib_key(name: &str) -> Vec<u64> {
+    let suffix = name
+        .strip_prefix("libonnxruntime.so.")
+        .or_else(|| name.strip_prefix("libonnxruntime.dylib."));
+    match suffix {
+        Some(suffix) => suffix
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Probe one directory for a platform runtime library, including Linux/macOS
-/// versioned names such as `libonnxruntime.so.1.22.0`.
+/// versioned names such as `libonnxruntime.so.1.22.0` (highest version wins).
 fn probe_dylib_dir(dir: &Path) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
@@ -83,7 +99,15 @@ fn probe_dylib_dir(dir: &Path) -> Option<PathBuf> {
                     .unwrap_or(false)
         })
         .collect();
-    versioned.sort();
+    versioned.sort_by(|a, b| {
+        let key = |p: &Path| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(versioned_dylib_key)
+                .unwrap_or_default()
+        };
+        key(b.as_path()).cmp(&key(a.as_path())).then_with(|| a.cmp(b))
+    });
     versioned.into_iter().next()
 }
 
@@ -132,13 +156,57 @@ fn probe_onnxruntime_package(prefix: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Probe the active Python interpreter's `sys.prefix` / `sys.path` for an
+/// `onnxruntime/capi` install. On POSIX a symlinked `.venv/bin/python` makes
+/// `current_exe()` resolve to the system interpreter, and `VIRTUAL_ENV` is not
+/// set unless the venv was activated; `sys.prefix`/`sys.path` still point at
+/// the venv site-packages. Safe to call from Python-facing entry points and
+/// from detached Rust code that can reacquire the GIL.
+fn probe_python_sys_onnxruntime() -> Option<PathBuf> {
+    Python::attach(|py| {
+        let sys = py.import("sys").ok()?;
+        for attr in ["prefix", "exec_prefix", "base_prefix"] {
+            let Ok(value) = sys.getattr(attr) else {
+                continue;
+            };
+            let Ok(prefix) = value.extract::<String>() else {
+                continue;
+            };
+            if prefix.is_empty() {
+                continue;
+            }
+            if let Some(hit) = probe_onnxruntime_package(Path::new(&prefix)) {
+                return Some(hit);
+            }
+        }
+        let Ok(path) = sys.getattr("path") else {
+            return None;
+        };
+        let Ok(entries) = path.extract::<Vec<String>>() else {
+            return None;
+        };
+        for entry in entries {
+            if entry.is_empty() {
+                continue;
+            }
+            let capi = Path::new(&entry).join("onnxruntime").join("capi");
+            if let Some(hit) = probe_dylib_dir(&capi) {
+                return Some(hit);
+            }
+        }
+        None
+    })
+}
+
 /// Locate the ONNX Runtime shared library for `load-dynamic` builds.
 ///
 /// Resolution order: `ORT_DYLIB_PATH` (respected untouched) -> the compiled
 /// extension's matching profile first (release wheels probe `target/release`,
 /// debug/test builds probe `target/debug`) under `<crate>/../target/<profile>/`
 /// and its ort-sys build cache, then the other profile -> adjacent to the
-/// current executable / virtualenv `site-packages/onnxruntime/capi` -> `None`.
+/// current executable / virtualenv `site-packages/onnxruntime/capi` -> the
+/// active interpreter's `sys.prefix`/`sys.path` (symlinked venv fallback) ->
+/// `None`.
 /// `shared_environment` turns `None` into a normal error before any `ort` API
 /// call because the default dynamic initializer would panic inside `setup_api` under
 /// `load-dynamic` when no dylib was loaded.
@@ -208,7 +276,7 @@ pub fn resolve_dylib() -> Option<PathBuf> {
             }
         }
     }
-    None
+    probe_python_sys_onnxruntime()
 }
 
 /// python `value_head_scalar` for a W/D/L head: softmax over the 3 logits,
@@ -714,6 +782,22 @@ mod tests {
             out.push(f32::from_le_bytes(*chunk));
         }
         (shape, out)
+    }
+
+    #[test]
+    fn versioned_dylib_lookup_prefers_highest_numeric_version() {
+        let mut names = vec![
+            "libonnxruntime.so.1.3.0",
+            "libonnxruntime.so.1.22.0",
+            "libonnxruntime.so.1.9.1",
+        ];
+        names.sort_by(|a, b| {
+            versioned_dylib_key(b)
+                .cmp(&versioned_dylib_key(a))
+                .then_with(|| a.cmp(b))
+        });
+        assert_eq!(names[0], "libonnxruntime.so.1.22.0");
+        assert_eq!(versioned_dylib_key("libonnxruntime.dylib.1.22.3"), vec![1, 22, 3]);
     }
 
     /// H2 gate: the rust ort evaluator reproduces the committed H1 fixture

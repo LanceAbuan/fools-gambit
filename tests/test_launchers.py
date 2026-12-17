@@ -370,3 +370,65 @@ def test_round9_ci_real_backup_smoke() -> None:
     assert "checkpoint manifest entries are not uniquely namespaced" in text
     assert "old state was not pruned" in text
     assert "smoke-run." in text
+
+
+def test_round10_rust_ops_hardening_contracts() -> None:
+    mcts = (ROOT / "gambit_core" / "src" / "mcts.rs").read_text(encoding="utf-8")
+    assert "n.visit_count.max(1) as f64" in mcts
+    assert "c.ln() / temperature" in mcts and "max_logit" in mcts
+    assert "batch_one_varied_values_match_sequential_reference" in mcts
+    selfplay = (ROOT / "gambit_core" / "src" / "selfplay.rs").read_text(encoding="utf-8")
+    assert "result.visit_counts_raw" in selfplay
+    position = (ROOT / "gambit_core" / "src" / "position.rs").read_text(encoding="utf-8")
+    assert "crate_ep_consistent" in position
+    assert "crate_ep_field" in position
+    ort = (ROOT / "gambit_core" / "src" / "ort_eval.rs").read_text(encoding="utf-8")
+    assert "versioned_dylib_key" in ort
+    assert "probe_python_sys_onnxruntime" in ort
+    worker = (ROOT / "scripts" / "rust_worker.py").read_text(encoding="utf-8")
+    assert "_dylib_version_key" in worker
+    assert "_preload_posix_libs" in worker
+    backup = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "backup destination must not overlap the source tree" in backup
+    assert "backup destination must not equal or contain the live run" in backup
+    assert ".meta.json" in backup
+    restore = (ROOT / "scripts" / "restore_champion.py").read_text(encoding="utf-8")
+    assert "_MAX_LEGACY_PICKLE_BYTES" in restore
+    assert "archive.open(info)" in restore
+    watchdog = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "runMetaCandidates" in watchdog
+    assert "identity_reset" in watchdog
+    journal = (ROOT / "server" / "journal.py").read_text(encoding="utf-8")
+    assert '"source": source' in journal
+    telemetry = (ROOT / "server" / "telemetry.py").read_text(encoding="utf-8")
+    assert "Slot identity is (run_id, source, game)" in telemetry
+    smoke = (ROOT / "scripts" / "smoke_rust_backend.py").read_text(encoding="utf-8")
+    assert "_HistoryFreeV1Evaluator" in smoke
+    assert "search_counts" in smoke
+    assert 'search_backend="rust"' in smoke
+    verify_gate = (ROOT / "scripts" / "verify_gate.py").read_text(encoding="utf-8")
+    assert "requires_history" in verify_gate
+    promote = (ROOT / "scripts" / "promote_from_match.py").read_text(encoding="utf-8")
+    assert "_same_ledger_match" in promote
+    bench_sf = (ROOT / "scripts" / "bench_sf.py").read_text(encoding="utf-8")
+    assert "golden-section" in bench_sf
+    assert "game_rng" in bench_sf
+    u1 = (ROOT / "scripts" / "bench_u1_ablation.py").read_text(encoding="utf-8")
+    assert "out_path.parent.mkdir(parents=True, exist_ok=True)" in u1
+    puzzles = (ROOT / "scripts" / "bench_puzzles.py").read_text(encoding="utf-8")
+    assert "parse_failures" in puzzles
+    assert "runtime error on puzzle" in puzzles
+    selfplay_backends = (ROOT / "scripts" / "bench_selfplay_backends.py").read_text(encoding="utf-8")
+    assert "_dylib_version_key" in selfplay_backends
+    assert "python_plies_hr" in selfplay_backends
+    batch = (ROOT / "scripts" / "bench_batch_search.py").read_text(encoding="utf-8")
+    assert 'getattr(os, "add_dll_directory", None)' in batch
+    assert "_preload_posix_libs" in batch
+    labels = (ROOT / "scripts" / "gen_sf_labels.py").read_text(encoding="utf-8")
+    assert "max(0, min(FULL_SKILL, int(skill)))" in labels
+    stream = (ROOT / "scripts" / "verify_journal_stream.py").read_text(encoding="utf-8")
+    assert "_live_contract_errors" in stream
+    assert "malformed field" in stream
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "state-000002_000001.pt.meta.json" in ci
+    assert "restore_champion sidecar metadata smoke" in ci

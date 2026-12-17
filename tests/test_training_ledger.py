@@ -1,5 +1,6 @@
 """Ledger + metrics feed tests (§5.1): JSONL shape, Elo recompute, atomic metrics."""
 import os
+import pathlib
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -266,3 +267,31 @@ def test_ledger_records_confirmation_stage_stats(tmp_path):
         games=2, wins=1, draws=0, losses=1, elo=None, promoted=False,
     ))
     assert len(legacy.read()) == 1
+
+
+def test_promote_script_ignores_existing_equivalent_ledger_match():
+    import importlib.util
+
+    script = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "promote_from_match.py"
+    spec = importlib.util.spec_from_file_location("promote_from_match_under_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    entry = LedgerEntry(
+        run_id="night",
+        regime="scratch",
+        checkpoint="ckpt-new",
+        opponent="ckpt-old",
+        games=8,
+        wins=6,
+        draws=1,
+        losses=1,
+        elo=None,
+        promoted=True,
+    )
+    row = entry.to_dict()
+    assert module._same_ledger_match(row, entry)
+    row["promoted"] = False
+    assert module._same_ledger_match(row, entry)
+    row["wins"] = 5
+    assert not module._same_ledger_match(row, entry)

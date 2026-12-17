@@ -54,7 +54,19 @@ def parse_puzzle_row(puzzle) -> tuple:
         or not all(isinstance(move, str) and move for move in moves)
     ):
         raise ValueError("puzzle row missing non-empty moves string list")
-    return chess.Board(fen), list(moves)
+    board = chess.Board(fen)
+    # Validate the solution line while parsing so malformed rows are counted
+    # as unreadable puzzle data rather than surfacing as runtime failures.
+    probe = board.copy()
+    for uci in moves:
+        try:
+            move = chess.Move.from_uci(uci)
+        except ValueError as exc:
+            raise ValueError(f"puzzle move is not valid UCI: {uci!r}") from exc
+        if move not in probe.legal_moves:
+            raise ValueError(f"puzzle solution move is illegal: {uci!r}")
+        probe.push(move)
+    return board, list(moves)
 
 
 def play_puzzle(board, moves: list[str], choose_move, max_bot_plies: int = 8) -> bool:
@@ -74,6 +86,10 @@ def play_puzzle(board, moves: list[str], choose_move, max_bot_plies: int = 8) ->
                 return False
             answer = choose_move(board)
             if answer is None:
+                return False
+            if not isinstance(answer, chess.Move) or answer not in board.legal_moves:
+                # An illegal engine answer is simply unsolved, never a crash
+                # or an "unreadable row" failure.
                 return False
             if answer != solution and not gives_mate(board, answer):
                 return False
@@ -143,26 +159,40 @@ def main() -> int:
     )
 
     solved = 0
-    failures = 0
+    parse_failures = 0
+    total = 0
     for i, puzzle in enumerate(puzzles):
-        def choose(b):
-            move = search.search(b).chosen_move
-            return move
-
         try:
             board, moves = parse_puzzle_row(puzzle)
-            ok = play_puzzle(board, moves, choose)
-        except Exception:  # noqa: BLE001 - a bad puzzle row must not stop the bench
-            failures += 1
+        except (ValueError, TypeError, KeyError):
+            parse_failures += 1
             continue
+        total += 1
+
+        def choose(b):
+            return search.search(b).chosen_move
+
+        try:
+            ok = play_puzzle(board, moves, choose)
+        except Exception as exc:  # noqa: BLE001 - evaluator/search errors are fatal
+            print(
+                f"[puzzles] runtime error on puzzle {i + 1}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
         solved += 1 if ok else 0
         if (i + 1) % 25 == 0:
             print(f"[puzzles] {i + 1}/{len(puzzles)} solved={solved}", flush=True)
-    total = len(puzzles) - failures
-    pct = 100.0 * solved / total if total else 0.0
+    if total == 0:
+        print(
+            f"[puzzles] no readable puzzles ({parse_failures} unreadable rows)",
+            file=sys.stderr,
+        )
+        return 1
+    pct = 100.0 * solved / total
     print(
         f"[puzzles] solved {solved}/{total} ({pct:.1f}%) at {args.sims} sims; "
-        f"{failures} unreadable rows; ckpt={Path(ckpt_path).name}"
+        f"{parse_failures} unreadable rows; ckpt={Path(ckpt_path).name}"
     )
     return 0
 

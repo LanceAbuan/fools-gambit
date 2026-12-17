@@ -31,6 +31,9 @@ import time
 from pathlib import Path
 
 FEEDER_SOURCE = "feeder"
+# Feeder events carry source="feeder" and consumers key slot identity by
+# (run_id, source, game), so this range never collides with trainer slots
+# even after the trainer's own game counter passes 1000.
 GAME_SLOT_BASE = 1000
 VALID_RESULTS = {"1-0", "0-1", "1/2-1/2"}
 CURSOR_SUFFIX = ".feeder_cursor.json"

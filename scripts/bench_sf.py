@@ -166,12 +166,27 @@ def book_openings(count: int, seed: int) -> list[str]:
     return [BOOK_OPENINGS[i] for i in idx]
 
 
-def play_game(evaluator, opening_fen: str, nn_is_white: bool, engine, nodes: int, sims: int, max_plies: int):
+def play_game(
+    evaluator,
+    opening_fen: str,
+    nn_is_white: bool,
+    engine,
+    nodes: int,
+    sims: int,
+    max_plies: int,
+    rng=None,
+):
     """One game: NN vs SF from `opening_fen`; mirrors ladder.play_match_game NN path."""
+    import random
+
     import chess
 
     from training.selfplay import MCTSSearch, SearchConfig
 
+    if rng is None:
+        # Deterministic fallback so a direct caller without a seed is still
+        # reproducible (run_bench/run_calibrate pass a per-game seeded RNG).
+        rng = random.Random(0)
     board = chess.Board(fen=opening_fen)
     search = MCTSSearch(evaluator, SearchConfig(root_noise=False, num_simulations=sims), rng=None)
     termination = "max-plies"
@@ -183,9 +198,11 @@ def play_game(evaluator, opening_fen: str, nn_is_white: bool, engine, nodes: int
         if nn_turn:
             move = search.search(board).chosen_move
         else:
-            move = _sf_move(engine, board, nodes)  # nodes==0 -> random legal mover
+            move = _sf_move(engine, board, nodes, rng)  # nodes==0 -> random legal mover
         assert move is not None, "engine returned no move on a live position"
         board.push(move)
+    if termination == "max-plies" and board.is_game_over(claim_draw=True):
+        termination = "game-over"
     result = board.result(claim_draw=True)
     if result == "*":
         result = "1/2-1/2"  # capped games score as draws (arena aggregation)
@@ -254,9 +271,17 @@ def run_bench(args) -> int:
             t0 = time.time()
             for opening_fen in openings:
                 for nn_is_white in (True, False):
+                    import random
+
+                    game_rng = random.Random(
+                        _stable_seed(
+                            args.seed,
+                            f"bench:{preset_name}:{opening_fen}:{int(nn_is_white)}",
+                        )
+                    )
                     result, termination = play_game(
                         evaluator, opening_fen, nn_is_white, engine,
-                        preset["nodes"], args.sims, args.max_plies,
+                        preset["nodes"], args.sims, args.max_plies, rng=game_rng,
                     )
                     if result == "1/2-1/2":
                         draws += 1
@@ -312,27 +337,33 @@ def run_bench(args) -> int:
     return 0
 
 
-def _sf_move(engine, board, nodes):
+def _sf_move(engine, board, nodes, rng=None):
+    import random
+
     import chess.engine
 
     if nodes == 0:  # "random" rung: uniform legal mover, no engine
-        import random
-
-        return random.choice(list(board.legal_moves))
+        if rng is None:
+            rng = random.Random(0)
+        return rng.choice(list(board.legal_moves))
     return engine.play(board, chess.engine.Limit(nodes=nodes)).move
 
 
-def sf_vs_sf(engines, white_rung, black_rung, opening_fen, max_plies):
+def sf_vs_sf(engines, white_rung, black_rung, opening_fen, max_plies, rng=None):
     """One SF-vs-SF game; result from white's perspective ('1-0'/'0-1'/'1/2-1/2')."""
+    import random
+
     import chess
 
+    if rng is None:
+        rng = random.Random(0)
     board = chess.Board(fen=opening_fen)
     for _ply in range(max_plies):
         if board.is_game_over(claim_draw=True):
             break
         turn = white_rung if board.turn == chess.WHITE else black_rung
         engines[turn].configure({"Skill Level": RUNGS[turn]["skill"]})
-        board.push(_sf_move(engines[turn], board, RUNGS[turn]["nodes"]))
+        board.push(_sf_move(engines[turn], board, RUNGS[turn]["nodes"], rng))
     result = board.result(claim_draw=True)
     return "1/2-1/2" if result == "*" else result
 
@@ -367,7 +398,18 @@ def run_calibrate(args) -> int:
             wins_hi = draws = 0
             for fen in openings:
                 for white, black in ((hi, lo), (lo, hi)):
-                    result = sf_vs_sf({white: engine, black: engine}, white, black, fen, args.max_plies)
+                    import random
+
+                    game_rng = random.Random(
+                        _stable_seed(
+                            args.seed,
+                            f"cal:{hi}>{lo}:{fen}:{white}>{black}",
+                        )
+                    )
+                    result = sf_vs_sf(
+                        {white: engine, black: engine}, white, black, fen,
+                        args.max_plies, rng=game_rng,
+                    )
                     hi_won = (result == "1-0") == (white == hi)
                     if result == "1/2-1/2":
                         draws += 1
@@ -442,22 +484,6 @@ def run_fit(args) -> int:
         )
         return 1
 
-    def neg_ll(r_bot: float) -> float:
-        ll = 0.0
-        for score_sum, n, opp in games:
-            expected = 1.0 / (1.0 + 10 ** ((opp - r_bot) / 400.0))
-            ll += score_sum * math.log(expected) + (n - score_sum) * math.log(1 - expected)
-        return -ll
-
-    r = 800.0
-    step = 50.0
-    for _ in range(60):
-        lo, hi = neg_ll(r - step), neg_ll(r + step)
-        if neg_ll(r) <= lo and neg_ll(r) <= hi:
-            break
-        r = r + step if hi < lo else r - step
-        step *= 0.98
-
     total_score = sum(g[0] for g in games)
     total_n = sum(g[1] for g in games)
     if total_score == 0.0:
@@ -471,6 +497,55 @@ def run_fit(args) -> int:
         print(f"[fit] honest bound: bot Elo >= {bound:.0f}")
         return 0
 
+    def neg_ll(r_bot: float) -> float:
+        ll = 0.0
+        for score_sum, n, opp in games:
+            expected = 1.0 / (1.0 + 10 ** ((opp - r_bot) / 400.0))
+            ll += score_sum * math.log(expected) + (n - score_sum) * math.log(1 - expected)
+        return -ll
+
+    # Bracket the minimum by exponential expansion, then golden-section refine.
+    # The old decaying-step walk from 800 could not travel past ~1757 Elo, so
+    # optima above the anchor rungs never converged.
+    center = 800.0
+    f_center = neg_ll(center)
+    step = 200.0
+    bracket = None
+    for _ in range(64):
+        left = center - step
+        right = center + step
+        f_left = neg_ll(left)
+        f_right = neg_ll(right)
+        if f_left > f_center and f_right > f_center:
+            bracket = (left, right)
+            break
+        if f_left <= f_center:
+            center = left
+            f_center = f_left
+        else:
+            center = right
+            f_center = f_right
+        step *= 2.0
+    if bracket is None:  # defensive: NLL is convex for non-saturated games
+        bracket = (center - step, center + step)
+    lo, hi = bracket
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c = hi - phi * (hi - lo)
+    d = lo + phi * (hi - lo)
+    fc = neg_ll(c)
+    fd = neg_ll(d)
+    for _ in range(200):
+        if hi - lo < 0.05:
+            break
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - phi * (hi - lo)
+            fc = neg_ll(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + phi * (hi - lo)
+            fd = neg_ll(d)
+    r = (lo + hi) / 2.0
     print(f"[fit] games used: {len(games)} across rungs {sorted({g[2] for g in games})}")
     print(f"[fit] fitted bot Elo: {r:.0f}  (anchor: {cal['anchor']['rung']} = {cal['anchor']['elo']})")
     for score_sum, n, opp in games:

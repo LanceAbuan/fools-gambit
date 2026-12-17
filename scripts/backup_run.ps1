@@ -48,6 +48,18 @@ function Assert-ChildPath([string]$Child, [string]$Parent, [string]$Label) {
 try {
     $Run = Assert-ChildPath $Run (Join-Path $Root 'runs') 'run path'
     $Dest = Assert-ChildPath $Dest $Destination 'backup destination'
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $runFull = [System.IO.Path]::GetFullPath($Run).TrimEnd('\')
+    $destFull = [System.IO.Path]::GetFullPath($Dest).TrimEnd('\')
+    $rootPrefix = $rootFull + '\'
+    if ($destFull.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $destFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ("backup destination must not overlap the source tree: {0} is inside {1}" -f $destFull, $rootFull)
+    }
+    if ($runFull.Equals($destFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $runFull.StartsWith($destFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ("backup destination must not equal or contain the live run: {0} vs {1}" -f $destFull, $runFull)
+    }
 }
 catch {
     [Console]::Error.WriteLine(("backup FAILED: {0}" -f $_.Exception.Message))
@@ -474,6 +486,13 @@ try {
     foreach ($state in @($states | Where-Object { $selectedStateNames.ContainsKey($_.Name) } | Sort-Object Step, Sequence, Name)) {
         $entry = Copy-Verified $state.File.FullName (Join-Path $Dest ("state\{0}" -f $state.Name))
         if ($entry) { $manifest.files += $entry }
+        # Catalog metadata sidecar (training.resume): copy alongside the state
+        # so rating provenance survives backup/restore.
+        $stateMetaSource = $state.File.FullName + '.meta.json'
+        if (Test-Path -LiteralPath $stateMetaSource -PathType Leaf) {
+            $metaEntry = Copy-Verified $stateMetaSource (Join-Path $Dest ("state\{0}.meta.json" -f $state.Name))
+            if ($metaEntry) { $manifest.files += $metaEntry }
+        }
     }
 
     if ($manifest.files.Count -eq 0) {
@@ -563,6 +582,16 @@ try {
         else {
             Remove-Item $old.FullName -Force -ErrorAction Stop
             Write-Log ("pruned old backup state {0}" -f $old.Name)
+        }
+        $oldMeta = $old.FullName + '.meta.json'
+        if (Test-Path -LiteralPath $oldMeta -PathType Leaf) {
+            if ($DryRun) {
+                Write-Log ("DRYRUN prune {0}" -f $oldMeta)
+            }
+            else {
+                Remove-Item -LiteralPath $oldMeta -Force -ErrorAction Stop
+                Write-Log ("pruned old backup state metadata {0}" -f (Split-Path -Leaf $oldMeta))
+            }
         }
     }
     $checkpointEntries = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue | ForEach-Object {

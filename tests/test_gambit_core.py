@@ -238,6 +238,16 @@ class TestBoardState:
         b = b.make_move("e5d6")
         assert b.fen().split()[0] == "rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR"
 
+    def test_inconsistent_ep_fen_matches_python_without_phantom_moves(self):
+        # White to move with an ep target on the black-side rank is accepted
+        # by python-chess but must not generate phantom en-passant captures.
+        fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - - e3 0 1"
+        py = chess.Board(fen)
+        rust = gambit_core.Board(fen)
+        assert rust.fen() == raw_fen(py)
+        assert set(rust.legal_moves()) == {m.uci() for m in py.legal_moves}
+        assert not {"d5e6", "f5e6"} & set(rust.legal_moves())
+
     def test_in_check(self):
         mate = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
         assert gambit_core.Board(mate).in_check() is True

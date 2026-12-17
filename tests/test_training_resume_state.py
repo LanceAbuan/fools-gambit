@@ -490,3 +490,17 @@ def test_restore_champion_reads_safe_state_metadata_with_numpy_rng(tmp_path):
     )
     preferred = module._load_state_metadata(state_path)
     assert preferred is not None and preferred["champion_tag"] == "ckpt-sidecar"
+
+
+def test_restore_champion_skips_oversized_legacy_pickle(tmp_path, monkeypatch):
+    script = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "restore_champion.py"
+    spec = importlib.util.spec_from_file_location("restore_champion_oversized", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    state_path = tmp_path / "state-000124.pt"
+    with zipfile.ZipFile(state_path, "w") as archive:
+        archive.writestr("state/data.pkl", b"x" * 1024)
+    monkeypatch.setattr(module, "_MAX_LEGACY_PICKLE_BYTES", 64)
+    assert module._load_state_metadata(state_path) is None

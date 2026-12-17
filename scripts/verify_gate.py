@@ -47,7 +47,8 @@ def main() -> int:
         "--search-backend",
         default="auto",
         choices=["auto", "python", "rust"],
-        help="auto selects python for v2 checkpoints (the Rust bridge rejects them)",
+        help="auto selects python when the evaluator needs move-stack history "
+             "(BatchNNEvaluator/v2); Rust only supports history-free evaluators",
     )
     args = parser.parse_args()
 
@@ -95,13 +96,22 @@ def main() -> int:
     except ValueError as exc:
         print(f"[gate-verify] unsupported checkpoint layout: {exc}", file=sys.stderr)
         return 2
+    candidate_eval = BatchNNEvaluator(candidate, device)
+    champion_eval = BatchNNEvaluator(champion, device)
+    # build_search reroutes history-dependent v1 evaluators (BatchNNEvaluator
+    # always requires the move stack) and rejects v2; select/report the
+    # backend that will actually run instead of claiming rust.
+    requires_history = max(cand_encoder, champ_encoder) >= 2 or any(
+        getattr(evaluator, "requires_move_stack", False)
+        for evaluator in (candidate_eval, champion_eval)
+    )
     backend = args.search_backend
     if backend == "auto":
-        backend = "python" if max(cand_encoder, champ_encoder) >= 2 else "rust"
-    if backend == "rust" and max(cand_encoder, champ_encoder) >= 2:
+        backend = "python" if requires_history else "rust"
+    if backend == "rust" and requires_history:
         print(
-            "[gate-verify] search_backend='rust' cannot search v2 (104-plane) "
-            "checkpoints; rerouting to python",
+            "[gate-verify] search_backend='rust' cannot search move-stack-"
+            "dependent evaluators (BatchNNEvaluator/v2); rerouting to python",
             flush=True,
         )
         backend = "python"
@@ -113,8 +123,8 @@ def main() -> int:
     )
 
     arena = Arena(
-        BatchNNEvaluator(candidate, device),
-        BatchNNEvaluator(champion, device),
+        candidate_eval,
+        champion_eval,
         ArenaConfig(
             games=args.games,
             num_simulations=args.sims,

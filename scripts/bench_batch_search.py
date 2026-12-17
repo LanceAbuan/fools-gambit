@@ -28,6 +28,49 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODEL_GLOB = "runs/scratch/night-v2-2026-12-09d/onnx/model-*.onnx"
 
 
+_DLL_DIRECTORY_HANDLES: list[object] = []
+_PRELOADED_LIBRARY_HANDLES: list[object] = []
+
+
+def _preload_posix_libs(lib: pathlib.Path) -> int:
+    """Preload torch's shared libs with RTLD_GLOBAL on POSIX.
+
+    LD_LIBRARY_PATH/DYLD_LIBRARY_PATH updates after process start do not change
+    the already-running loader; preloading gives ORT's dlopen the same libraries.
+    """
+    if os.name == "nt":
+        return 0
+    import ctypes
+
+    pending = sorted(lib.iterdir())
+    mode = getattr(ctypes, "RTLD_GLOBAL", 0)
+    loaded = 0
+    for _ in range(4):
+        remaining = []
+        progressed = False
+        for entry in pending:
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            name = entry.name.lower()
+            if ".so" not in name and not name.endswith(".dylib"):
+                continue
+            try:
+                handle = ctypes.CDLL(str(entry), mode=mode)
+            except OSError:
+                remaining.append(entry)
+                continue
+            _PRELOADED_LIBRARY_HANDLES.append(handle)
+            loaded += 1
+            progressed = True
+        pending = remaining
+        if not progressed or not pending:
+            break
+    return loaded
+
+
 def _register_cuda_dlls() -> str:
     """Make the CUDA 13 / cuDNN 9 runtime visible to ORT's CUDA EP.
 
@@ -41,8 +84,19 @@ def _register_cuda_dlls() -> str:
 
         lib = pathlib.Path(torch.__file__).parent / "lib"
         if lib.is_dir():
-            os.add_dll_directory(str(lib))
+            add_dll_directory = getattr(os, "add_dll_directory", None)
+            if add_dll_directory is not None:
+                try:
+                    _DLL_DIRECTORY_HANDLES.append(add_dll_directory(str(lib)))
+                except OSError:
+                    pass
             os.environ["PATH"] = f"{lib}{os.pathsep}" + os.environ.get("PATH", "")
+            if os.name != "nt":
+                for env_name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+                    os.environ[env_name] = (
+                        f"{lib}{os.pathsep}" + os.environ.get(env_name, "")
+                    )
+                _preload_posix_libs(lib)
             added.append(str(lib))
     except Exception:  # noqa: BLE001, S110 - torch is optional for this script
         pass

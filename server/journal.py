@@ -9,10 +9,11 @@ Two event kinds route onto dedicated WS frames (wire schemas documented in
 :mod:`server.telemetry`); everything else flows as a plain ``log`` frame:
 
     {"kind": "live", "game": 3, "ply": 17, "move": "e2e4",
-     "fen": "rnbq... w KQkq - 3", "run_id": "2026...", "ts": 1795245000.0}
+     "fen": "rnbq... w KQkq - 3", "run_id": "2026...", "source": "trainer",
+     "ts": 1795245000.0}
 
     {"kind": "game_end", "game": 3, "result": "1-0", "plies": 84,
-     "run_id": "2026...", "ts": 1795245010.0}
+     "run_id": "2026...", "source": "trainer", "ts": 1795245010.0}
 
 Parsing is defensive against writer-side drift: ``kind`` matches
 case-insensitively, common field-name aliases are accepted (``game_id`` for
@@ -82,6 +83,7 @@ _FEN_KEYS: tuple[str, ...] = ("fen", "position", "board")
 _RESULT_KEYS: tuple[str, ...] = ("result", "outcome")
 _PLIES_KEYS: tuple[str, ...] = ("plies", "ply_count", "num_plies", "moves")
 _RUN_KEYS: tuple[str, ...] = ("run_id", "run")
+_SOURCE_KEYS: tuple[str, ...] = ("source",)
 _TS_KEYS: tuple[str, ...] = ("ts", "timestamp", "time")
 
 # Shared tail state (event-loop use only). ``_cursor`` is the byte offset of
@@ -200,6 +202,7 @@ def classify_line(raw: str | bytes) -> tuple[str, dict[str, Any]] | None:
     game = _first(data, _GAME_KEYS)
     if kind in STREAM_KINDS and game is not None:
         ts = _as_float(_first(data, _TS_KEYS, 0.0))
+        source = _as_str(_first(data, _SOURCE_KEYS, "trainer"), "trainer") or "trainer"
         if kind == LIVE_FRAME:
             return (
                 LIVE_FRAME,
@@ -209,6 +212,7 @@ def classify_line(raw: str | bytes) -> tuple[str, dict[str, Any]] | None:
                     "move": _as_str(_first(data, _MOVE_KEYS, "")),
                     "fen": _as_str(_first(data, _FEN_KEYS, "")),
                     "run_id": _as_str(_first(data, _RUN_KEYS, "")),
+                    "source": source,
                     "ts": ts,
                 },
             )
@@ -219,6 +223,7 @@ def classify_line(raw: str | bytes) -> tuple[str, dict[str, Any]] | None:
                 "result": _as_str(_first(data, _RESULT_KEYS, "")),
                 "plies": _as_int(_first(data, _PLIES_KEYS, 0)),
                 "run_id": _as_str(_first(data, _RUN_KEYS, "")),
+                "source": source,
                 "ts": ts,
             },
         )

@@ -37,6 +37,18 @@ MODEL_PATH = ROOT / "models" / "gambitnet-v2.onnx"
 _DYLIB_NAMES = ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib")
 
 
+def _dylib_version_key(path: pathlib.Path) -> tuple[int, ...]:
+    """Numeric version suffix so .1.22.0 sorts above .1.3.0."""
+    name = path.name
+    for prefix in ("libonnxruntime.so.", "libonnxruntime.dylib."):
+        if name.startswith(prefix):
+            return tuple(
+                int(part) if part.isdigit() else 0
+                for part in name[len(prefix):].split(".")
+            )
+    return ()
+
+
 def _find_dylib_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
     if not directory.is_dir():
         return None
@@ -44,10 +56,15 @@ def _find_dylib_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
         hit = directory / name
         if hit.is_file():
             return hit
-    for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*"):
-        for hit in sorted(directory.glob(pattern)):
-            if hit.is_file():
-                return hit
+    versioned = [
+        hit
+        for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*")
+        for hit in directory.glob(pattern)
+        if hit.is_file()
+    ]
+    versioned.sort(key=_dylib_version_key, reverse=True)
+    if versioned:
+        return versioned[0]
     return None
 
 
@@ -262,16 +279,20 @@ def main() -> int:
     print()
     print(f"{'backend':>18} | {'games':>5} | {'elapsed_s':>9} | {'plies':>6} | {'plies/hr':>10} | {'games/hr':>9}")
     print("-" * 74)
-    has_python_row = any(name == "python" for name, _, _ in rows)
-    base = None
+    python_row = next((row for row in rows if row[0] == "python"), None)
+    python_plies_hr = (
+        python_row[2] / python_row[1] * 3600.0
+        if python_row is not None and python_row[1] > 0
+        else None
+    )
     for name, elapsed, plies in rows:
         gph = args.games / elapsed * 3600.0 if elapsed > 0 else float("nan")
         plies_hr = plies / elapsed * 3600.0 if elapsed > 0 else float("nan")
-        if base is None:
-            base = plies_hr
         delta = (
-            f" ({plies_hr / base:.2f}x python plies/hr)"
-            if has_python_row and name != "python"
+            f" ({plies_hr / python_plies_hr:.2f}x python plies/hr)"
+            if python_plies_hr is not None
+            and python_plies_hr > 0
+            and name != "python"
             else ""
         )
         print(f"{name:>18} | {args.games:>5} | {elapsed:>9.1f} | {plies:>6} | {plies_hr:>10.0f} | {gph:>9.0f}{delta}")
