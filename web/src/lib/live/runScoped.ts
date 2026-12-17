@@ -2,7 +2,7 @@ import type { GameEndPayload, LivePayload } from './schemas';
 
 export interface LiveSlot {
   key: string;
-  runId: string;
+  runId: string | null;
   source: string;
   game: number;
   ply: number;
@@ -17,6 +17,14 @@ export interface LiveSlot {
 export interface LiveRunState {
   runId: string | null;
   slots: Record<string, LiveSlot>;
+  /**
+   * Server event timestamp (ms) of the newest accepted live/game_end event.
+   * Used only to order run switches; never for freshness (slot.updatedAt /
+   * endedAt stay on the client receipt clock for staleness checks).
+   */
+  latestEventAt: number | null;
+  /** Run IDs superseded by a newer accepted run; they must never switch back. */
+  supersededRunIds: string[];
 }
 
 export const LIVE_STALE_MS = 120_000;
@@ -48,22 +56,27 @@ function normalizeSource(source: string | null | undefined): string {
 
 const TIMESTAMP_RUN_ID = /^\d{8}-\d{6}$/;
 
+function isRunSuperseded(state: LiveRunState, runId: string): boolean {
+  return state.supersededRunIds.includes(runId);
+}
+
 function isIncomingRunNewer(
   currentRunId: string,
   incomingRunId: string,
   state: LiveRunState,
-  eventTimeValue: number,
+  eventTsMs: number | null,
 ): boolean {
+  // Explicit timestamp run ids order lexically even if event timestamps are
+  // missing or coarse. Other ids (e.g. `night-v2-2026-12-09d`) are ordered by
+  // the server's event timestamp, never by client receipt time.
   if (TIMESTAMP_RUN_ID.test(currentRunId) && TIMESTAMP_RUN_ID.test(incomingRunId)) {
     return incomingRunId > currentRunId;
   }
-  const eventTime = timestampMs(eventTimeValue);
-  let latest = 0;
-  for (const slot of Object.values(state.slots)) {
-    const updatedAt = slotUpdatedAtMs(slot);
-    if (updatedAt !== null && updatedAt > latest) latest = updatedAt;
-  }
-  return eventTime !== null && eventTime > latest;
+  if (eventTsMs === null) return false;
+  if (state.latestEventAt === null) return true;
+  // Equal timestamps are accepted: a finish emitted in the same millisecond as
+  // the current run's latest frame must not be dropped by a strict > check.
+  return eventTsMs >= state.latestEventAt;
 }
 
 export function isFreshActiveSlot(slot: LiveSlot, now = Date.now()): boolean {
@@ -77,7 +90,12 @@ export type LiveRunEvent =
   | { type: 'game_end'; payload: GameEndPayload; receivedAt?: number }
   | { type: 'reset' };
 
-export const initialLiveRunState: LiveRunState = { runId: null, slots: {} };
+export const initialLiveRunState: LiveRunState = {
+  runId: null,
+  slots: {},
+  latestEventAt: null,
+  supersededRunIds: [],
+};
 
 export function liveSlotKey(runId: string, game: number, source = 'trainer'): string {
   return `${runId}:${source}:${game}`;
@@ -115,9 +133,22 @@ function pruneSlots(slots: Record<string, LiveSlot>): Record<string, LiveSlot> {
   return bounded;
 }
 
+function nextLatestEventAt(
+  state: LiveRunState,
+  eventTsMs: number | null,
+  switchedRun: boolean,
+): number | null {
+  if (eventTsMs === null) return switchedRun ? null : state.latestEventAt;
+  if (switchedRun || state.latestEventAt === null) return eventTsMs;
+  return Math.max(state.latestEventAt, eventTsMs);
+}
+
 /**
  * Run-scoped live-game reduction.
  * - A frame from a new run replaces the whole slot map (old run is stale).
+ * - Run switches are ordered by server event timestamps (or explicit timestamp
+ *   run ids), never by client receipt time; superseded run ids can never become
+ *   current again.
  * - Within a run, the newest ply wins; stale/replayed frames are ignored.
  * - A `game_end` from an older run is dropped; a newer run's `game_end` can
  *   establish/switch the run before that run's first live frame arrives.
@@ -126,26 +157,45 @@ function pruneSlots(slots: Record<string, LiveSlot>): Record<string, LiveSlot> {
  *   slot-key prefix) and attach to the current run when one exists.
  */
 export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRunState {
-  if (event.type === 'reset') return { runId: null, slots: {} };
+  if (event.type === 'reset') {
+    return { runId: null, slots: {}, latestEventAt: null, supersededRunIds: [] };
+  }
 
   const payloadRunId = normalizeRunId(event.payload.run_id);
   const payloadSource = normalizeSource(event.payload.source);
   const currentRunId = normalizeRunId(state.runId);
   const runId = payloadRunId ?? currentRunId ?? '';
+  const eventTsMs = timestampMs(event.payload.ts);
+
+  // A run that has already been superseded can never become current again,
+  // even if a late frame carries a later-looking timestamp after truncation.
+  if (payloadRunId !== null && isRunSuperseded(state, payloadRunId)) {
+    return state;
+  }
+
   const key = liveSlotKey(runId, event.payload.game, payloadSource);
 
   if (event.type === 'live') {
     const payload = event.payload;
-    const base =
-      (currentRunId ?? '') === runId ? state : { runId: payloadRunId, slots: {} };
-    const existing = base.slots[key];
+    if (payloadRunId !== null && currentRunId !== null && payloadRunId !== currentRunId) {
+      if (!isIncomingRunNewer(currentRunId, payloadRunId, state, eventTsMs)) {
+        return state;
+      }
+    }
+    const switchingRun = (currentRunId ?? '') !== runId;
+    const baseSlots = switchingRun ? {} : state.slots;
+    const supersededRunIds =
+      switchingRun && currentRunId !== null && payloadRunId !== null
+        ? [...state.supersededRunIds, currentRunId]
+        : state.supersededRunIds;
+    const existing = baseSlots[key];
     if (existing && existing.ply > payload.ply) return state;
     if (existing && existing.endedAt !== null) {
       return state; // a late live frame must not resurrect an ended slot
     }
     const slot: LiveSlot = {
       key,
-      runId,
+      runId: runId || null,
       source: payloadSource,
       game: payload.game,
       ply: payload.ply,
@@ -158,7 +208,9 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     };
     return {
       runId: runId || null,
-      slots: pruneSlots({ ...base.slots, [key]: slot }),
+      slots: pruneSlots({ ...baseSlots, [key]: slot }),
+      latestEventAt: nextLatestEventAt(state, eventTsMs, switchingRun),
+      supersededRunIds,
     };
   }
 
@@ -170,23 +222,19 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     switchingRun &&
     currentRunId !== null &&
     payloadRunId !== null &&
-    !isIncomingRunNewer(
-      currentRunId,
-      payloadRunId,
-      state,
-      event.receivedAt ?? payload.ts,
-    )
+    !isIncomingRunNewer(currentRunId, payloadRunId, state, eventTsMs)
   ) {
     return state;
   }
-  const base =
-    switchingRun || (currentRunId ?? '') !== runId
-      ? { runId: payloadRunId, slots: {} }
-      : state;
-  const existing = base.slots[key];
+  const baseSlots = switchingRun || (currentRunId ?? '') !== runId ? {} : state.slots;
+  const supersededRunIds =
+    switchingRun && currentRunId !== null && payloadRunId !== null
+      ? [...state.supersededRunIds, currentRunId]
+      : state.supersededRunIds;
+  const existing = baseSlots[key];
   const slot: LiveSlot = {
     key,
-    runId,
+    runId: runId || null,
     source: payloadSource,
     game: payload.game,
     ply: existing?.ply ?? payload.plies,
@@ -199,7 +247,9 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
   };
   return {
     runId: runId || null,
-    slots: pruneSlots({ ...base.slots, [key]: slot }),
+    slots: pruneSlots({ ...baseSlots, [key]: slot }),
+    latestEventAt: nextLatestEventAt(state, eventTsMs, switchingRun),
+    supersededRunIds,
   };
 }
 

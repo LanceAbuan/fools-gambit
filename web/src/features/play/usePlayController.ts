@@ -26,7 +26,10 @@ export function usePlayController() {
   const viewOrientation = flipped ? oppositeColor(playerOrientation) : playerOrientation;
   const isSubmitting = mode === 'live' ? live.status === 'submitting' : false;
   const isLoading = mode === 'live' && live.status === 'loading';
-  const isBusy = isSubmitting || isLoading || (mode === 'demo' && demo.thinking);
+  // A live error may carry a stale board (failed mutation awaiting resync), so
+  // treat it as non-interactive until the store restores `playing`.
+  const isLiveError = mode === 'live' && live.status === 'error';
+  const isBusy = isSubmitting || isLoading || isLiveError || (mode === 'demo' && demo.thinking);
   const {
     move: liveMove,
     undo: liveUndo,
@@ -63,7 +66,7 @@ export function usePlayController() {
   const board = useBoardInteraction({
     game,
     playerOrientation,
-    interactive: !isBusy && (mode === 'demo' || live.status !== 'loading'),
+    interactive: !isBusy && (mode === 'demo' || live.status === 'playing'),
     submitMove,
   });
 

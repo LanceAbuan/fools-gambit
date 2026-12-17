@@ -57,6 +57,9 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
     setTokenInput(target?.token ?? '');
     setPgn('');
     setError(null);
+    // Reset status on close/target change so reopening never flashes the
+    // previous ready/error view before the new load starts.
+    setStatus('loading');
   }, [target]);
 
   const effectiveToken = target

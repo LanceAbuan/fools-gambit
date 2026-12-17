@@ -163,6 +163,153 @@ describe('http client timeouts', () => {
   });
 });
 
+describe('http error body and fallback timeout handling', () => {
+  it('maps a TimeoutError while reading a non-2xx body to client TimeoutError', async () => {
+    const fetchImpl = async () =>
+      ({
+        ok: false,
+        status: 503,
+        statusText: 'Service Unavailable',
+        json: async () => {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        },
+        text: async () => '',
+      }) as unknown as Response;
+    const client = createHttpClient({
+      baseUrl: 'http://api.test',
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    await expect(client.request('/x', z.object({ ok: z.boolean() }))).rejects.toBeInstanceOf(
+      TimeoutError,
+    );
+  });
+
+  it('maps caller abort while reading a non-2xx body to the abort reason', async () => {
+    const caller = new AbortController();
+    const reason = new Error('cancelled while reading error body');
+    const fetchImpl = async (_url: RequestInfo | URL, init?: RequestInit) =>
+      ({
+        ok: false,
+        status: 500,
+        statusText: 'Internal Server Error',
+        json: () => {
+          const signal = init?.signal;
+          if (signal?.aborted) {
+            return Promise.reject(new DOMException('aborted', 'AbortError'));
+          }
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+        },
+        text: async () => '',
+      }) as unknown as Response;
+    const client = createHttpClient({
+      baseUrl: 'http://api.test',
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    const pending = client.request('/x', z.object({ ok: z.boolean() }), {
+      signal: caller.signal,
+    });
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  });
+
+  it('falls back to an AbortController timeout when AbortSignal.timeout is unavailable', async () => {
+    const signalClass = AbortSignal as unknown as { timeout?: unknown };
+    const originalTimeout = signalClass.timeout;
+    signalClass.timeout = undefined;
+    vi.useFakeTimers();
+    try {
+      let captured: AbortSignal | null | undefined;
+      const fetchImpl = (_url: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          captured = init?.signal;
+          const signal = init?.signal;
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      const client = createHttpClient({
+        baseUrl: 'http://api.test',
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+      const pending = client.request('/x', z.object({ ok: z.boolean() }), { timeoutMs: 500 });
+      const rejection = expect(pending).rejects.toBeInstanceOf(TimeoutError);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(captured?.aborted).toBe(true);
+      await rejection;
+    } finally {
+      signalClass.timeout = originalTimeout;
+      vi.useRealTimers();
+    }
+  });
+
+  it('maps a timeout abort during a non-2xx error body read to TimeoutError', async () => {
+    const signalClass = AbortSignal as unknown as { timeout?: unknown };
+    const originalTimeout = signalClass.timeout;
+    signalClass.timeout = undefined;
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = async (_url: RequestInfo | URL, init?: RequestInit) =>
+        ({
+          ok: false,
+          status: 504,
+          statusText: 'Gateway Timeout',
+          json: () => {
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              return Promise.reject(new DOMException('aborted', 'AbortError'));
+            }
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener(
+                'abort',
+                () => reject(new DOMException('aborted', 'AbortError')),
+                { once: true },
+              );
+            });
+          },
+          text: async () => '',
+        }) as unknown as Response;
+      const client = createHttpClient({
+        baseUrl: 'http://api.test',
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+      const pending = client.request('/x', z.object({ ok: z.boolean() }), { timeoutMs: 100 });
+      const rejection = expect(pending).rejects.toBeInstanceOf(TimeoutError);
+      await vi.advanceTimersByTimeAsync(150);
+      await rejection;
+    } finally {
+      signalClass.timeout = originalTimeout;
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the fallback timeout timer after the request settles', async () => {
+    const signalClass = AbortSignal as unknown as { timeout?: unknown };
+    const originalTimeout = signalClass.timeout;
+    signalClass.timeout = undefined;
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = async () => jsonResponse({ ok: true });
+      const client = createHttpClient({
+        baseUrl: 'http://api.test',
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+      await client.request('/x', z.object({ ok: z.boolean() }), { timeoutMs: 5_000 });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      signalClass.timeout = originalTimeout;
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('play action timeout budget', () => {
   it('exceeds the server action budget', () => {
     expect(PLAY_ACTION_TIMEOUT_MS).toBeGreaterThanOrEqual(35_000);

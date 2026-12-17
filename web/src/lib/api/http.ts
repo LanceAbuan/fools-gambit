@@ -97,7 +97,11 @@ function safeStringify(value: unknown): string {
   }
 }
 
-async function toApiError(response: Response): Promise<ApiError> {
+async function toApiError(
+  response: Response,
+  timeoutSignal: AbortSignal | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ApiError> {
   let detail: unknown;
   let message = response.statusText || `HTTP ${response.status}`;
   try {
@@ -107,10 +111,37 @@ async function toApiError(response: Response): Promise<ApiError> {
       if (typeof detail === 'string') message = detail;
       else if (detail !== undefined) message = safeStringify(detail);
     }
-  } catch {
+  } catch (error) {
+    if (timeoutSignal?.aborted || isNamedError(error, 'TimeoutError')) throw new TimeoutError();
+    if (signal?.aborted) throw signal.reason ?? error;
+    if (isNamedError(error, 'AbortError')) throw error;
     // Non-JSON error body: keep the status text.
   }
   return new ApiError(response.status, message, detail);
+}
+
+interface TimeoutSignal {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+}
+
+function createTimeoutSignal(timeoutMs: number): TimeoutSignal {
+  if (timeoutMs <= 0) return { signal: undefined, cleanup: () => {} };
+  if (typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      );
+    }
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
 }
 
 function validationIssues(error: z.ZodError): ValidationIssue[] {
@@ -142,11 +173,16 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
     if (token && !headers.has('X-Play-Token')) headers.set('X-Play-Token', token);
 
     const effectiveTimeout = timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    const timeoutSignal =
-      effectiveTimeout > 0 && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(effectiveTimeout)
-        : undefined;
-    const { signal: combinedSignal, cleanup } = combineSignals(signal, timeoutSignal);
+    const timeout = createTimeoutSignal(effectiveTimeout);
+    const timeoutSignal = timeout.signal;
+    const { signal: combinedSignal, cleanup: cleanupCombined } = combineSignals(
+      signal,
+      timeoutSignal,
+    );
+    const cleanup = () => {
+      cleanupCombined();
+      timeout.cleanup();
+    };
 
     let response: Response;
     try {
@@ -168,7 +204,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
 
     if (!response.ok) {
       try {
-        throw await toApiError(response);
+        throw await toApiError(response, timeoutSignal, combinedSignal);
       } finally {
         cleanup();
       }

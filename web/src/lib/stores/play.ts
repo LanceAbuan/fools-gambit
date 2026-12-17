@@ -218,10 +218,10 @@ export function createPlayStore(client: ApiClient = api) {
         }
         set({
           game,
+          // A successful authoritative resync clears a stale mutation-error
+          // status so the board becomes playable from fresh server state.
           status:
-            current.status === 'loading' ||
-            current.status === 'submitting' ||
-            current.status === 'error'
+            current.status === 'loading' || current.status === 'submitting'
               ? current.status
               : 'playing',
         });
@@ -235,7 +235,7 @@ export function createPlayStore(client: ApiClient = api) {
     move: async (input) => {
       const state = get();
       const { gameId } = state;
-      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
+      if (!gameId || state.status !== 'playing') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -253,13 +253,17 @@ export function createPlayStore(client: ApiClient = api) {
           errorSeq: state.errorSeq + 1,
         }));
         stateRevision += 1;
+        // Mutation responses are authoritative; after a missed WS frame,
+        // timeout, or 409 the local board may be stale. Resync from the server
+        // and restore playing on success; otherwise error keeps it locked.
+        await get().syncGame(gameId);
         return false;
       }
     },
     undo: async () => {
       const state = get();
       const { gameId } = state;
-      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
+      if (!gameId || state.status !== 'playing') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -277,13 +281,17 @@ export function createPlayStore(client: ApiClient = api) {
           errorSeq: state.errorSeq + 1,
         }));
         stateRevision += 1;
+        // Mutation responses are authoritative; after a missed WS frame,
+        // timeout, or 409 the local board may be stale. Resync from the server
+        // and restore playing on success; otherwise error keeps it locked.
+        await get().syncGame(gameId);
         return false;
       }
     },
     resign: async () => {
       const state = get();
       const { gameId } = state;
-      if (!gameId || state.status === 'loading' || state.status === 'submitting') return false;
+      if (!gameId || state.status !== 'playing') return false;
       const gen = generation;
       const op = ++operationSeq;
       set({ status: 'submitting', error: null });
@@ -301,6 +309,10 @@ export function createPlayStore(client: ApiClient = api) {
           errorSeq: state.errorSeq + 1,
         }));
         stateRevision += 1;
+        // Mutation responses are authoritative; after a missed WS frame,
+        // timeout, or 409 the local board may be stale. Resync from the server
+        // and restore playing on success; otherwise error keeps it locked.
+        await get().syncGame(gameId);
         return false;
       }
     },
