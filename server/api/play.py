@@ -200,9 +200,10 @@ async def rotate_token(
             persisted = session.persistence_snapshot()
         await _persist_or_discard(session, persisted)
         _set_play_cookie(response, session, request)
-        # Existing WS subscriptions authenticated with the old capability must
-        # not keep receiving private state.
-        await hub.revoke_topic(f"game:{gid}")
+    # Existing WS subscriptions authenticated with the old capability must
+    # not keep receiving private state. Revocation tears down transports with
+    # bounded cancellation, so it runs outside the session mutation lock.
+    await hub.revoke_topic(f"game:{gid}")
     return {"game_id": session.id, "play_token": token}
 
 

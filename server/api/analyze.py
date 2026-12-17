@@ -63,6 +63,9 @@ MAX_DEPTH = 22
 DEFAULT_MULTIPV = 3
 MIN_MULTIPV = 1
 MAX_MULTIPV = 5
+# Input bounds validated on the event loop before any FEN parsing/admission.
+MAX_FEN_LENGTH = 128
+MAX_ANALYZE_ENGINES = 2
 
 FOOL_LABEL = "The Fool (trained)"
 STOCKFISH_LABEL = "Stockfish"
@@ -209,10 +212,15 @@ class _StockfishUnavailableError(RuntimeError):
 class AnalyzeIn(BaseModel):
     """One analysis request. Out-of-range visits/depth are clamped, not rejected."""
 
-    fen: str = Field(min_length=1, description="Position to analyze, as a FEN string.")
+    fen: str = Field(
+        min_length=1,
+        max_length=MAX_FEN_LENGTH,
+        description="Position to analyze, as a FEN string.",
+    )
     engines: list[EngineName] = Field(
         default_factory=lambda: list(DEFAULT_ENGINES),
         min_length=1,
+        max_length=MAX_ANALYZE_ENGINES,
         description="Which engines to run (default: both). Duplicates are ignored.",
     )
     visits: int = Field(
@@ -406,11 +414,15 @@ def _elapsed_ms(started: float) -> int:
 
 
 def _parse_fen(fen: str) -> chess.Board:
-    """Parse a FEN into a board; 422 with a readable detail when invalid."""
+    """Parse a FEN into a board; 422 with a generic detail when invalid.
+
+    Never echo the submitted FEN (or parser exception text that may include
+    it) back in the error response.
+    """
     try:
         return chess.Board(fen)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=f"invalid fen: {exc}") from None
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=422, detail="invalid fen: malformed FEN") from None
 
 
 def _terminal_kind(board: chess.Board) -> TerminalKind | None:

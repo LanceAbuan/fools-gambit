@@ -95,6 +95,26 @@ def release_search_slot() -> None:
     _NN_SLOTS.release()
 
 
+class _StoppableEvaluator:
+    """Evaluator wrapper that aborts a long search once shutdown starts."""
+
+    def __init__(self, evaluator: Any, stop_event: threading.Event) -> None:
+        self._evaluator = evaluator
+        self._stop_event = stop_event
+        # Attributes the search backend may consult during construction.
+        self.encoder_version = getattr(evaluator, "encoder_version", None)
+        self.requires_move_stack = getattr(evaluator, "requires_move_stack", False)
+
+    def evaluate(self, boards: Any) -> Any:
+        """Delegate to the wrapped evaluator unless shutdown was requested."""
+        if self._stop_event.is_set():
+            raise RuntimeError("nn search aborted for shutdown")
+        return self._evaluator.evaluate(boards)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._evaluator, name)
+
+
 @dataclass(frozen=True)
 class Champion:
     """A loaded champion: model + evaluator + provenance (immutable snapshot)."""
@@ -277,10 +297,17 @@ class ModelServer:
             self._refs.move_to_end(ref.model_id)
             self._prune_caches_locked()
 
-    def resolve_model(self, *, verify: bool = False) -> ModelRef | None:
-        """Manifest-first current model reference (legacy fallback)."""
+    def resolve_model(
+        self, *, verify: bool = False, gen: int | None = None
+    ) -> ModelRef | None:
+        """Manifest-first current model reference (legacy fallback).
 
-        gen = self._snapshot_generation()
+        ``gen`` pins the cache-registration generation to an outer caller's
+        snapshot so a shutdown landing between the outer snapshot and this
+        resolution cannot re-populate ``_refs`` after shutdown.
+        """
+
+        expected_gen = self._snapshot_generation() if gen is None else gen
         ref = registry_resolve_model(
             config.ARTIFACTS_DIR,
             config.RUNS_DIR,
@@ -289,10 +316,12 @@ class ModelServer:
             verify=verify,
         )
         if ref is not None:
-            self._register_ref(ref, gen)
+            self._register_ref(ref, expected_gen)
         return ref
 
-    def resolve_model_by_id(self, model_id: str, *, verify: bool = False) -> ModelRef | None:
+    def resolve_model_by_id(
+        self, model_id: str, *, verify: bool = False, gen: int | None = None
+    ) -> ModelRef | None:
         """Resolve a pinned model id, independent of the current channel."""
 
         if not verify:
@@ -301,7 +330,7 @@ class ModelServer:
                 if cached is not None:
                     self._refs.move_to_end(model_id)
                     return cached
-        gen = self._snapshot_generation()
+        expected_gen = self._snapshot_generation() if gen is None else gen
         ref = registry_resolve_model_by_id(
             model_id,
             config.ARTIFACTS_DIR,
@@ -310,7 +339,7 @@ class ModelServer:
             verify=verify,
         )
         if ref is not None:
-            self._register_ref(ref, gen)
+            self._register_ref(ref, expected_gen)
         return ref
 
     def resolve_model_ref(self, *, verify: bool = False) -> ModelRef | None:
@@ -577,7 +606,7 @@ class ModelServer:
         self._prune_caches_locked()
         return champion
 
-    def _refresh_current_locked(self, channel_ref: ModelRef) -> Champion:
+    def _refresh_current_locked(self, channel_ref: ModelRef | None) -> Champion:
         """Refresh the stale-current signature after current() re-resolved it."""
         champion = self._current_champion
         assert champion is not None
@@ -585,6 +614,21 @@ class ModelServer:
         self._champion_signature = self._build_serving_signature(champion, channel_ref)
         self._prune_caches_locked()
         return champion
+
+    def _keep_previous_current_locked(
+        self, channel_ref: ModelRef | None
+    ) -> Champion | None:
+        """Keep the previous current champion serving with a fresh signature.
+
+        Caller holds ``_mutex``. Keep-previous branches (channel removal or a
+        failed load) must refresh the serving signature against the *current*
+        channel state (including ``None``) or ``cached_champion_token`` stays
+        permanently stale - forcing pre-admission cache misses and avoidable
+        queue-full reports on /api/analyze.
+        """
+        if self._current_champion is None:
+            return self._champion
+        return self._refresh_current_locked(channel_ref)
 
     def _prune_caches_locked(self) -> None:
         now = time.monotonic()
@@ -666,12 +710,14 @@ class ModelServer:
             with self._mutex:
                 self._prune_caches_locked()
                 gen = self._generation
-            ref = self.resolve_model()
+            ref = self.resolve_model(gen=gen)
             if ref is None:
                 with self._mutex:
                     if gen != self._generation:
                         return None
-                    return self._current_champion  # channel removed: keep memory
+                    if self._current_champion is None:
+                        return None  # channel removed: nothing to keep
+                    return self._refresh_current_locked(None)
             legacy = self._legacy_models()
             legacy_top_id = legacy[0].model_id if legacy else None
             ref_fp = self._ref_fingerprint(ref)
@@ -698,11 +744,7 @@ class ModelServer:
                         self._fallback_ids.pop(ref.model_id, None)
                 if not refresh_fallback:
                     if self._failed_cache_matches_locked(ref, ref_fp, legacy_top_id):
-                        return (
-                            self._current_champion
-                            if self._current_champion is not None
-                            else self._champion
-                        )
+                        return self._keep_previous_current_locked(ref)
                     if self._current_champion is not None and self._current_id == ref.model_id:
                         return self._refresh_current_locked(ref)
                     cached = self._champions.get(ref.model_id)
@@ -728,11 +770,7 @@ class ModelServer:
                         return None
                     self._fallback_ids.pop(ref.model_id, None)
                     if self._failed_cache_matches_locked(ref, ref_fp, legacy_top_id):
-                        return (
-                            self._current_champion
-                            if self._current_champion is not None
-                            else self._champion
-                        )
+                        return self._keep_previous_current_locked(ref)
                     if self._current_champion is not None and self._current_id == ref.model_id:
                         return self._refresh_current_locked(ref)
                     cached = self._champions.get(ref.model_id)
@@ -751,11 +789,7 @@ class ModelServer:
                 if gen != self._generation:
                     return None
                 if champion is None:
-                    return (
-                        self._current_champion
-                        if self._current_champion is not None
-                        else self._champion
-                    )
+                    return self._keep_previous_current_locked(ref)
                 return self._remember_current_locked(champion, ref)
 
     def for_model(self, model_id: str) -> Champion | None:
@@ -776,7 +810,7 @@ class ModelServer:
                     self._refs.move_to_end(model_id)
                 fallback_entry = self._fallback_ids.get(model_id)
             if ref is None:
-                ref = self.resolve_model_by_id(model_id)
+                ref = self.resolve_model_by_id(model_id, gen=gen)
                 with self._mutex:
                     if gen != self._generation:
                         return None
@@ -784,7 +818,6 @@ class ModelServer:
             ref_fp = self._ref_fingerprint(ref) if ref is not None else None
             legacy: list[ModelRef] | None = None
             if fallback_entry is not None:
-                legacy = self._legacy_models()
                 with self._mutex:
                     if gen != self._generation:
                         return None
@@ -796,31 +829,41 @@ class ModelServer:
                         fallback_entry = None
                 if fallback_entry is not None:
                     fallback_id = fallback_entry.fallback_id
-                    if legacy and legacy[0].model_id != fallback_id:
-                        if ref is not None and ref.source == "manifest":
-                            refreshed = self._legacy_fallback(
-                                ref, gen=gen, legacy=legacy, ref_fp=ref_fp
+                    # Pinned lookups must not refresh to a newer legacy publish:
+                    # serve the cached fallback champion, or re-resolve that
+                    # exact pinned id (legacy pins locate their checkpoint
+                    # across runs independently of the current pointer). If it
+                    # is gone, fail explicitly instead of switching models.
+                    with self._mutex:
+                        if gen != self._generation:
+                            return None
+                        fallback = self._champions.get(fallback_id)
+                        if fallback is not None:
+                            self._champions.move_to_end(fallback_id)
+                            return self._remember_served_locked(fallback)
+                    fallback_ref = self.resolve_model_by_id(fallback_id, gen=gen)
+                    if fallback_ref is not None:
+                        try:
+                            fallback_champion = _load_ref(fallback_ref)
+                        except Exception:
+                            log.exception(
+                                "pinned fallback model %s failed to load", fallback_id
                             )
-                            if refreshed is not None:
-                                with self._mutex:
-                                    if gen != self._generation:
-                                        return None
-                                    return self._remember_served_locked(refreshed)
-                        with self._mutex:
-                            if gen != self._generation:
-                                return None
-                            self._fallback_ids.pop(model_id, None)
-                    else:
-                        with self._mutex:
-                            if gen != self._generation:
-                                return None
-                            fallback = self._champions.get(fallback_id)
-                            if fallback is not None:
-                                self._champions.move_to_end(fallback_id)
-                                return self._remember_served_locked(fallback)
-                            self._fallback_ids.pop(model_id, None)
+                        else:
+                            with self._mutex:
+                                if gen != self._generation:
+                                    return None
+                                self._cache_champion_locked(
+                                    fallback_ref.model_id, fallback_champion
+                                )
+                                return self._remember_served_locked(fallback_champion)
+                    with self._mutex:
+                        if gen != self._generation:
+                            return None
+                        self._fallback_ids.pop(model_id, None)
+                    return None
             if ref is None:
-                ref = self.resolve_model_by_id(model_id)
+                ref = self.resolve_model_by_id(model_id, gen=gen)
                 if ref is not None:
                     with self._mutex:
                         if gen != self._generation:
@@ -881,15 +924,17 @@ class ModelServer:
                     return self._remember_served_locked(champion)
 
     def champion_for_session(self, session: Session) -> Champion:
-        """The model this session must use, honoring its pin when present."""
+        """The model this session must use, honoring its pin when present.
+
+        A pinned model that cannot be resolved is an explicit model failure,
+        never a silent switch to the current channel's champion.
+        """
 
         model_id = getattr(session, "model_id", None)
         if model_id:
             champion = self.for_model(model_id)
             if champion is None:
-                log.warning("pinned model %s unavailable; using current champion", model_id)
-                champion = self.current()
-            if champion is None:
+                log.error("pinned model %s unavailable", model_id)
                 raise RuntimeError(f"pinned model unavailable: {model_id}")
             return champion
         champion = self.current()
@@ -929,6 +974,8 @@ class ModelServer:
             return None
         fallback = legacy[0]
         with self._mutex:
+            if gen is not None and gen != self._generation:
+                return None
             self._refs[fallback.model_id] = fallback
             self._refs.move_to_end(fallback.model_id)
             champion = self._champions.get(fallback.model_id)
@@ -1011,18 +1058,26 @@ class ModelServer:
     # -- inference ----------------------------------------------------------
 
     def best_move(
-        self, session: Session, *, slot_timeout: float = NN_MOVE_SLOT_TIMEOUT_S
+        self,
+        session: Session,
+        *,
+        slot_timeout: float = NN_MOVE_SLOT_TIMEOUT_S,
+        stop_event: threading.Event | None = None,
     ) -> chess.Move | None:
         """Blocking NN reply for the session's side to move. Runs on a worker thread.
 
         Raises :class:`SearchCapacityError` when no shared NN search slot is
         available (retryable, never a silent Fool substitution) and
         ``RuntimeError`` when no champion can be loaded (the engine caller
-        degrades that model failure to the Fool).
+        degrades that model failure to the Fool). ``stop_event`` aborts a long
+        search at the next evaluation when the opponent executor is draining
+        for shutdown.
         """
 
         board = session.board
-        if board.is_game_over():
+        if board.is_game_over(claim_draw=True):
+            return None
+        if stop_event is not None and stop_event.is_set():
             return None
         champion = self.champion_for_session(session)
         from training.selfplay import MCTSSearch, SearchConfig
@@ -1031,11 +1086,24 @@ class ModelServer:
             raise SearchCapacityError("nn search capacity reached; try again shortly")
         try:
             sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
+            evaluator = (
+                _StoppableEvaluator(champion.evaluator, stop_event)
+                if stop_event is not None
+                else champion.evaluator
+            )
             search = MCTSSearch(
-                champion.evaluator,
+                evaluator,
                 SearchConfig(num_simulations=sims, root_noise=False),
             )
-            return search.search(board).chosen_move
+            try:
+                result = search.search(board)
+            except Exception:
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                raise
+            if stop_event is not None and stop_event.is_set():
+                return None
+            return result.chosen_move
         finally:
             release_search_slot()
 
@@ -1123,10 +1191,12 @@ def for_model(model_id: str) -> Champion | None:
     return _singleton.for_model(model_id)
 
 
-def best_move(session: Session) -> chess.Move | None:
+def best_move(
+    session: Session, *, stop_event: threading.Event | None = None
+) -> chess.Move | None:
     """Singleton: blocking NN reply (see :meth:`ModelServer.best_move`)."""
 
-    return _singleton.best_move(session)
+    return _singleton.best_move(session, stop_event=stop_event)
 
 
 async def warmup_async() -> None:

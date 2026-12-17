@@ -5,12 +5,18 @@ import asyncio
 import logging
 import shutil
 from collections.abc import AsyncIterator, Awaitable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
+from typing import cast
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import backfill, config, db, engine, model_server, reaper, stockfish, telemetry
 from .api import analyze, games, play, train
@@ -21,6 +27,75 @@ from .ws import router as ws_router
 
 log = logging.getLogger(__name__)
 
+# Upper bound on any HTTP request body: every legitimate API body is small
+# JSON (< 1 KB). Oversized payloads are rejected before FastAPI parses JSON or
+# pydantic validates fields on the event loop.
+MAX_REQUEST_BODY_BYTES = 16 * 1024
+
+
+class RequestBodyLimitMiddleware:
+    """ASGI middleware rejecting HTTP bodies above ``MAX_REQUEST_BODY_BYTES`` (413)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = Headers(scope=scope).get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_REQUEST_BODY_BYTES:
+                    await self._reject(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        disconnect: Message | None = None
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnect = cast(Message, message)
+                break
+            body = message.get("body", b"")
+            total += len(body)
+            if total > MAX_REQUEST_BODY_BYTES:
+                await self._reject(scope, receive, send)
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        buffered = b"".join(chunks)
+        delivered = False
+
+        async def replay() -> Message:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                if disconnect is not None and not buffered:
+                    return disconnect
+                return cast(
+                    Message,
+                    {
+                        "type": "http.request",
+                        "body": buffered,
+                        "more_body": disconnect is not None,
+                    },
+                )
+            if disconnect is not None:
+                return disconnect
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({"detail": "request body too large"}, status_code=413)
+        await response(scope, receive, send)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -28,14 +103,66 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     background feeds + periodic ledger backfill + TTL reaper; clean up on
     shutdown."""
 
+    cancelled: asyncio.CancelledError | None = None
+
     async def _safe_stop(name: str, awaitable: Awaitable[object]) -> None:
+        nonlocal cancelled
         try:
             await awaitable
-        except Exception:
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            log.warning("shutdown: %s cancelled", name)
+        except BaseException:
             log.warning("shutdown: %s failed", name, exc_info=True)
+
+    async def _shutdown_all() -> None:
+        nonlocal cancelled
+        if warmup is not None:
+            warmup.cancel()
+            try:
+                await warmup
+            except asyncio.CancelledError as exc:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    cancelled = cancelled or exc
+                    log.warning("shutdown: champion warmup drain cancelled")
+                # else: warmup's own expected cancellation
+            except BaseException:
+                log.warning("shutdown: champion warmup drain failed", exc_info=True)
+        await _safe_stop("backfill.stop", backfill.stop())
+        await _safe_stop("telemetry.stop", telemetry.stop())
+        await _safe_stop("reaper.stop", reaper.stop())
+        await _safe_stop("hub.close", hub.close())
+        stopped = 0
+        try:
+            stopped = await engine.shutdown_engines()
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            log.warning("shutdown: engine.shutdown_engines cancelled")
+        except BaseException:
+            log.warning("shutdown: engine.shutdown_engines failed", exc_info=True)
+        if stopped:
+            log.info("stopped %d stockfish process(es) on shutdown", stopped)
+        try:
+            if await engine.shutdown_opponent_executor():
+                log.info("drained opponent search executor on shutdown")
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            log.warning("shutdown: opponent executor drain cancelled")
+        except BaseException:
+            log.warning("shutdown: opponent executor drain failed", exc_info=True)
+        try:
+            if await analyze.shutdown():
+                log.info("stopped analysis stockfish on shutdown")
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            log.warning("shutdown: analyze.shutdown cancelled")
+        except BaseException:
+            log.warning("shutdown: analyze.shutdown failed", exc_info=True)
 
     warmup: asyncio.Task[None] | None = None
     try:
+        engine.startup()
         analyze.startup()
         await asyncio.to_thread(db.migrate)
         try:
@@ -62,30 +189,22 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         warmup = asyncio.create_task(model_server.warmup_async(), name="champion-warmup")
         yield
     finally:
-        if warmup is not None:
-            warmup.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await warmup
-        await _safe_stop("backfill.stop", backfill.stop())
-        await _safe_stop("telemetry.stop", telemetry.stop())
-        await _safe_stop("reaper.stop", reaper.stop())
-        await _safe_stop("hub.close", hub.close())
-        stopped = 0
         try:
-            stopped = await engine.shutdown_engines()
-        except Exception:
-            log.warning("shutdown: engine.shutdown_engines failed", exc_info=True)
-        if stopped:
-            log.info("stopped %d stockfish process(es) on shutdown", stopped)
-        try:
-            if await analyze.shutdown():
-                log.info("stopped analysis stockfish on shutdown")
-        except Exception:
-            log.warning("shutdown: analyze.shutdown failed", exc_info=True)
-        try:
-            model_server.shutdown()
-        except Exception:
-            log.warning("shutdown: model_server.shutdown failed", exc_info=True)
+            try:
+                await _shutdown_all()
+            finally:
+                # model_server.shutdown runs even if a cleanup step was
+                # cancelled/raised; the pending cancellation is re-raised only
+                # after every step had its chance to run.
+                try:
+                    model_server.shutdown()
+                except BaseException:
+                    log.warning(
+                        "shutdown: model_server.shutdown failed", exc_info=True
+                    )
+        finally:
+            if cancelled is not None:
+                raise cancelled
 
 
 def _spa_bundle_ready() -> bool:
@@ -117,8 +236,11 @@ def _spa_bundle_ready() -> bool:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="The Fool's Gambit", version="2.0.0", lifespan=lifespan)
-    # Rate limit sits inside CORS so 429s carry CORS headers for the dev origin.
+    # Rate limit and body limit sit inside CORS so 429/413 carry CORS headers
+    # for the dev origin. The body limit rejects oversized payloads before
+    # FastAPI parses JSON on the event loop.
     app.add_middleware(TokenBucketRateLimit)
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=ALLOWED_ORIGINS,
@@ -126,6 +248,20 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        """Omit echoed input from /api/analyze validation errors (size safety)."""
+        if request.url.path != "/api/analyze":
+            return await request_validation_exception_handler(request, exc)
+        errors = [
+            {key: value for key, value in error.items() if key != "input"}
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
     app.include_router(play.router, prefix="/api")
     app.include_router(games.router, prefix="/api")
     app.include_router(train.router, prefix="/api")

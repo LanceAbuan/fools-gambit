@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,12 @@ DEFAULT_ELO = 800.0
 MODEL_ARTIFACT_KIND = "model"
 DEFAULT_CHANNEL = "champion"
 _LEGACY_PREFIX = "legacy:"
+_MAX_MODEL_ID_LENGTH = 128
+_MAX_LEGACY_ID_LENGTH = 512
+# Manifest ids are opaque content hashes (64 hex chars), but accept any safe
+# single path segment from legacy/manual layouts. No separators, no traversal.
+_SAFE_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_LEGACY_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 
 
 @dataclass(frozen=True)
@@ -130,25 +137,67 @@ def _channel_paths(root: Path, channel: str) -> Iterator[Path]:
                 yield path
 
 
+def _valid_model_id(model_id: object) -> bool:
+    """Whether a manifest model id is a safe single path segment."""
+    return (
+        isinstance(model_id, str)
+        and 0 < len(model_id) <= _MAX_MODEL_ID_LENGTH
+        and ".." not in model_id
+        and model_id not in (".", "..")
+        and _SAFE_MODEL_ID.fullmatch(model_id) is not None
+    )
+
+
 def _channel_model_id(path: Path) -> str | None:
+    """Read + validate one channel pointer's model id; None when unusable.
+
+    Non-UTF-8 files, malformed JSON, deeply nested JSON (RecursionError), and
+    unsafe/traversal ids all degrade to None so one corrupt pointer never
+    crashes resolution.
+    """
     try:
         text = path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, ValueError, RecursionError):
         return None
     if not text:
         return None
     try:
         payload = json.loads(text)
-    except ValueError:
-        return text
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("model_id", "artifact_id", "id"):
-            value = payload.get(key)
-            if isinstance(value, str) and value:
-                return value
-    return None
+    except (ValueError, RecursionError):
+        candidate = text
+    else:
+        if isinstance(payload, str):
+            candidate = payload
+        elif isinstance(payload, dict):
+            candidate = None
+            for key in ("model_id", "artifact_id", "id"):
+                value = payload.get(key)
+                if isinstance(value, str) and value:
+                    candidate = value
+                    break
+            if candidate is None:
+                return None
+        else:
+            return None
+    candidate = candidate.strip()
+    return candidate if _valid_model_id(candidate) else None
+
+
+def _parse_legacy_model_id(model_id: str) -> tuple[str, str, str] | None:
+    """Split a ``legacy:<regime>:<tag>:<digest>`` id, validating each part."""
+    if not model_id.startswith(_LEGACY_PREFIX) or len(model_id) > _MAX_LEGACY_ID_LENGTH:
+        return None
+    parts = model_id[len(_LEGACY_PREFIX):].rsplit(":", 2)
+    if len(parts) != 3:
+        return None
+    regime, tag, digest = parts
+    if not regime or not tag or _LEGACY_DIGEST.fullmatch(digest) is None:
+        return None
+    if regime in (".", "..") or ".." in regime:
+        return None
+    if any(ch in part for part in (regime, tag) for ch in ("/", "\\", "\x00")):
+        return None
+    return regime, tag, digest
 
 
 def _safe_elo(raw: object) -> float:
@@ -171,7 +220,7 @@ def _load_manifest(bundle_dir: Path) -> ArtifactManifest | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return ArtifactManifest.from_dict(data)
-    except (OSError, ValueError, TypeError, OverflowError):
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None
 
 
@@ -258,10 +307,17 @@ def resolve_manifest_model(
     return None
 
 
+def _legacy_model_id(regime: str, tag: str, mtime_ns: int, size: int) -> str:
+    """Stable legacy model id derived from pointer regime/tag + checkpoint stat."""
+    identity = f"{regime}\0{tag}\0{mtime_ns}\0{size}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return f"{_LEGACY_PREFIX}{regime}:{tag}:{digest}"
+
+
 def _legacy_ref_from_pointer(pointer: Path, *, repo_root: Path) -> ModelRef | None:
     try:
         data = json.loads(pointer.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -289,10 +345,10 @@ def _legacy_ref_from_pointer(pointer: Path, *, repo_root: Path) -> ModelRef | No
     if isinstance(generation, bool) or not isinstance(generation, int):
         generation = None
     regime = pointer.parent.name
-    identity = f"{regime}\0{tag}\0{checkpoint_stat.st_mtime_ns}\0{checkpoint_stat.st_size}"
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     return ModelRef(
-        model_id=f"{_LEGACY_PREFIX}{regime}:{tag}:{digest}",
+        model_id=_legacy_model_id(
+            regime, tag, checkpoint_stat.st_mtime_ns, checkpoint_stat.st_size
+        ),
         source="legacy",
         checkpoint_path=checkpoint,
         tag=tag,
@@ -309,6 +365,51 @@ def legacy_model_from_pointer(pointer: str | Path, *, repo_root: str | Path) -> 
     """Adapt one legacy ``champion.json`` pointer into a ModelRef."""
 
     return _legacy_ref_from_pointer(Path(pointer), repo_root=Path(repo_root))
+
+
+def _locate_legacy_checkpoint(runs_dir: Path, model_id: str) -> ModelRef | None:
+    """Locate a pinned legacy checkpoint under ``runs/<regime>`` by its id.
+
+    A legacy id embeds the checkpoint content stat (mtime_ns/size) and the
+    regime/tag, so a pin survives its ``champion.json`` pointer moving on to a
+    newer checkpoint as long as the old checkpoint file still exists under the
+    regime tree. Scanning is only paid on a pin-resolution miss.
+    """
+    parsed = _parse_legacy_model_id(model_id)
+    if parsed is None:
+        return None
+    regime, tag, digest = parsed
+    try:
+        runs_root = runs_dir.resolve()
+        regime_root = (runs_dir / regime).resolve()
+    except (OSError, ValueError):
+        return None
+    if regime_root == runs_root or not regime_root.is_relative_to(runs_root):
+        return None
+    if not regime_root.is_dir():
+        return None
+    try:
+        candidates = sorted(regime_root.rglob("*.pt"))
+    except OSError:
+        return None
+    for checkpoint in candidates:
+        try:
+            stat = checkpoint.stat()
+        except OSError:
+            continue
+        if _legacy_model_id(regime, tag, stat.st_mtime_ns, stat.st_size) != model_id:
+            continue
+        return ModelRef(
+            model_id=model_id,
+            source="legacy",
+            checkpoint_path=checkpoint,
+            tag=tag,
+            elo=DEFAULT_ELO,
+            regime=regime,
+            pointer_path=None,
+            mtime=stat.st_mtime,
+        )
+    return None
 
 
 def resolve_legacy_models(runs_dir: str | Path, *, repo_root: str | Path) -> list[ModelRef]:
@@ -453,7 +554,7 @@ def resolve_onnx_export(
 
     try:
         pointer = read_onnx_pointer(models_dir)
-    except OSError as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         log.warning("onnx pointer unreadable in %s: %s", models_dir, exc)
         return None
     if pointer is None:
@@ -463,11 +564,20 @@ def resolve_onnx_export(
     except (OSError, ValueError):
         log.warning("onnx pointer path escapes models dir: %s", pointer.path)
         return None
+    try:
+        exported_at = float(pointer.exported_at)
+    except (TypeError, ValueError, OverflowError):
+        exported_at = 0.0
+    if not math.isfinite(exported_at):
+        log.warning(
+            "onnx pointer %s has non-finite exported_at; defaulting to 0", pointer.path
+        )
+        exported_at = 0.0
     ref = OnnxExportRef(
         weight_version=pointer.weight_version,
         path=pointer.path,
         sha256=pointer.sha256,
-        exported_at=pointer.exported_at,
+        exported_at=exported_at,
     )
     if verify:
         try:
@@ -496,9 +606,13 @@ def resolve_model_by_id(
     if not isinstance(model_id, str) or not model_id:
         return None
     if model_id.startswith(_LEGACY_PREFIX):
+        if _parse_legacy_model_id(model_id) is None:
+            return None
         for ref in resolve_legacy_models(runs_dir, repo_root=repo_root):
             if ref.model_id == model_id:
                 return ref
+        return _locate_legacy_checkpoint(Path(runs_dir), model_id)
+    if not _valid_model_id(model_id):
         return None
     root = Path(artifacts_dir)
     for bundle_dir in _bundle_dirs(root, model_id):
