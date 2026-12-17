@@ -21,7 +21,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $PSBoundParameters.ContainsKey('RunId') -and $env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
 $Root = Split-Path -Parent $PSScriptRoot
 $Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
-$Dest = $Destination
+# Namespace the destination by run id so retention pruning/pointers/manifests
+# from different runs can never delete or reference each other's artifacts.
+$Dest = Join-Path $Destination $RunId
 $Log = Join-Path $Root 'data\backup.log'
 $LogDir = Split-Path -Parent $Log
 if (-not (Test-Path $LogDir)) {
@@ -344,9 +346,29 @@ try {
         }
     }
 
-    # Bound backup retention only after the new manifest is live.
-    $oldStates = Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
-        Sort-Object Name | Select-Object -SkipLast 4
+    # Bound backup retention only after the new manifest is live. Sort by
+    # parsed step/game numbers (not lexicographic names, which reorder once a
+    # fixed-width counter widens), and always keep every artifact referenced
+    # by the just-published manifest.
+    $keepStateNames = @{}
+    $keepCheckpointNames = @{}
+    foreach ($entry in $manifest.files) {
+        $entryName = [string]$entry.name
+        if ($entryName -like 'state-*.pt') {
+            $keepStateNames[$entryName] = $true
+        }
+        elseif ($entryName -like 'ckpt-*.pt') {
+            $keepCheckpointNames[$entryName] = $true
+        }
+    }
+    $stateEntries = @(Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue | ForEach-Object {
+        $step = [int64]-1
+        if ($_.BaseName -match '^state-(\d+)$') { $step = [int64]$Matches[1] }
+        [pscustomobject]@{ File = $_; Step = $step; Name = $_.Name }
+    })
+    $oldStates = @($stateEntries | Sort-Object Step, Name | Select-Object -SkipLast 4 |
+        Where-Object { -not $keepStateNames.ContainsKey($_.Name) } |
+        ForEach-Object { $_.File })
     foreach ($old in $oldStates) {
         if ($DryRun) {
             Write-Log ("DRYRUN prune {0}" -f $old.FullName)
@@ -356,9 +378,19 @@ try {
             Write-Log ("pruned old backup state {0}" -f $old.Name)
         }
     }
-    $backupCheckpoints = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue)
-    $keepCheckpointNames = @{}
-    foreach ($keep in ($backupCheckpoints | Sort-Object Name | Select-Object -Last 12)) {
+    $checkpointEntries = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue | ForEach-Object {
+        $step = [int64]-1
+        $games = [int64]-1
+        if ($_.BaseName -match '^ckpt-(\d+)-(\d+)') {
+            $step = [int64]$Matches[1]
+            $games = [int64]$Matches[2]
+        }
+        elseif ($_.BaseName -match '^ckpt-(\d+)') {
+            $step = [int64]$Matches[1]
+        }
+        [pscustomobject]@{ File = $_; Step = $step; Games = $games; Name = $_.Name }
+    })
+    foreach ($keep in ($checkpointEntries | Sort-Object Step, Games, Name | Select-Object -Last 12)) {
         $keepCheckpointNames[$keep.Name] = $true
     }
     foreach ($protectedName in $protectedCheckpointNames) {
@@ -367,14 +399,14 @@ try {
     foreach ($protectedName in $destinationProtectedNames) {
         $keepCheckpointNames[$protectedName] = $true
     }
-    $oldCheckpoints = $backupCheckpoints | Where-Object { -not $keepCheckpointNames.ContainsKey($_.Name) }
+    $oldCheckpoints = $checkpointEntries | Where-Object { -not $keepCheckpointNames.ContainsKey($_.Name) }
     foreach ($old in $oldCheckpoints) {
         if ($DryRun) {
-            Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.FullName)
+            Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.File.FullName)
         }
         else {
-            Remove-Item $old.FullName -Force -ErrorAction Stop
-            Write-Log ("pruned old backup checkpoint {0}" -f $old.Name)
+            Remove-Item $old.File.FullName -Force -ErrorAction Stop
+            Write-Log ("pruned old backup checkpoint {0}" -f $old.File.Name)
         }
     }
     $bytes = 0

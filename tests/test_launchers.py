@@ -213,6 +213,11 @@ def test_backup_round5_atomic_replace_and_staged_publication() -> None:
     )
     # Destination pointer snapshots keep their referenced checkpoints protected.
     assert "$destinationProtectedNames" in text
+    # Backup destination is run-namespaced; prune sorts numerically and keeps
+    # every artifact referenced by the current manifest.
+    assert "$Dest = Join-Path $Destination $RunId" in text
+    assert "$keepStateNames" in text
+    assert "Sort-Object Step, Games, Name" in text
 
 
 def test_rust_worker_salt_and_ort_flat_dylib_lookup() -> None:
