@@ -53,6 +53,34 @@ test('mobile layout keeps navigation usable and avoids horizontal overflow', asy
   expect(overflow).toBeLessThanOrEqual(1);
 });
 
+test('mobile menu closes on Escape and same-route links with focus preserved', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockBackend(page);
+  await page.goto('/');
+  const toggle = page.locator('.app-nav-toggle');
+  const nav = page.getByRole('navigation', { name: 'Primary' });
+  const home = nav.getByRole('link', { name: 'Home', exact: true });
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(nav).toBeVisible();
+  await home.focus();
+  await page.keyboard.press('Escape');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(nav).toBeHidden();
+  await expect(toggle).toBeFocused();
+
+  await toggle.click();
+  await expect(nav).toBeVisible();
+  await home.click();
+  await expect(page).toHaveURL('/');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(nav).toBeHidden();
+  await expect(toggle).toBeFocused();
+});
+
 test('keyboard users can focus the skip link and active navigation is announced', async ({
   page,
 }) => {

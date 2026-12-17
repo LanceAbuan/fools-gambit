@@ -164,12 +164,36 @@ test('archive replays public champion games', async ({ page }) => {
   await expect(page.getByRole('dialog')).toBeVisible();
   await expect(page.getByText('0-1').first()).toBeVisible();
   await expect(page.getByText('0 / 1')).toBeVisible();
+  const board = page.locator('.board--readonly');
+  await expect(board).toHaveAttribute(
+    'aria-label',
+    /Chess position, white to move\. Pieces:/,
+  );
   await page.getByRole('button', { name: 'Next move' }).click();
   await expect(page.getByText('1 / 1')).toBeVisible();
   await expect(page.locator('.archive-replay__move', { hasText: 'e4' })).toHaveAttribute(
     'aria-current',
     'step',
   );
+  await expect(board).toHaveAttribute(
+    'aria-label',
+    /Chess position, black to move, last move e2e4\. Pieces:/,
+  );
+  await expect(board.locator('.board-square[data-last-move="true"]')).toHaveCount(2);
+  await expect(page.locator('.archive-replay [role="status"]')).toContainText(
+    'Ply 1 of 1: e4. black to move.',
+  );
+
+  // Keyboard navigation: Home/End/arrows work; Ctrl+ArrowRight is ignored.
+  await page.getByRole('button', { name: 'Next move' }).focus();
+  await page.keyboard.press('Home');
+  await expect(page.getByText('0 / 1')).toBeVisible();
+  await page.keyboard.press('Control+ArrowRight');
+  await expect(page.getByText('0 / 1')).toBeVisible();
+  await page.keyboard.press('End');
+  await expect(page.getByText('1 / 1')).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.getByText('0 / 1')).toBeVisible();
 });
 
 test('archive lists real rows and retries PGN with a capability', async ({ page }) => {

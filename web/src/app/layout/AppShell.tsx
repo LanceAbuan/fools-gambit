@@ -1,6 +1,6 @@
 import { Menu, X } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { StatusPill, ThemeToggle, type StatusTone } from '../../components/ui';
 import { useSessionStore } from '../../lib/stores/session';
@@ -47,7 +47,12 @@ export function AppShell() {
   const status = SOCKET_STATUS[socketState];
   const [menuOpen, setMenuOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
   const previousPath = useRef(location.pathname);
+  const closeMenu = useCallback((restoreFocus = false) => {
+    setMenuOpen(false);
+    if (restoreFocus) toggleRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     setMenuOpen(false);
@@ -61,11 +66,11 @@ export function AppShell() {
   useEffect(() => {
     if (!menuOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false);
+      if (event.key === 'Escape') closeMenu(true);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen]);
+  }, [menuOpen, closeMenu]);
 
   return (
     <div className="app-shell">
@@ -78,7 +83,7 @@ export function AppShell() {
             to="/"
             className="app-brand"
             aria-label="The Fool's Gambit home"
-            onClick={() => setMenuOpen(false)}
+            onClick={() => closeMenu(true)}
           >
             <span className="app-brand__mark" aria-hidden="true">
               ♞
@@ -86,6 +91,7 @@ export function AppShell() {
             <span className="app-brand__name">The Fool&apos;s Gambit</span>
           </NavLink>
           <button
+            ref={toggleRef}
             type="button"
             className="app-nav-toggle"
             aria-expanded={menuOpen}
@@ -108,7 +114,7 @@ export function AppShell() {
                 className={({ isActive }) =>
                   `app-nav__link${isActive ? ' app-nav__link--active' : ''}`
                 }
-                onClick={() => setMenuOpen(false)}
+                onClick={() => closeMenu(true)}
               >
                 {item.label}
               </NavLink>

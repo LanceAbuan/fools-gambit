@@ -49,10 +49,13 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
 
   useEffect(() => {
     if (error) onError(error);
-  }, [error, onError]);
+  }, [error, errorSeq, onError]);
 
   useEffect(() => {
     if (!enabled || !sessionGameId || game?.game_id === sessionGameId) return;
+    // newGame()/loadGame() set status=loading while their authoritative fetch
+    // is in flight; avoid issuing a duplicate request for the same identity.
+    if (playStore.getState().status === 'loading') return;
     void loadGame(sessionGameId);
   }, [enabled, sessionGameId, game, loadGame]);
 
