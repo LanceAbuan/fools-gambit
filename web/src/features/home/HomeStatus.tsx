@@ -71,7 +71,13 @@ export function HomeStatus(telemetry: HomeTelemetry) {
   const health = HEALTH_STATUS[telemetry.healthState];
   const connection = SOCKET_STATUS[telemetry.socketState];
   const training = trainingStatus(telemetry);
-  const runId = telemetry.metrics?.run_id ?? telemetry.runId;
+  const metricRunId = telemetry.metrics?.run_id;
+  const runId =
+    metricRunId && metricRunId.trim().length > 0
+      ? metricRunId
+      : telemetry.runId && telemetry.runId.trim().length > 0
+        ? telemetry.runId
+        : null;
   const checks = telemetry.health?.checks;
 
   return (

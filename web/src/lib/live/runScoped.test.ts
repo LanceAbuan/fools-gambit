@@ -44,12 +44,38 @@ describe('run-scoped live reduction', () => {
   });
 
   it('ignores game_end from an older run', () => {
-    const first = live('run-a', 3, 4, 'fen-a');
+    const first = live('20260102-000000', 3, 4, 'fen-a');
     const ended = liveRunReducer(first, {
       type: 'game_end',
-      payload: { run_id: 'run-old', game: 3, result: '1-0', plies: 40, ts: 41 },
+      payload: { run_id: '20260101-000000', game: 3, result: '1-0', plies: 40, ts: 41 },
     });
     expect(ended).toBe(first);
+  });
+
+  it('allows game_end from a newer run to establish that run before its first live frame', () => {
+    const first = live('20260102-000000', 3, 4, 'fen-a');
+    const ended = liveRunReducer(first, {
+      type: 'game_end',
+      payload: { run_id: '20260103-000000', game: 5, result: '1-0', plies: 12, ts: 41 },
+    });
+    expect(ended.runId).toBe('20260103-000000');
+    expect(Object.keys(ended.slots)).toEqual(['20260103-000000:5']);
+    expect(ended.slots['20260103-000000:5']?.result).toBe('1-0');
+
+    const nextLive = liveRunReducer(ended, {
+      type: 'live',
+      payload: {
+        run_id: '20260103-000000',
+        game: 6,
+        ply: 1,
+        fen: 'fen-new',
+        move: 'e2e4',
+        ts: 42,
+      },
+    });
+    expect(nextLive.runId).toBe('20260103-000000');
+    expect(nextLive.slots['20260103-000000:5']?.result).toBe('1-0');
+    expect(nextLive.slots['20260103-000000:6']?.fen).toBe('fen-new');
   });
 
   it('records game_end for the current run and marks the slot inactive', () => {
@@ -106,7 +132,16 @@ describe('run-scoped live reduction', () => {
       type: 'game_end',
       payload: { run_id: '', game: 1, result: '1/2-1/2', plies: 10, ts: 5 },
     });
+    expect(current.runId).toBeNull();
     expect(current.slots[':1']?.result).toBe('1/2-1/2');
+
+    const legacyLive = liveRunReducer(current, {
+      type: 'live',
+      payload: { run_id: '', game: 2, ply: 1, fen: 'fen-legacy', move: 'e2e4', ts: 6 },
+    });
+    expect(legacyLive.runId).toBeNull();
+    expect(legacyLive.slots[':1']?.result).toBe('1/2-1/2');
+    expect(legacyLive.slots[':2']?.fen).toBe('fen-legacy');
 
     const first = live('run-a', 2, 1, 'fen');
     const ended = liveRunReducer(first, {
@@ -115,6 +150,37 @@ describe('run-scoped live reduction', () => {
     });
     expect(ended.runId).toBe('run-a');
     expect(ended.slots['run-a:2']?.result).toBe('0-1');
+  });
+
+  it('keeps legacy live frames and subsequent real-run finishes when switching from a legacy run', () => {
+    const legacyLive = liveRunReducer(initialLiveRunState, {
+      type: 'live',
+      payload: { run_id: '', game: 1, ply: 1, fen: 'fen', move: 'e2e4', ts: 2 },
+    });
+    expect(legacyLive.runId).toBeNull();
+    expect(legacyLive.slots[':1']?.fen).toBe('fen');
+
+    const ended = liveRunReducer(legacyLive, {
+      type: 'game_end',
+      payload: { run_id: '20260101-000000', game: 2, result: '0-1', plies: 3, ts: 9 },
+    });
+    expect(ended.runId).toBe('20260101-000000');
+    expect(ended.slots['20260101-000000:2']?.result).toBe('0-1');
+
+    const next = liveRunReducer(ended, {
+      type: 'live',
+      payload: {
+        run_id: '20260101-000000',
+        game: 3,
+        ply: 1,
+        fen: 'fen-next',
+        move: 'd2d4',
+        ts: 10,
+      },
+    });
+    expect(next.runId).toBe('20260101-000000');
+    expect(next.slots['20260101-000000:2']?.result).toBe('0-1');
+    expect(next.slots['20260101-000000:3']?.fen).toBe('fen-next');
   });
 
   it('bounds retained active and finished slots', () => {

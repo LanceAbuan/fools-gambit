@@ -106,8 +106,8 @@ export function MetricsOverview({
         <Stat label="Win rate" value={formatPercent(value(snapshot?.win_rate))} hint="latest reported rate" />
         <Stat label="Loss" value={formatMetric(value(snapshot?.loss), 3)} hint="lower is better" />
         <Stat label="Self-play games" value={formatMetric(value(snapshot?.games_played))} />
-        <Stat label="Arena games" value={formatMetric(snapshot?.arena_games)} />
-        <Stat label="Best streak" value={formatMetric(snapshot?.best_streak)} />
+        <Stat label="Arena games" value={formatMetric(value(snapshot?.arena_games))} />
+        <Stat label="Best streak" value={formatMetric(value(snapshot?.best_streak))} />
       </div>
     </section>
   );

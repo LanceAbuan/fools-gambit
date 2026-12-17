@@ -1,4 +1,9 @@
-import { createHttpClient, type HttpClientOptions, type RequestOptions } from './http';
+import {
+  PLAY_ACTION_TIMEOUT_MS,
+  createHttpClient,
+  type HttpClientOptions,
+  type RequestOptions,
+} from './http';
 import {
   archiveResponseSchema,
   checkpointsSchema,
@@ -91,6 +96,7 @@ export function createApiClient(options: HttpClientOptions = {}): ApiClient {
         method: 'POST',
         body: JSON.stringify(input),
         token,
+        timeoutMs: requestOptions?.timeoutMs ?? PLAY_ACTION_TIMEOUT_MS,
       }),
     getGameState: (gameId, token, requestOptions) =>
       http.request(gamePath(gameId), gameStateSchema, { ...requestOptions, token }),
@@ -100,18 +106,21 @@ export function createApiClient(options: HttpClientOptions = {}): ApiClient {
         method: 'POST',
         body: JSON.stringify(input),
         token,
+        timeoutMs: requestOptions?.timeoutMs ?? PLAY_ACTION_TIMEOUT_MS,
       }),
     undo: (gameId, token, requestOptions) =>
       http.request(`${gamePath(gameId)}/undo`, gameStateSchema, {
         ...requestOptions,
         method: 'POST',
         token,
+        timeoutMs: requestOptions?.timeoutMs ?? PLAY_ACTION_TIMEOUT_MS,
       }),
     resign: (gameId, token, requestOptions) =>
       http.request(`${gamePath(gameId)}/resign`, gameStateSchema, {
         ...requestOptions,
         method: 'POST',
         token,
+        timeoutMs: requestOptions?.timeoutMs ?? PLAY_ACTION_TIMEOUT_MS,
       }),
     getGames: async (query = {}, requestOptions) => {
       const params = new URLSearchParams();

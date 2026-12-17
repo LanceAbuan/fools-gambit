@@ -24,13 +24,24 @@ export function isMetricsUnavailable(snapshot: MetricsSnapshot | null): boolean 
   return !snapshot || snapshot.available === false;
 }
 
+export interface CheckpointEloChart {
+  points: LineChartPoint[];
+  source: string;
+  regime: string | null;
+}
+
 export function checkpointElo(
   snapshot: MetricsSnapshot | null,
   regime?: string | null,
-): { points: LineChartPoint[]; source: string } {
-  if (!snapshot) return { points: [], source: 'No metrics snapshot' };
-  if (regime && snapshot.elo_by_regime && regime in snapshot.elo_by_regime) {
-    const entries = Object.entries(snapshot.elo_by_regime[regime] ?? {})
+): CheckpointEloChart {
+  if (!snapshot) return { points: [], source: 'No metrics snapshot', regime: null };
+  const selectedRegime = regime && regime.trim().length > 0 ? regime : null;
+  if (
+    selectedRegime &&
+    snapshot.elo_by_regime &&
+    Object.prototype.hasOwnProperty.call(snapshot.elo_by_regime, selectedRegime)
+  ) {
+    const entries = Object.entries(snapshot.elo_by_regime[selectedRegime] ?? {})
       .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
       .sort(([a], [b]) => checkpointOrdinal(a) - checkpointOrdinal(b))
       .map(([tag, value]) => ({
@@ -39,7 +50,9 @@ export function checkpointElo(
         detail: tag,
         highlight: tag === snapshot.champion,
       }));
-    return { points: entries, source: `arena ledger replay · ${regime}` };
+    if (entries.length > 0) {
+      return { points: entries, source: 'arena ledger replay', regime: selectedRegime };
+    }
   }
   const direct = Object.entries(snapshot.checkpoints ?? {})
     .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
@@ -50,7 +63,7 @@ export function checkpointElo(
       detail: tag,
       highlight: tag === snapshot.champion,
     }));
-  if (direct.length > 0) return { points: direct, source: 'metrics.checkpoints' };
+  if (direct.length > 0) return { points: direct, source: 'metrics.checkpoints', regime: null };
 
   const regimes = snapshot.elo_by_regime ?? {};
   const tags = new Map<string, number>();
@@ -69,6 +82,7 @@ export function checkpointElo(
         highlight: tag === snapshot.champion,
       })),
     source: 'arena ledger replay (elo_by_regime)',
+    regime: null,
   };
 }
 
@@ -87,11 +101,17 @@ export function regimeNames(snapshot: MetricsSnapshot | null): string[] {
 export function regimeBars(snapshot: MetricsSnapshot | null): { label: string; value: number }[] {
   if (!snapshot) return [];
   const direct = Object.entries(snapshot.regime_elo ?? {})
-    .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]));
+    .filter(
+      (entry): entry is [string, number] =>
+        entry[0].trim().length > 0 &&
+        typeof entry[1] === 'number' &&
+        Number.isFinite(entry[1]),
+    );
   if (direct.length > 0) return direct.map(([label, value]) => ({ label, value }));
 
   const bars: { label: string; value: number }[] = [];
   for (const [regime, entries] of Object.entries(snapshot.elo_by_regime ?? {})) {
+    if (regime.trim().length === 0) continue;
     const values = Object.values(entries).filter(
       (value): value is number => typeof value === 'number' && Number.isFinite(value),
     );

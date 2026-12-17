@@ -67,15 +67,28 @@ export function createPlayStore(client: ApiClient = api) {
   // that spent its automatic error retry.
   let loadTargetId: string | null = null;
   let autoRetriedGameId: string | null = null;
+  // In-flight create/load tracking is independent of `status`: a WS error can
+  // arrive while the POST/GET is pending, so guards must still block
+  // duplicate requests and automatic retries without consuming the retry.
+  let pendingCreates = 0;
+  let pendingLoads = 0;
 
   return createBoundStore<PlayState>((set, get) => ({
     ...initial,
     newGame: async (input) => {
       const current = get();
-      if (current.status === 'loading' || current.status === 'submitting') return null;
+      if (
+        current.status === 'loading' ||
+        current.status === 'submitting' ||
+        pendingCreates > 0 ||
+        pendingLoads > 0
+      ) {
+        return null;
+      }
       const gen = ++generation;
       ++operationSeq;
       loadTargetId = null;
+      pendingCreates += 1;
       set({ status: 'loading', error: null });
       try {
         const created = await client.newGame(input);
@@ -110,12 +123,15 @@ export function createPlayStore(client: ApiClient = api) {
         }));
         stateRevision += 1;
         return null;
+      } finally {
+        pendingCreates -= 1;
       }
     },
     loadGame: async (gameId) => {
       const gen = ++generation;
       ++operationSeq;
       loadTargetId = gameId;
+      pendingLoads += 1;
       set({ status: 'loading', error: null });
       const rev = stateRevision;
       try {
@@ -164,9 +180,12 @@ export function createPlayStore(client: ApiClient = api) {
         }));
         stateRevision += 1;
         return null;
+      } finally {
+        pendingLoads -= 1;
       }
     },
     autoRetryLoad: async (gameId) => {
+      if (pendingCreates > 0 || pendingLoads > 0) return null;
       const state = get();
       if (state.status !== 'error') return null;
       if (state.gameId !== null && state.gameId !== gameId) return null;
@@ -343,11 +362,19 @@ export function createPlayStore(client: ApiClient = api) {
     reportError: (message) => {
       // A WS error carries no game state, so it must not invalidate an
       // in-flight authoritative GET via stateRevision; errorSeq drives UI
-      // surfacing/dismissal instead.
+      // surfacing/dismissal instead. It also must not flip an in-flight
+      // create/load to error, which would re-enable Start/Retry and trigger a
+      // duplicate request while the authoritative one is still pending.
       set((state) => ({
         error: message,
         errorSeq: message ? state.errorSeq + 1 : state.errorSeq,
-        status: message && state.status === 'loading' ? 'error' : state.status,
+        status:
+          message &&
+          state.status === 'loading' &&
+          pendingCreates === 0 &&
+          pendingLoads === 0
+            ? 'error'
+            : state.status,
       }));
     },
     dismissError: () => {
