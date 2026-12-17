@@ -80,7 +80,7 @@ def load_eval_set_manifest(path: pathlib.Path | str) -> dict[str, Any] | None:
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"eval set manifest invalid JSON for {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 - loader error contract is ValueError
             f"eval set manifest for {path} must be a JSON object, got {type(data).__name__}"
         )
     return data
