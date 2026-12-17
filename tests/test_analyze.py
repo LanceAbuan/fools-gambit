@@ -569,6 +569,58 @@ def test_stockfish_analyze_sync_bounds_lock_wait(monkeypatch: pytest.MonkeyPatch
         analyze._SF_LOCK.release()
 
 
+def test_collect_lines_late_watchdog_abort_cannot_kill_completed_engine(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    analyze.reset_for_tests()
+    closed: list[object] = []
+    callbacks: list[object] = []
+    monkeypatch.setattr(analyze, "_close_hard", lambda engine: closed.append(engine))
+
+    class CapturingTimer:
+        def __init__(self, interval, function):
+            self.function = function
+            self.daemon = False
+            callbacks.append(function)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr(analyze.threading, "Timer", CapturingTimer)
+
+    class FastEngine:
+        def analysis(self, board, limit, multipv):
+            class Ctx:
+                def __enter__(self):
+                    return iter(
+                        [
+                            {
+                                "multipv": 1,
+                                "score": object(),
+                                "pv": [chess.Move.from_uci("e2e4")],
+                            }
+                        ]
+                    )
+
+                def __exit__(self, *args):
+                    return False
+
+            return Ctx()
+
+    engine = FastEngine()
+    lines = analyze._collect_lines(engine, chess.Board(), 6, 1)
+    assert 1 in lines
+    assert callbacks, "watchdog timer was not created"
+    callbacks[0]()  # simulate the timer callback firing after completion
+    assert closed == []
+
+
 def test_collect_lines_reports_watchdog_timeout_not_engine_termination(
     monkeypatch: pytest.MonkeyPatch,
 ):

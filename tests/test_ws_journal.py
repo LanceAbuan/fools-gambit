@@ -606,6 +606,29 @@ def test_subscribe_backlog_on_huge_journal(client: TestClient, tmp_path: Path):
         assert frames[-1]["payload"]["message"] == "bulk-49999"
 
 
+def test_delta_from_cursor_is_bounded_and_continues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A large delta is read in bounded chunks across calls, never one read."""
+    path = tmp_path / "train_log.jsonl"
+    _write_journal(
+        path, [json.dumps({"message": f"chunk-{i:02d}"}) for i in range(10)]
+    )
+    monkeypatch.setattr(config, "TRAIN_LOG_PATH", path)
+    monkeypatch.setattr(journal_mod, "DELTA_MAX_BYTES", 80)
+    journal_mod.reset_cursor()
+    journal_mod.advance_cursor(0, None)
+    first = journal_mod.delta_from_cursor()
+    assert 0 < len(first) < 10
+    events = list(first)
+    for _ in range(20):
+        if journal_mod.cursor() >= path.stat().st_size:
+            break
+        events.extend(journal_mod.delta_from_cursor())
+    assert [payload["message"] for _kind, payload in events] == [
+        f"chunk-{i:02d}" for i in range(10)
+    ]
+    assert journal_mod.cursor() == path.stat().st_size
+
+
 def test_seek_to_now_reconciles_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """After a replace-with-larger-file rotation, seek_to_now anchors at the NEW
     file's EOF (never a stale offset into its middle) and the tail resumes clean."""

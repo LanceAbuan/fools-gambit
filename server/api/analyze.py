@@ -717,10 +717,15 @@ def _collect_lines(
     keeps. (Flagged as an interpretation in the task report.)
     """
     lines: dict[int, dict[str, Any]] = {}
+    completion_lock = threading.Lock()
+    completed = False
     timed_out = threading.Event()
 
     def _abort() -> None:
-        timed_out.set()
+        with completion_lock:
+            if completed:
+                return
+            timed_out.set()
         _close_hard(engine)
 
     watchdog = threading.Timer(ANALYSIS_HARD_TIMEOUT_S, _abort)
@@ -738,8 +743,6 @@ def _collect_lines(
                     index = int(info.get("multipv", 1))
                     if 1 <= index <= multipv:
                         lines[index] = info  # later (deeper) lines supersede earlier ones
-                if timed_out.is_set():
-                    raise TimeoutError("stockfish analysis timed out")
         except TimeoutError:
             raise
         except Exception:
@@ -749,10 +752,13 @@ def _collect_lines(
             if timed_out.is_set():
                 raise TimeoutError("stockfish analysis timed out") from None
             raise
+        with completion_lock:
+            if timed_out.is_set():
+                raise TimeoutError("stockfish analysis timed out")
+            completed = True
     finally:
         watchdog.cancel()
-    if timed_out.is_set():
-        raise TimeoutError("stockfish analysis timed out")
+        watchdog.join(timeout=1.0)
     return lines
 
 

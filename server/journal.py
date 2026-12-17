@@ -56,6 +56,10 @@ log = logging.getLogger(__name__)
 
 BACKLOG_LINES = 50  # sent on train-topic subscribe
 TAIL_CHUNK = 64 * 1024  # bytes per backward step when locating the backlog window
+# Per-tick bound for live tail reads: a rotated/restarted 64 MB journal is
+# consumed in bounded chunks instead of one unbounded synchronous read/parse.
+DELTA_MAX_BYTES = 1024 * 1024
+DELTA_MAX_LINES = 4096
 
 LIVE_FRAME = "live"
 GAME_END_FRAME = "game_end"
@@ -312,6 +316,67 @@ def delta(path: Path, offset: int) -> tuple[int, list[tuple[str, dict[str, Any]]
     return offset + cut + 1, events
 
 
+def read_delta(
+    path: Path,
+    offset: int,
+    identity: tuple[int, int, bytes] | None = None,
+    *,
+    max_bytes: int | None = None,
+    max_lines: int | None = None,
+) -> tuple[int, list[tuple[str, dict[str, Any]]], tuple[int, int, bytes] | None]:
+    """Pure-file, bounded tail delta (safe to run in a worker thread).
+
+    Returns ``(new_offset, events, new_identity)``. Rotation reconciliation
+    uses the same (stat + head-prefix) identity rules as ``_reconciled_cursor``;
+    cursor ownership stays with the caller/event loop.
+    """
+    byte_limit = DELTA_MAX_BYTES if max_bytes is None else max(1, int(max_bytes))
+    line_limit = DELTA_MAX_LINES if max_lines is None else max(1, int(max_lines))
+    try:
+        st = path.stat()
+    except OSError:
+        return offset, [], identity
+    current_size = st.st_size
+    reconciled = 0 if current_size < offset else offset
+    current_identity = _file_identity(path, st)
+    if identity is not None and current_identity is not None:
+        same_index = current_identity[:2] == identity[:2]
+        if not same_index and current_identity[1]:
+            reconciled = 0
+        previous_head = identity[2]
+        if previous_head and not current_identity[2].startswith(previous_head):
+            reconciled = 0
+    next_identity = current_identity or identity
+    if current_size == reconciled:
+        return reconciled, [], next_identity
+    end = min(current_size, reconciled + byte_limit)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(reconciled)
+            chunk = handle.read(end - reconciled)
+    except OSError:
+        log.exception("journal read failed at offset %d", reconciled)
+        return reconciled, [], next_identity
+    cut = chunk.rfind(b"\n")
+    if cut < 0:
+        return reconciled, [], next_identity
+    raw_lines = chunk[: cut + 1].splitlines(keepends=True)
+    if len(raw_lines) > line_limit:
+        raw_lines = raw_lines[:line_limit]
+    file_key = _file_key(path, st)
+    events: list[tuple[str, dict[str, Any]]] = []
+    line_offset = reconciled
+    for raw in raw_lines:
+        classified = classify_line(raw)
+        if classified is not None:
+            kind, payload = classified
+            if kind == "log":
+                payload = {**payload, "line_id": _log_line_id(file_key, line_offset)}
+            events.append((kind, payload))
+        line_offset += len(raw)
+    return line_offset, events, next_identity
+
+
 def size(path: Path | None = None) -> int:
     """Current journal size in bytes (0 when absent)."""
     target = path or config.TRAIN_LOG_PATH
@@ -493,17 +558,42 @@ def seek_to_now() -> None:
     _refresh_identity(target)
 
 
-def delta_from_cursor(path: Path | None = None) -> list[tuple[str, dict[str, Any]]]:
-    """Classified events since the shared cursor; advances it.
+def snapshot_cursor() -> tuple[int, tuple[int, int, bytes] | None]:
+    """Snapshot the shared tail cursor + file identity (event-loop ownership)."""
+    return _cursor, _identity
 
-    Rotation-aware (:func:`_reconciled_cursor`): a journal truncated or
-    replaced under the cursor restarts the tail from the top, so the new
-    file's lines flow as fresh events and a stale offset can never slice
-    garbage from a replacement's middle.
+
+def advance_cursor(
+    cursor: int, identity: tuple[int, int, bytes] | None = None
+) -> None:
+    """Commit a ``read_delta`` result back to the shared tail state."""
+    global _cursor, _identity
+    _cursor = cursor
+    if identity is not None:
+        _identity = identity
+
+
+def delta_from_cursor(
+    path: Path | None = None,
+    *,
+    max_bytes: int | None = None,
+    max_lines: int | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Classified events since the shared cursor; advances it in bounded chunks.
+
+    Rotation-aware (:func:`read_delta`): a journal truncated or replaced under
+    the cursor restarts the tail from the top, so the new file's lines flow as
+    fresh events (in chunks across ticks when large) and a stale offset can
+    never slice garbage from a replacement's middle.
     """
-    global _cursor
     target = path or config.TRAIN_LOG_PATH
-    _cursor = _reconciled_cursor(target, _cursor, _identity)
-    _cursor, events = delta(target, _cursor)
-    _refresh_identity(target)
+    current, identity = snapshot_cursor()
+    cursor, events, next_identity = read_delta(
+        target,
+        current,
+        identity,
+        max_bytes=max_bytes,
+        max_lines=max_lines,
+    )
+    advance_cursor(cursor, next_identity)
     return events

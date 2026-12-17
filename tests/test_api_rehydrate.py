@@ -495,6 +495,19 @@ def test_restore_layer_self_migrates_legacy_db(tmp_path: Path, monkeypatch: pyte
     db.reset_for_tests()
     engine.reset_for_tests()
 
+def test_create_game_enforces_cache_cap_evicting_finished_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with _boot(tmp_path, monkeypatch, "create-evict.db") as client:
+        monkeypatch.setattr(engine, "MAX_CACHED_SESSIONS", 3)
+        for _ in range(4):
+            gid = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+            assert client.post(f"/api/play/{gid}/resign").status_code == 200
+        active = client.post("/api/play/new", json={"color": "white"}).json()["game_id"]
+        assert active in engine._sessions
+        assert len(engine._sessions) <= 3
+
+
 def test_lazy_restore_evicts_finished_sessions_before_active(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
