@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import pathlib
+import secrets
 import sys
 import time
 
@@ -171,7 +172,7 @@ def main() -> int:
     # restarted worker does not replay the same seeds/positions it already
     # produced (ME-7). Kept out of the persistent seed base so runs stay
     # reproducible from their own logs.
-    _launch_salt = int(time.time()) % 1_000_003
+    _launch_salt = secrets.randbelow(1_000_003)
     failures = 0
     current_version = -1
     LOG.info(

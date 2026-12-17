@@ -296,6 +296,82 @@ class TestLegacySignAndResignFixes:
         assert result["result"] in ("1-0", "0-1")
         assert len(result["moves"]) == 2
 
+    def test_legacy_mcts_stockfish_leaf_is_mover_pov_without_black_flip(self, monkeypatch):
+        import threading
+
+        from training import selfplay as selfplay_mod
+
+        monkeypatch.setattr(selfplay_mod.np.random, "normal", lambda *a, **k: 0.0)
+
+        class FakeStockfish:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self.calls = []
+
+            def get_evaluation_from_mover(self, board):
+                self.calls.append(board.turn)
+                return -400.0 if board.turn == chess.BLACK else 400.0
+
+        class ZeroEvaluator:
+            def get_eval(self, tensor):
+                return np.zeros(4672, dtype=np.float32), 0.0
+
+        stockfish = FakeStockfish()
+        legacy = MCTS(
+            nn.Linear(1, 1),
+            stockfish=stockfish,
+            evaluator=ZeroEvaluator(),
+        )
+        white_board = chess.Board()
+        white_value = legacy._evaluate(white_board)
+        black_board = chess.Board()
+        black_board.push_uci("e2e4")
+        assert black_board.turn == chess.BLACK
+        black_value = legacy._evaluate(black_board)
+
+        expected = selfplay_mod.SF_LEAF_BLEND * 400.0 / 2000.0
+        assert white_value == pytest.approx(expected)
+        assert black_value == pytest.approx(-expected)
+        assert stockfish.calls == [chess.WHITE, chess.BLACK]
+
+    def test_stockfish_mover_eval_routes_through_safe_call_and_invalidates_cache(self):
+        import threading
+
+        from training.stockfish_engine import StockfishPlayer
+
+        player = StockfishPlayer.__new__(StockfishPlayer)
+        player._lock = threading.RLock()
+        player._cached_fen = "stale"
+        player._cached_board = None
+
+        class RawEngine:
+            def set_fen_position(self, fen):
+                pass
+
+            def get_evaluation(self):
+                return {"type": "cp", "value": -150}
+
+        player._engine = RawEngine()
+        board = chess.Board()
+        board.push_uci("e2e4")
+        # Raw reply is side-to-move POV: Black-to-move -150 must stay -150.
+        assert player.get_evaluation_from_mover(board) == pytest.approx(-150.0)
+
+        class DeadEngine:
+            def set_fen_position(self, fen):
+                pass
+
+            def get_evaluation(self):
+                raise RuntimeError("engine died")
+
+        restarts = []
+        player._engine = DeadEngine()
+        player._cached_fen = board.fen()
+        player._restart = lambda: restarts.append(True)
+        assert player.get_evaluation_from_mover(board) is None
+        assert player._cached_fen is None
+        assert restarts == [True]
+
 
 class TestSelfPlayDriver:
     def test_examples_labelled_from_mover_perspective(self):

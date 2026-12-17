@@ -656,6 +656,10 @@ def _journal_max_game_slot(journal: TrainingJournal, run_id: str) -> int:
                         continue
                     if not isinstance(event, dict) or event.get("run_id") != run_id:
                         continue
+                    # Feeder-replayed games use their own source namespace and
+                    # must not advance the trainer's slot cursor.
+                    if event.get("source") == "feeder":
+                        continue
                     game = event.get("game")
                     if isinstance(game, int) and not isinstance(game, bool) and game > best:
                         best = game
@@ -1037,6 +1041,10 @@ def run_training(
     arena_games_total = 0
     last_snapshot_minute = 0.0
     elapsed_offset_minutes = 0.0
+
+    def _elapsed_minutes_now() -> float:
+        return elapsed_offset_minutes + (time.monotonic() - started) / 60.0
+
     state = load_latest_run_state(paths) if is_resume else None
     if state is not None:
         saved_backend = state.get("replay_backend")
@@ -1256,6 +1264,7 @@ def run_training(
     heartbeat_path = Path(data_dir) / HEARTBEAT_FILENAME
     heartbeat_state: dict[str, object] = {
         "stage": "starting",
+        "stage_ts": time.time(),
         "iteration": iteration_start,
         "progress_ts": time.time(),
         "progress_seq": 0,
@@ -1279,14 +1288,27 @@ def run_training(
         """Best-effort liveness heartbeat; a full disk must not kill training."""
         try:
             with heartbeat_lock:
+                if heartbeat_state.get("stage") != stage:
+                    heartbeat_state["stage_ts"] = time.time()
                 heartbeat_state["stage"] = stage
                 heartbeat_state["iteration"] = iteration
+                if stage == "collect" and "wait_timeout_s" in extra:
+                    heartbeat_state["collect_timeout_s"] = extra["wait_timeout_s"]
+                elif stage != "collect":
+                    heartbeat_state.pop("collect_timeout_s", None)
                 if progress:
                     heartbeat_state["progress_ts"] = time.time()
                     heartbeat_state["progress_seq"] = (
                         int(heartbeat_state["progress_seq"]) + 1
                     )
                 payload_extra = dict(extra)
+                if stage == "collect" and "collect_timeout_s" in heartbeat_state:
+                    payload_extra.setdefault(
+                        "collect_timeout_s", heartbeat_state["collect_timeout_s"]
+                    )
+                payload_extra["stage_ts"] = heartbeat_state.get(
+                    "stage_ts", time.time()
+                )
                 payload_extra["progress_ts"] = heartbeat_state["progress_ts"]
                 payload_extra["progress_seq"] = heartbeat_state["progress_seq"]
                 write_heartbeat(
@@ -1414,9 +1436,15 @@ def run_training(
         # Valid fresh games already collected for the current iteration across
         # starved rust-spool retries (reset after each completed iteration).
         iteration_games = 0
+        iteration_collect_seconds = 0.0
         while iteration < profile.iterations:
             # --- collect (provider-driven, Â§5.2) ----------------------------
-            _beat("collect", iteration=iteration, progress=False)
+            _beat(
+                "collect",
+                iteration=iteration,
+                progress=False,
+                wait_timeout_s=profile.spool_timeout_s,
+            )
             model.eval()
             if rust_backend:
                 # WP-H H4: games come from external rust worker processes;
@@ -1444,9 +1472,7 @@ def run_training(
                 # 104-plane v2 models train on move-stack-history encodings.
                 encoder_version=encoder_version,
             )
-            elapsed_minutes = elapsed_offset_minutes + (
-                time.monotonic() - started
-            ) / 60.0
+            elapsed_minutes = _elapsed_minutes_now()
             progress = (iteration + 1) / max(profile.iterations, 1)
             collect_started = time.monotonic()
             stream_context = StreamContext(
@@ -1576,11 +1602,12 @@ def run_training(
                 journal_slots += profile.games_per_iteration
             collect_seconds = time.monotonic() - collect_started
             collect_seconds_total += collect_seconds
+            iteration_collect_seconds += collect_seconds
+            if not rust_backend:
+                iteration_games += len(games_this_iter)
             # Refresh wall-clock elapsed AFTER collection so a long spool wait
             # or starved retry is persisted (hybrid phase + ladder clocks).
-            elapsed_minutes = elapsed_offset_minutes + (
-                time.monotonic() - started
-            ) / 60.0
+            elapsed_minutes = _elapsed_minutes_now()
             _archive_selfplay_games(
                 profile,
                 data_dir=data_dir,
@@ -1601,12 +1628,14 @@ def run_training(
                 summary.games_played += 1
                 session_games += 1
             games_per_hour_measured = (
-                len(games_this_iter) / collect_seconds * 3600.0 if collect_seconds > 0 else None
+                iteration_games / iteration_collect_seconds * 3600.0
+                if iteration_collect_seconds > 0
+                else None
             )
             log.info(
                 "[SELFPLAY] iter %d: %d games via %s, buffer=%d, results=%s",
                 iteration,
-                len(games_this_iter),
+                iteration_games,
                 provider.__class__.__name__,
                 len(buffer),
                 [r.result for r in games_this_iter],
@@ -1616,6 +1645,8 @@ def run_training(
                 # played: persist any claimed games already added, then retry
                 # the same iteration without advancing the iteration counter.
                 if games_this_iter or pending_claims:
+                    elapsed_minutes = _elapsed_minutes_now()
+                    buffer_omitted: list[bool] = []
                     save_run_state(
                         paths,
                         iterations_completed=iteration,
@@ -1642,18 +1673,26 @@ def run_training(
                         elapsed_minutes=elapsed_minutes,
                         journal_slots=journal_slots,
                         regime=regime,
+                        buffer_omitted_out=buffer_omitted,
                     )
-                    _moved, failed_claims = ack_spool_claims_status(
-                        spool_dir, pending_claims
-                    )
-                    if failed_claims:
-                        log.error(
-                            "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                            len(failed_claims),
+                    if buffer_omitted and buffer_omitted[0]:
+                        log.warning(
+                            "[RUST-SPOOL] state saved without replay buffer; "
+                            "withholding %d claim(s) for retry",
+                            len(pending_claims),
                         )
-                        pending_claims = failed_claims
                     else:
-                        pending_claims.clear()
+                        _moved, failed_claims = ack_spool_claims_status(
+                            spool_dir, pending_claims
+                        )
+                        if failed_claims:
+                            log.error(
+                                "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                                len(failed_claims),
+                            )
+                            pending_claims = failed_claims
+                        else:
+                            pending_claims.clear()
                 _beat("collect", iteration=iteration, shortfall=True, progress=False)
                 continue
             _beat("train", iteration=iteration, collected=len(games_this_iter))
@@ -1882,7 +1921,7 @@ def run_training(
                     "value_loss": last_value_loss,
                     "elo": champion_elo,
                     "arena_result": None,
-                    "games": len(games_this_iter),
+                    "games": iteration_games,
                     "buffer_size": len(buffer),
                     "games_per_hour": round(games_per_hour_measured, 1)
                     if games_per_hour_measured is not None
@@ -1912,9 +1951,7 @@ def run_training(
                 elo_estimator="per-game-v1",
                 parallel_games=effective_parallel,
             )
-            elapsed_minutes = elapsed_offset_minutes + (
-                time.monotonic() - started
-            ) / 60.0
+            elapsed_minutes = _elapsed_minutes_now()
             # Gate cadence is measured in ITERATIONS, not process-uptime: the
             # wall-clock marker restarts at 0 on every resume, and with the
             # watchdog/restart cadence the 180-minute marker was unreachable, so
@@ -1958,6 +1995,8 @@ def run_training(
                         summary.games_played,
                     )
                     summary.checkpoints.append(tag)
+                    elapsed_minutes = _elapsed_minutes_now()
+                    buffer_omitted: list[bool] = []
                     save_run_state(
                         paths,
                         iterations_completed=iteration + 1,
@@ -1984,18 +2023,26 @@ def run_training(
                         elapsed_minutes=elapsed_minutes,
                         journal_slots=journal_slots,
                         regime=regime,
+                        buffer_omitted_out=buffer_omitted,
                     )
-                    _moved, failed_claims = ack_spool_claims_status(
-                        spool_dir, pending_claims
-                    )
-                    if failed_claims:
-                        log.error(
-                            "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                            len(failed_claims),
+                    if buffer_omitted and buffer_omitted[0]:
+                        log.warning(
+                            "[RUST-SPOOL] checkpoint state saved without replay buffer; "
+                            "withholding %d claim(s) for retry",
+                            len(pending_claims),
                         )
-                        pending_claims = failed_claims
                     else:
-                        pending_claims.clear()
+                        _moved, failed_claims = ack_spool_claims_status(
+                            spool_dir, pending_claims
+                        )
+                        if failed_claims:
+                            log.error(
+                                "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                                len(failed_claims),
+                            )
+                            pending_claims = failed_claims
+                        else:
+                            pending_claims.clear()
                     log.info(
                         "[CKPT] durability checkpoint %s (every %d iterations)",
                         tag,
@@ -2003,6 +2050,7 @@ def run_training(
                     )
                 iteration += 1
                 iteration_games = 0
+                iteration_collect_seconds = 0.0
                 continue
             last_snapshot_minute = max([elapsed_minutes, *due_markers])
 
@@ -2352,12 +2400,16 @@ def run_training(
                 "metrics": metrics_payload,
             }
             pending_gate_path = paths.root / GATE_PENDING_FILENAME
-            pending_gate_bytes = json.dumps(pending_gate_payload, sort_keys=True).encode("utf-8")
+            pending_gate_bytes = json.dumps(
+                pending_gate_payload, sort_keys=True, allow_nan=False
+            ).encode("utf-8")
             _atomic_write_bytes(
                 pending_gate_path,
                 lambda fh, data=pending_gate_bytes: fh.write(data),
             )
             fsync_directory(paths.root)
+            elapsed_minutes = _elapsed_minutes_now()
+            buffer_omitted: list[bool] = []
             save_run_state(
                 paths,
                 iterations_completed=iteration + 1,
@@ -2382,6 +2434,7 @@ def run_training(
                 elapsed_minutes=elapsed_minutes,
                 journal_slots=journal_slots,
                 regime=regime,
+                buffer_omitted_out=buffer_omitted,
             )
             _apply_gate_pending(
                 pending_gate_payload,
@@ -2393,17 +2446,24 @@ def run_training(
                 champion_model=champion_model,
             )
             pending_gate_path.unlink(missing_ok=True)
-            _moved, failed_claims = ack_spool_claims_status(
-                spool_dir, pending_claims
-            )
-            if failed_claims:
-                log.error(
-                    "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
-                    len(failed_claims),
+            if buffer_omitted and buffer_omitted[0]:
+                log.warning(
+                    "[RUST-SPOOL] gate state saved without replay buffer; "
+                    "withholding %d claim(s) for retry",
+                    len(pending_claims),
                 )
-                pending_claims = failed_claims
             else:
-                pending_claims.clear()
+                _moved, failed_claims = ack_spool_claims_status(
+                    spool_dir, pending_claims
+                )
+                if failed_claims:
+                    log.error(
+                        "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
+                        len(failed_claims),
+                    )
+                    pending_claims = failed_claims
+                else:
+                    pending_claims.clear()
 
             # --- FS-5: per-regime HF publish (no-op without HF_TOKEN) --------
             if regime.hf_repo:
@@ -2422,6 +2482,7 @@ def run_training(
                 )
             iteration += 1
             iteration_games = 0
+            iteration_collect_seconds = 0.0
     finally:
         heartbeat_stop.set()
         if heartbeat_thread is not None and heartbeat_thread.ident is not None:
@@ -2590,6 +2651,8 @@ def _save_champion(
             f"filename {resolved.name!r}; tag and path must come from the "
             "same resolved checkpoint object"
         )
+    if not math.isfinite(float(elo)):
+        raise ValueError(f"refusing to write non-finite champion elo {elo!r}")
     champion_file.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {
@@ -2600,7 +2663,8 @@ def _save_champion(
             "run_id": run_id,
             "model_config": model.config.to_dict(),
             "updated_at": time.time(),
-        }
+        },
+        allow_nan=False,
     ).encode("utf-8")
     # Same atomic protocol as checkpoints: a torn champion.json must never
     # replace the last valid pointer (and its Elo lineage) on disk.
@@ -2645,6 +2709,14 @@ def _apply_gate_pending(
     champion_model: GambitNet | None = None,
 ) -> None:
     """Idempotently apply a committed gate's durable side effects."""
+    champion = pending.get("champion")
+    champion_elo: float | None = None
+    if isinstance(champion, dict):
+        champion_elo = float(champion["elo"])
+        if not math.isfinite(champion_elo):
+            raise ValueError(
+                f"gate pending marker has non-finite champion elo {champion_elo!r}"
+            )
     entry_data = pending.get("ledger_entry")
     if not isinstance(entry_data, dict):
         raise TypeError("gate pending marker is missing ledger_entry")
@@ -2658,11 +2730,11 @@ def _apply_gate_pending(
             journal, run_id=run_id, checkpoint=checkpoint, opponent=opponent
         ):
             journal.append(event, durable=True)
-    champion = pending.get("champion")
     if isinstance(champion, dict):
+        assert champion_elo is not None
         ckpt_path = Path(str(champion["checkpoint_path"]))
         tag = str(champion["tag"])
-        elo = float(champion["elo"])
+        elo = champion_elo
         run_id = str(champion.get("run_id", ""))
         glicko_data = champion.get("glicko")
         glicko = (

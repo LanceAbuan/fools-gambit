@@ -162,3 +162,53 @@ def test_ci_exercises_onnx_and_windows_scripts() -> None:
     assert "FSG_REQUIRE_ORT=1" in text
     assert "windows-latest" in text
     assert "Parser]::ParseFile" in text
+
+
+def test_watchdog_round5_stage_timeout_run_scoping_and_tree_kill() -> None:
+    text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    # Bounded collect waits are tolerated via collect_timeout_s; stage_ts keeps
+    # the anchor fixed across starved retries so endless starvation trips.
+    assert "collect_timeout_s" in text
+    assert "stage_ts" in text
+    assert "$staleLimitMinutes" in text
+    # Fleet/feeder supervision is run-scoped and cleaned up on completion.
+    assert "function Get-ScopedProcs" in text
+    assert "Get-ScopedProcs '*run_rust_workers*' $activeRunId" in text
+    assert "if ($runCompleted)" in text
+    assert "completedFleet" in text
+    assert "completedFeeder" in text
+    assert "Save-FleetState 0 $activeRunId" in text
+    assert "Save-FeederState 0 0 0 $activeRunId" in text
+    # ALERT_FLEET is consumed before the fleet/feeder completion guard.
+    assert text.index("ALERT_FLEET consumed") < text.index("if ($runCompleted)")
+    # State files carry run_id and are written atomically; missing/corrupt
+    # watchdog state still resets per-run restart state.
+    assert "run_id = $RunId" in text
+    assert "Write-TextAtomic $WatchdogStatePath" in text
+    assert "watchdog state missing/corrupt" in text
+    # Web restart kills the uvicorn reload child tree / port owner.
+    assert "taskkill.exe" in text
+    assert "Get-NetTCPConnection" in text
+    assert "spawn_main" in text
+
+
+def test_backup_round5_atomic_replace_and_staged_publication() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    assert "[System.IO.File]::Replace($Source, $Target, $backup)" in text
+    assert "[System.IO.File]::Replace($Source, $Target, $null)" not in text
+    assert "stagedPublishes" in text
+    assert ".staged" in text
+    assert "staged backup artifact missing before publish" in text
+    # Pointers/DB are published only after the state copies loop verifies.
+    assert text.index("staged backup artifact missing before publish") > text.index(
+        "$states = Get-ChildItem"
+    )
+
+
+def test_rust_worker_salt_and_ort_flat_dylib_lookup() -> None:
+    worker = (ROOT / "scripts" / "rust_worker.py").read_text(encoding="utf-8")
+    assert "secrets.randbelow(1_000_003)" in worker
+    assert "int(time.time()) % 1_000_003" not in worker
+    ort = (ROOT / "gambit_core" / "src" / "ort_eval.rs").read_text(encoding="utf-8")
+    assert "for name in names {" in ort
+    assert "join(names[0])" not in ort

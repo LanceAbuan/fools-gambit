@@ -373,18 +373,11 @@ class MCTS:
                 # Stockfish locked by another thread — use NN only
                 return nn_value
             try:
-                # Keep StockfishPlayer's position cache coherent with direct
-                # engine calls; bypassing _sync_engine_to_fen made later
-                # get_move/get_evaluation calls skip a needed FEN reset.
-                self.stockfish._sync_engine_to_fen(board.fen())
-                info = self.stockfish._engine.get_evaluation()
-                sf_cp = 0
-                if info['type'] == 'cp':
-                    sf_cp = info['value']
-                elif info['type'] == 'mate':
-                    sf_cp = info['value'] * 10000
-                if board.turn == chess.BLACK:
-                    sf_cp = -sf_cp
+                # Crash-safe mover-POV evaluation (restarts a dead engine and
+                # keeps the FEN cache coherent); no extra Black flip.
+                sf_cp = self.stockfish.get_evaluation_from_mover(board)
+                if sf_cp is None:
+                    return nn_value
                 sf_norm = max(-1.0, min(1.0, sf_cp / 2000.0))
                 noise = np.random.normal(0, SF_EVAL_NOISE_SIGMA)
                 sf_noisy = max(-1.0, min(1.0, sf_norm + noise))

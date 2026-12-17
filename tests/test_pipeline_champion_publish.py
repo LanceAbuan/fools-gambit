@@ -97,3 +97,21 @@ def test_save_champion_survives_manifest_failure(
     pointer = json.loads((runs / "champion.json").read_text(encoding="utf-8"))
     assert pointer["tag"] == "tiny-0004"
     assert not (tmp_path / "artifacts").exists()
+
+
+def test_save_champion_rejects_non_finite_elo(tmp_path: Path):
+    runs = tmp_path / "runs" / "scratch"
+    runs.mkdir(parents=True)
+    ckpt = tmp_path / "tiny-0005.pt"
+    ckpt.write_bytes(b"weights")
+    with pytest.raises(ValueError, match="non-finite champion elo"):
+        _save_champion(
+            runs / "champion.json",
+            _StubModel(),
+            tag="tiny-0005",
+            elo=float("nan"),
+            run_id="testrun",
+            checkpoint_path=ckpt,
+            generation=5,
+        )
+    assert not (runs / "champion.json").exists()

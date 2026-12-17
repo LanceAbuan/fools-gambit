@@ -42,9 +42,19 @@ function Get-Sha256([string]$Path) {
 
 function Move-Atomic([string]$Source, [string]$Target) {
     # Same-volume atomic replacement: readers see either the old complete file
-    # or the new complete file, never a partially written one.
-    if (Test-Path $Target) {
-        [System.IO.File]::Replace($Source, $Target, $null)
+    # or the new complete file, never a partially written one. File.Replace on
+    # PowerShell 5.1 binds a $null third argument as "" and throws, so pass a
+    # real backup filename and remove it afterwards.
+    if (Test-Path -LiteralPath $Target) {
+        $backup = "{0}.{1}.bak" -f $Target, ([guid]::NewGuid().ToString('N'))
+        try {
+            [System.IO.File]::Replace($Source, $Target, $backup)
+        }
+        finally {
+            if (Test-Path -LiteralPath $backup) {
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     else {
         [System.IO.File]::Move($Source, $Target)
@@ -87,6 +97,7 @@ function Copy-Verified([string]$Source, [string]$Target) {
     return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $tmpHash }
 }
 
+$stagedPublishes = @()
 try {
     if (-not (Test-Path $Run)) {
         throw ("run directory not found: {0}" -f $Run)
@@ -119,17 +130,45 @@ try {
     $regimeChampion = Join-Path $Root 'runs\scratch\champion.json'
     $runChampion = Join-Path $Run 'champion.json'
     $championPointers = @()
+    $pointerStagingId = [guid]::NewGuid().ToString('N')
     if (Test-Path -LiteralPath $regimeChampion -PathType Leaf) {
         $backupPointer = Join-Path $Dest 'champion-regime.json'
-        $entry = Copy-Verified $regimeChampion $backupPointer
-        if ($entry) { $manifest.files += $entry }
-        $championPointers += @{ Source = $regimeChampion; Backup = $backupPointer }
+        if ($DryRun) {
+            $entry = Copy-Verified $regimeChampion $backupPointer
+            if ($entry) { $manifest.files += $entry }
+            $pointerSnapshot = $regimeChampion
+        }
+        else {
+            # Stage the pointer snapshot; publish it only after every copy, DB
+            # backup, and state copy has verified so a failed backup never
+            # replaces the last known-good destination pointers.
+            $pointerSnapshot = Join-Path $Dest (".champion-regime.{0}.staged" -f $pointerStagingId)
+            $entry = Copy-Verified $regimeChampion $pointerSnapshot
+            if ($entry) {
+                $entry.name = Split-Path $backupPointer -Leaf
+                $manifest.files += $entry
+            }
+            $stagedPublishes += @{ Stage = $pointerSnapshot; Target = $backupPointer }
+        }
+        $championPointers += @{ Source = $regimeChampion; Backup = $pointerSnapshot }
     }
     if (Test-Path -LiteralPath $runChampion -PathType Leaf) {
         $backupPointer = Join-Path $Dest 'champion-run.json'
-        $entry = Copy-Verified $runChampion $backupPointer
-        if ($entry) { $manifest.files += $entry }
-        $championPointers += @{ Source = $runChampion; Backup = $backupPointer }
+        if ($DryRun) {
+            $entry = Copy-Verified $runChampion $backupPointer
+            if ($entry) { $manifest.files += $entry }
+            $pointerSnapshot = $runChampion
+        }
+        else {
+            $pointerSnapshot = Join-Path $Dest (".champion-run.{0}.staged" -f $pointerStagingId)
+            $entry = Copy-Verified $runChampion $pointerSnapshot
+            if ($entry) {
+                $entry.name = Split-Path $backupPointer -Leaf
+                $manifest.files += $entry
+            }
+            $stagedPublishes += @{ Stage = $pointerSnapshot; Target = $backupPointer }
+        }
+        $championPointers += @{ Source = $runChampion; Backup = $pointerSnapshot }
     }
 
     # Small data files.
@@ -229,19 +268,22 @@ try {
             throw "python environment missing; cannot back up gambit.db consistently"
         }
         $dbTarget = Join-Path $Dest 'data\gambit.db'
-        $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
+        $dbTemp = Join-Path $Dest ("data\.gambit.db.{0}.staged" -f ([guid]::NewGuid().ToString('N')))
         try {
             & $python -c "import sqlite3,sys; src=sqlite3.connect(sys.argv[1]); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); row=dst.execute('PRAGMA quick_check').fetchone(); dst.close(); src.close(); sys.exit(0 if row and str(row[0]).lower()=='ok' else 1)" $dbSource $dbTemp
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dbTemp)) {
                 throw "sqlite backup failed for $dbSource"
             }
-            Move-Atomic $dbTemp $dbTarget
+            $dbDst = Get-Item -LiteralPath $dbTemp
+            $manifest.files += @{ name = 'gambit.db'; bytes = $dbDst.Length; sha256 = (Get-Sha256 $dbTemp) }
+            $stagedPublishes += @{ Stage = $dbTemp; Target = $dbTarget }
         }
-        finally {
-            if (Test-Path $dbTemp) { Remove-Item $dbTemp -Force -ErrorAction SilentlyContinue }
+        catch {
+            if (Test-Path -LiteralPath $dbTemp) {
+                Remove-Item -LiteralPath $dbTemp -Force -ErrorAction SilentlyContinue
+            }
+            throw
         }
-        $dbDst = Get-Item $dbTarget
-        $manifest.files += @{ name = 'gambit.db'; bytes = $dbDst.Length; sha256 = (Get-Sha256 $dbTarget) }
     }
 
     # Newest resume states (~0.7 GB each) - enough to resume from.
@@ -287,12 +329,30 @@ try {
         }
     }
 
+    # Every copy/DB/state verified: publish staged pointer snapshots and the
+    # consistent DB snapshot only now, then write the manifest last. A failure
+    # before this point leaves the destination's last good pointers/manifest
+    # untouched.
     if (-not $DryRun) {
+        foreach ($publish in @($stagedPublishes)) {
+            if (-not (Test-Path -LiteralPath $publish.Stage -PathType Leaf)) {
+                throw ("staged backup artifact missing before publish: {0}" -f $publish.Stage)
+            }
+            Move-Atomic $publish.Stage $publish.Target
+        }
+        $stagedPublishes = @()
         $manifestPath = Join-Path $Dest 'manifest.json'
         $manifestTemp = Join-Path $Dest (".manifest.{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
-        $manifest | ConvertTo-Json -Depth 5 |
-            Set-Content -Path $manifestTemp -Encoding utf8
-        Move-Atomic $manifestTemp $manifestPath
+        try {
+            $manifest | ConvertTo-Json -Depth 5 |
+                Set-Content -Path $manifestTemp -Encoding utf8
+            Move-Atomic $manifestTemp $manifestPath
+        }
+        finally {
+            if (Test-Path -LiteralPath $manifestTemp) {
+                Remove-Item -LiteralPath $manifestTemp -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     $bytes = 0
     foreach ($entry in $manifest.files) {
@@ -303,6 +363,11 @@ try {
     exit 0
 }
 catch {
+    foreach ($publish in @($stagedPublishes)) {
+        if ($publish -and $publish.Stage -and (Test-Path -LiteralPath $publish.Stage)) {
+            Remove-Item -LiteralPath $publish.Stage -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Log ("backup FAILED: {0}" -f $_.Exception.Message)
     exit 1
 }

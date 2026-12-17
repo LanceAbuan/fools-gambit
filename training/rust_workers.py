@@ -62,6 +62,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .durability import fsync_directory, fsync_file
+
 if TYPE_CHECKING:  # heavy torch/chess imports stay lazy (worker CLI imports fast)
     from .selfplay import SelfPlayResult
 
@@ -326,8 +328,16 @@ def write_game_record(spool_dir: Path | str, record: dict[str, Any]) -> Path:
     )
     final = inbox / name
     tmp = inbox / f".tmp-{uuid.uuid4().hex}"
-    tmp.write_text(json.dumps(record), encoding="utf-8")
-    os.replace(tmp, final)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, final)
+        fsync_directory(inbox)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
     return final
 
 
@@ -803,8 +813,16 @@ def _sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".tmp-{uuid.uuid4().hex}"
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        fsync_directory(path.parent)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def write_model_pointer(
@@ -835,11 +853,22 @@ def read_model_pointer(models_dir: Path | str) -> ModelPointer | None:
         # every worker into "pointer unusable, waiting for the trainer" (a
         # whole fleet idle on one invisible byte).
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        model_path = Path(data["path"])
+        models_root = Path(models_dir).resolve()
+        raw_model_path = data["path"]
+        if not isinstance(raw_model_path, str) or not raw_model_path:
+            raise ModelPointerError(f"corrupt model pointer {path}: path must be a non-empty string")
+        model_path = Path(raw_model_path)
         if not model_path.is_absolute():
             # Relative entries (the current format) resolve against the models
             # dir, so a repo/drive move cannot orphan the fleet.
-            model_path = Path(models_dir) / model_path
+            model_path = models_root / model_path
+        model_path = model_path.resolve()
+        try:
+            model_path.relative_to(models_root)
+        except ValueError as exc:
+            raise ModelPointerError(
+                f"model pointer {path} path escapes models dir: {raw_model_path!r}"
+            ) from exc
         return ModelPointer(
             weight_version=int(data["weight_version"]),
             path=model_path,
@@ -886,7 +915,9 @@ def export_model_to_onnx(
             opset_version=17,
             dynamo=False,
         )
+        fsync_file(tmp)
         os.replace(tmp, final)
+        fsync_directory(out_dir)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)

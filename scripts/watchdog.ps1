@@ -37,12 +37,15 @@ function Write-Log([string]$Message) {
     Write-Host $line
 }
 
-function Get-Procs([string]$Pattern) {
+function Get-Procs([string]$Pattern, [string]$PathFragment = '') {
     # Scope matches to this repository's interpreter/root (with a path boundary
     # and case-insensitive comparison) so sibling checkouts sharing a prefix or
     # a python -c string that merely mentions the script name cannot be
-    # adopted or killed by the watchdog.
+    # adopted or killed by the watchdog. Optional PathFragment narrows matches
+    # to one run (e.g. runs\scratch\<run-id>\) so old-run processes cannot mask
+    # a newly started run.
     $rootPrefix = $Root.TrimEnd('\') + '\'
+    $needle = if ($PathFragment) { $PathFragment.Replace('/', '\') } else { '' }
     @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.Name -eq 'python.exe' -and
@@ -50,8 +53,49 @@ function Get-Procs([string]$Pattern) {
             (
                 ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
                 ($_.CommandLine -and $_.CommandLine.IndexOf($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            ) -and
+            (
+                -not $needle -or
+                ($_.CommandLine -and ($_.CommandLine.Replace('/', '\')).IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
             )
         })
+}
+
+function Get-ScopedProcs([string]$Pattern, [string]$RunId) {
+    if ($RunId) {
+        return @(Get-Procs $Pattern ("runs\scratch\{0}\" -f $RunId))
+    }
+    return @(Get-Procs $Pattern)
+}
+
+function Write-TextAtomic([string]$Path, [string]$Text) {
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $tmp = Join-Path $dir (".{0}.{1}.tmp" -f (Split-Path -Leaf $Path), ([guid]::NewGuid().ToString('N')))
+    try {
+        Set-Content -LiteralPath $tmp -Value $Text -Encoding utf8
+        if (Test-Path -LiteralPath $Path) {
+            $backup = "$tmp.bak"
+            try {
+                [System.IO.File]::Replace($tmp, $Path, $backup)
+            }
+            finally {
+                if (Test-Path -LiteralPath $backup) {
+                    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        else {
+            Move-Item -LiteralPath $tmp -Destination $Path -Force
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Start-Hidden([string]$CmdPath, [string]$RunId = '') {
@@ -82,12 +126,13 @@ function Read-JsonFile([string]$Path) {
 }
 
 function Save-WatchdogState([string]$RunId, [int]$StaleObservations, [int]$Iteration = 0) {
-    @{
+    $payload = @{
         run_id = $RunId
         stale_observations = $StaleObservations
         iteration = $Iteration
         updated_at = (Get-Date).ToString('o')
-    } | ConvertTo-Json | Set-Content -Path $WatchdogStatePath -Encoding utf8
+    } | ConvertTo-Json
+    Write-TextAtomic $WatchdogStatePath $payload
 }
 
 function Clear-TrainerRunState([string]$Reason) {
@@ -103,20 +148,24 @@ function Clear-TrainerRunState([string]$Reason) {
     }
 }
 
-function Save-FleetState([int]$DegradedObservations) {
-    @{
+function Save-FleetState([int]$DegradedObservations, [string]$RunId = '') {
+    $payload = @{
+        run_id = $RunId
         degraded_observations = $DegradedObservations
         updated_at = (Get-Date).ToString('o')
-    } | ConvertTo-Json | Set-Content -Path $FleetStatePath -Encoding utf8
+    } | ConvertTo-Json
+    Write-TextAtomic $FleetStatePath $payload
 }
 
-function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch, [int]$AliveObservations = 0) {
-    @{
+function Save-FeederState([int]$Attempts, [int64]$LastStartEpoch, [int]$AliveObservations = 0, [string]$RunId = '') {
+    $payload = @{
+        run_id = $RunId
         attempts = $Attempts
         last_start_epoch = $LastStartEpoch
         alive_observations = $AliveObservations
         updated_at = (Get-Date).ToString('o')
-    } | ConvertTo-Json | Set-Content -Path $FeederStatePath -Encoding utf8
+    } | ConvertTo-Json
+    Write-TextAtomic $FeederStatePath $payload
 }
 
 # Single-instance guard: Task Scheduler can overlap a slow run with the next
@@ -174,6 +223,27 @@ if ($activeRunId) {
 }
 $useRustFleet = ($selfplayBackend -eq 'rust_workers')
 
+# Fleet/feeder state is per-run. On a run change stop that old run's fleet and
+# feeder (scoped by its run path) and reset the per-run counters.
+$priorFleetState = Read-JsonFile $FleetStatePath
+$priorFleetRunId = if ($priorFleetState -and $priorFleetState.run_id) { [string]$priorFleetState.run_id } else { '' }
+if ($priorFleetRunId -and $activeRunId -and ($priorFleetRunId -ne $activeRunId)) {
+    Write-Log ("NOTE fleet run changed {0} -> {1} -> stopping old fleet processes" -f $priorFleetRunId, $activeRunId)
+    @(
+        @(Get-ScopedProcs '*run_rust_workers*' $priorFleetRunId) +
+        @(Get-ScopedProcs '*rust_worker.py*' $priorFleetRunId)
+    ) | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Save-FleetState 0 $activeRunId
+}
+$priorFeederState = Read-JsonFile $FeederStatePath
+$priorFeederRunId = if ($priorFeederState -and $priorFeederState.run_id) { [string]$priorFeederState.run_id } else { '' }
+if ($priorFeederRunId -and $activeRunId -and ($priorFeederRunId -ne $activeRunId)) {
+    Write-Log ("NOTE feeder run changed {0} -> {1} -> stopping old feeder process" -f $priorFeederRunId, $activeRunId)
+    @(Get-ScopedProcs '*replay_latest_game*' $priorFeederRunId) |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Save-FeederState 0 0 0 $activeRunId
+}
+
 # --- 1/2. trainer ------------------------------------------------------------
 # The current launcher runs scripts/launch_night.py; keep matching the legacy
 # scripts/train.py entrypoint too so either can be supervised.
@@ -185,6 +255,9 @@ if ($trainer.Count -eq 0) {
         # A completed run is not a crash: clear stale per-run restart budget
         # and any old alert so the next run starts with a full allowance.
         Clear-TrainerRunState 'trainer run completed'
+        if ($activeRunId) {
+            Save-WatchdogState $activeRunId 0 0
+        }
         Write-Log ("NOTE trainer run {0} completed (iteration {1}); not restarting" -f `
             $lastHeartbeat.run_id, $lastHeartbeat.iteration)
     }
@@ -200,8 +273,15 @@ if ($trainer.Count -eq 0) {
         }
         else { $activeRunId }
         $priorState = Read-JsonFile $WatchdogStatePath
-        if ($priorState -and $missingRunId -and ([string]$priorState.run_id -ne $missingRunId)) {
-            Clear-TrainerRunState ("run changed {0} -> {1}" -f $priorState.run_id, $missingRunId)
+        $priorStateRunId = if ($priorState -and $priorState.run_id) { [string]$priorState.run_id } else { '' }
+        if ($missingRunId -and (-not $priorState -or -not $priorStateRunId -or ($priorStateRunId -ne $missingRunId))) {
+            $resetReason = if ($priorStateRunId) {
+                "run changed {0} -> {1}" -f $priorStateRunId, $missingRunId
+            }
+            else {
+                "watchdog state missing/corrupt for run {0}" -f $missingRunId
+            }
+            Clear-TrainerRunState $resetReason
             Save-WatchdogState $missingRunId 0 0
         }
         $counterPath = Join-Path $Root 'data\watchdog.restarts'
@@ -229,16 +309,24 @@ else {
     # consecutive stale observations before restarting.
     $heartbeat = Read-JsonFile $HeartbeatPath
     $state = Read-JsonFile $WatchdogStatePath
+    $stateRunId = if ($state -and $state.run_id) { [string]$state.run_id } else { '' }
     $staleObservations = if ($state -and $state.stale_observations) {
         [int]$state.stale_observations
     }
     else { 0 }
     $savedIteration = if ($state -and $state.iteration) { [int]$state.iteration } else { 0 }
     $runId = if ($heartbeat -and $heartbeat.run_id) { [string]$heartbeat.run_id } else { '' }
-    if ($state -and $runId -and ([string]$state.run_id -ne $runId)) {
+    if ($runId -and (-not $state -or -not $stateRunId -or ($stateRunId -ne $runId))) {
         $staleObservations = 0
         $savedIteration = 0
-        Clear-TrainerRunState ("run changed {0} -> {1}" -f $state.run_id, $runId)
+        $resetReason = if ($stateRunId) {
+            "run changed {0} -> {1}" -f $stateRunId, $runId
+        }
+        else {
+            "watchdog state missing/corrupt for run {0}" -f $runId
+        }
+        Clear-TrainerRunState $resetReason
+        Save-WatchdogState $runId 0 0
     }
 
     if ($heartbeat -and $heartbeat.ts) {
@@ -252,10 +340,32 @@ else {
         else {
             [int64]$heartbeat.ts
         }
-        $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds($progressTs).LocalDateTime
+        # A stage transition is real main-thread progress too; during a
+        # collect wait progress_ts intentionally stays put while stage_ts marks
+        # when the bounded wait began. Background beats keep stage_ts fixed.
+        $stageTs = if ($null -ne $heartbeat.stage_ts) {
+            [int64]$heartbeat.stage_ts
+        }
+        else {
+            $progressTs
+        }
+        $anchorTs = [int64]([Math]::Max([int64]$progressTs, [int64]$stageTs))
+        $heartbeatTime = [DateTimeOffset]::FromUnixTimeSeconds($anchorTs).LocalDateTime
         $heartbeatAge = ((Get-Date) - $heartbeatTime).TotalMinutes
         $currentIteration = if ($heartbeat.iteration) { [int]$heartbeat.iteration } else { 0 }
-        if ($heartbeatAge -le 5) {
+        # A collect stage may legitimately block for spool_timeout_s without
+        # progress_ts moving (e.g. rust workers busy). Allow that bounded wait
+        # plus a small grace, but never reset the clock across starved retries:
+        # progress_ts stays old, so endless starvation still becomes stale.
+        $staleLimitMinutes = 5.0
+        if ($heartbeat.stage -eq 'collect' -and $null -ne $heartbeat.collect_timeout_s) {
+            $collectTimeout = 0.0
+            try { $collectTimeout = [double]$heartbeat.collect_timeout_s } catch { $collectTimeout = 0.0 }
+            if ($collectTimeout -gt 0) {
+                $staleLimitMinutes = [Math]::Max($staleLimitMinutes, ($collectTimeout + 300.0) / 60.0)
+            }
+        }
+        if ($heartbeatAge -le $staleLimitMinutes) {
             # Only genuine forward progress clears the crash-loop budget. A
             # process that starts, writes one heartbeat, then dies must still
             # exhaust its restart budget.
@@ -264,8 +374,8 @@ else {
                 Clear-TrainerRunState 'trainer advanced an iteration'
             }
             Save-WatchdogState $runId 0 $savedIteration
-            Write-Log ("NOTE trainer heartbeat fresh ({0:N1} min, stage={1}, iter={2}) -> leaving it" -f `
-                $heartbeatAge, $heartbeat.stage, $heartbeat.iteration)
+            Write-Log ("NOTE trainer heartbeat fresh ({0:N1} min, stage={1}, iter={2}, limit={3:N1} min) -> leaving it" -f `
+                $heartbeatAge, $heartbeat.stage, $heartbeat.iteration, $staleLimitMinutes)
         }
         else {
             $staleObservations += 1
@@ -340,20 +450,10 @@ else {
     }
 }
 
-# --- 3. worker fleet ---------------------------------------------------------
-if ($useRustFleet -and -not $runCompleted) {
-# The expected size comes from the launcher, not a constant: after the
-# 2026-11-27 memory incident the fleet runs 4 workers (8 x 1.1 GB + a 2 GB
-# resume state did not fit in 32 GB + a 4 GB pagefile). A hardcoded 6 would
-# restart the fleet forever.
-$fleetLauncher = Join-Path $Root 'scripts\launch_fleet.cmd'
-$expectedWorkers = 6
-if (Test-Path $fleetLauncher) {
-    $match = Select-String -Path $fleetLauncher -Pattern '--workers\s+(\d+)' | Select-Object -First 1
-    if ($match) { $expectedWorkers = [int]$match.Matches[0].Groups[1].Value }
-}
 # Consume supervisor alerts. ALERT_FLEET means a slot exhausted its restart
-# budget; surface it once, clear it, and require operator attention.
+# budget; surface it once, clear it, and require operator attention. Runs
+# even after the trainer completed or on a python-backend run so an alert is
+# never stranded.
 # Alerts live beside the regime dir (parent of <run>/spool), or in data/.
 # Use bounded wildcard paths rather than recursing through millions of spool
 # files on a large run.
@@ -372,32 +472,70 @@ if ($alertFiles) {
         }
 }
 
-$workers = Get-Procs '*run_rust_workers*'
-$workerCount = (Get-Procs '*rust_worker.py*').Count
+# A completed run owns no fleet/feeder processes or per-run retry state.
+if ($runCompleted) {
+    $completedFleet = @(
+        @(Get-ScopedProcs '*run_rust_workers*' $activeRunId) +
+        @(Get-ScopedProcs '*rust_worker.py*' $activeRunId)
+    )
+    if ($completedFleet.Count -gt 0) {
+        Write-Log ("ACTION trainer run {0} completed -> stopping {1} fleet process(es)" -f `
+            $activeRunId, $completedFleet.Count)
+        $completedFleet | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    $completedFeeder = @(Get-ScopedProcs '*replay_latest_game*' $activeRunId)
+    if ($completedFeeder.Count -gt 0) {
+        Write-Log ("ACTION trainer run {0} completed -> stopping {1} feeder process(es)" -f `
+            $activeRunId, $completedFeeder.Count)
+        $completedFeeder | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    Save-FleetState 0 $activeRunId
+    Save-FeederState 0 0 0 $activeRunId
+}
+
+# --- 3. worker fleet ---------------------------------------------------------
+if ($useRustFleet -and -not $runCompleted) {
+# The expected size comes from the launcher, not a constant: after the
+# 2026-11-27 memory incident the fleet runs 4 workers (8 x 1.1 GB + a 2 GB
+# resume state did not fit in 32 GB + a 4 GB pagefile). A hardcoded 6 would
+# restart the fleet forever.
+$fleetLauncher = Join-Path $Root 'scripts\launch_fleet.cmd'
+$expectedWorkers = 6
+if (Test-Path $fleetLauncher) {
+    $match = Select-String -Path $fleetLauncher -Pattern '--workers\s+(\d+)' | Select-Object -First 1
+    if ($match) { $expectedWorkers = [int]$match.Matches[0].Groups[1].Value }
+}
+
+$workers = @(Get-ScopedProcs '*run_rust_workers*' $activeRunId)
+$workerCount = @(Get-ScopedProcs '*rust_worker.py*' $activeRunId).Count
 $fleetDegraded = ($workers.Count -eq 0 -or $workerCount -lt $expectedWorkers)
 $fleetState = Read-JsonFile $FleetStatePath
-$degradedObservations = if ($fleetState -and $fleetState.degraded_observations) {
-    [int]$fleetState.degraded_observations
+$fleetStateRunId = if ($fleetState -and $fleetState.run_id) { [string]$fleetState.run_id } else { '' }
+$degradedObservations = 0
+if ($fleetState -and $fleetStateRunId -eq $activeRunId -and $fleetState.degraded_observations) {
+    $degradedObservations = [int]$fleetState.degraded_observations
 }
-else { 0 }
 if ($fleetDegraded) {
     $degradedObservations += 1
-    Save-FleetState $degradedObservations
+    Save-FleetState $degradedObservations $activeRunId
     if ($degradedObservations -ge 2) {
         Write-Log ("ACTION fleet degraded (supervisors={0}, workers={1}, expected>={2}) for {3} observations -> restart" -f `
             $workers.Count, $workerCount, $expectedWorkers, $degradedObservations)
-        Get-Procs '*rust_worker*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        @(
+            @(Get-ScopedProcs '*run_rust_workers*' $activeRunId) +
+            @(Get-ScopedProcs '*rust_worker.py*' $activeRunId)
+        ) | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Seconds 5
         Start-Hidden $fleetCmd $activeRunId
-        Save-FleetState 0
+        Save-FleetState 0 $activeRunId
     }
     else {
         Write-Log ("NOTE fleet degraded (supervisors={0}, workers={1}, expected>={2}); observation {3}/2 -> waiting" -f `
             $workers.Count, $workerCount, $expectedWorkers, $degradedObservations)
     }
 }
-elseif ($degradedObservations -ne 0) {
-    Save-FleetState 0
+elseif ($degradedObservations -ne 0 -or $fleetStateRunId -ne $activeRunId) {
+    Save-FleetState 0 $activeRunId
 }
 }
 
@@ -414,11 +552,25 @@ try {
 catch { $healthy = $false }
 if (-not $healthy) {
     Write-Log 'ACTION web server unhealthy -> restart'
-    $webProcesses = @{}
+    $webPids = @{}
     foreach ($webProc in (@(Get-Procs '*uvicorn*') + @(Get-Procs '*serve.py*'))) {
-        $webProcesses[$webProc.ProcessId] = $webProc
+        $webPids[[int]$webProc.ProcessId] = $true
     }
-    $webProcesses.Values | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # uvicorn --reload spawns multiprocessing children (`-c spawn_main`) that
+    # no longer match *uvicorn*: kill each root's process tree and the port
+    # owner so an orphaned reloader child cannot keep holding :8000.
+    try {
+        foreach ($conn in @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)) {
+            if ($conn.OwningProcess) {
+                $webPids[[int]$conn.OwningProcess] = $true
+            }
+        }
+    }
+    catch { }
+    foreach ($webPid in @($webPids.Keys)) {
+        & taskkill.exe /PID $webPid /T /F 2>$null | Out-Null
+        Stop-Process -Id $webPid -Force -ErrorAction SilentlyContinue
+    }
     Start-Sleep -Seconds 3
     Start-Hidden $webCmd
 }
@@ -426,19 +578,22 @@ if (-not $healthy) {
 # --- 5. feeder ---------------------------------------------------------------
 if ($useRustFleet -and -not $runCompleted) {
     $feederState = Read-JsonFile $FeederStatePath
-    $feederAttempts = if ($feederState -and $feederState.attempts) {
-        [int]$feederState.attempts
+    $feederStateRunId = if ($feederState -and $feederState.run_id) { [string]$feederState.run_id } else { '' }
+    $feederAttempts = 0
+    $feederLastStart = 0
+    $feederAlive = 0
+    if ($feederState -and $feederStateRunId -eq $activeRunId) {
+        if ($feederState.attempts) {
+            $feederAttempts = [int]$feederState.attempts
+        }
+        if ($feederState.last_start_epoch) {
+            $feederLastStart = [int64]$feederState.last_start_epoch
+        }
+        if ($null -ne $feederState.alive_observations) {
+            $feederAlive = [int]$feederState.alive_observations
+        }
     }
-    else { 0 }
-    $feederLastStart = if ($feederState -and $feederState.last_start_epoch) {
-        [int64]$feederState.last_start_epoch
-    }
-    else { 0 }
-    $feederAlive = if ($feederState -and $null -ne $feederState.alive_observations) {
-        [int]$feederState.alive_observations
-    }
-    else { 0 }
-    if ((Get-Procs '*replay_latest_game*').Count -eq 0) {
+    if (@(Get-ScopedProcs '*replay_latest_game*' $activeRunId).Count -eq 0) {
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $backoffSeconds = [int][Math]::Min(3600, 300 * [Math]::Pow(2, [Math]::Min($feederAttempts, 4)))
         if ($feederLastStart -gt 0 -and ($nowEpoch - $feederLastStart) -lt $backoffSeconds) {
@@ -447,7 +602,7 @@ if ($useRustFleet -and -not $runCompleted) {
         }
         else {
             $nextAttempt = $feederAttempts + 1
-            Save-FeederState $nextAttempt $nowEpoch 0
+            Save-FeederState $nextAttempt $nowEpoch 0 $activeRunId
             Write-Log ("ACTION feeder not running -> starting (attempt {0})" -f $nextAttempt)
             Start-Hidden $feederCmd $activeRunId
         }
@@ -455,12 +610,12 @@ if ($useRustFleet -and -not $runCompleted) {
     else {
         $nextAlive = $feederAlive + 1
         if ($nextAlive -ge 2) {
-            if ($feederAttempts -ne 0 -or $feederAlive -ne 0) {
-                Save-FeederState 0 0 0
+            if ($feederAttempts -ne 0 -or $feederAlive -ne 0 -or $feederStateRunId -ne $activeRunId) {
+                Save-FeederState 0 0 0 $activeRunId
             }
         }
         else {
-            Save-FeederState $feederAttempts $feederLastStart $nextAlive
+            Save-FeederState $feederAttempts $feederLastStart $nextAlive $activeRunId
         }
     }
 }

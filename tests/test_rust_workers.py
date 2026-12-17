@@ -465,6 +465,49 @@ def test_pointer_tolerates_utf8_bom(tmp_path):
     assert read_model_pointer(tmp_path) == pointer
 
 
+def test_pointer_rejects_path_escape(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    outside = tmp_path / "outside.onnx"
+    outside.write_bytes(b"stub-onnx-bytes")
+    for escaped in (str(outside), "../outside.onnx"):
+        (models / "latest.json").write_text(
+            json.dumps(
+                {
+                    "weight_version": 1,
+                    "path": escaped,
+                    "sha256": "0" * 64,
+                    "exported_at": 0.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ModelPointerError, match="escapes models dir"):
+            read_model_pointer(models)
+
+
+def test_write_game_record_fsyncs_and_cleans_temp_on_failure(tmp_path, monkeypatch):
+    from training import rust_workers as rw
+
+    calls: list[object] = []
+    monkeypatch.setattr(rw.os, "fsync", lambda fd: calls.append("fsync"))
+    monkeypatch.setattr(
+        rw, "fsync_directory", lambda path: calls.append(("dir", pathlib.Path(path).name))
+    )
+    record = _fake_record()
+    path = write_game_record(tmp_path / "spool", record)
+    assert path.is_file()
+    assert calls[0] == "fsync"
+    assert calls[1] == ("dir", "inbox")
+    assert not list((tmp_path / "spool" / "inbox").glob(".tmp-*"))
+
+    bad_path = tmp_path / "bad.json"
+    with pytest.raises(TypeError):
+        rw._atomic_write_json(bad_path, {"bad": object()})
+    assert not bad_path.exists()
+    assert not list(tmp_path.glob(".tmp-*"))
+
+
 def test_watcher_hot_reloads_between_games(tmp_path):
     """Pointer mtime+size fingerprint -> adopt v1, then v2; cache between."""
     watcher = ModelWatcher(tmp_path)
