@@ -63,6 +63,18 @@ test('home shows honest offline and empty states', async ({ page }) => {
   ).toBeVisible();
 });
 
+test('activating the brand while the mobile menu is closed keeps focus on it', async ({
+  page,
+}) => {
+  await mockTelemetry(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  const brand = page.getByRole('link', { name: "The Fool's Gambit home" });
+  await brand.focus();
+  await page.keyboard.press('Enter');
+  await expect(brand).toBeFocused();
+});
+
 test('primary navigation reaches every route and marks the active link', async ({
   page,
 }) => {

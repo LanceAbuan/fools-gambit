@@ -21,8 +21,11 @@ export interface PlayState {
   applyRemoteState: (payload: unknown) => boolean;
   applyPosition: (payload: unknown) => boolean;
   reportError: (message: string | null) => void;
+  dismissError: () => void;
   reset: () => void;
 }
+
+const GAME_STATE_TIMEOUT_MS = 10_000;
 
 const positionSchema = z
   .object({
@@ -103,13 +106,21 @@ export function createPlayStore(client: ApiClient = api) {
       ++operationSeq;
       set({ status: 'loading', error: null });
       try {
-        const game = await client.getGameState(gameId, tokenFor(gameId));
+        const game = await client.getGameState(gameId, tokenFor(gameId), {
+          timeoutMs: GAME_STATE_TIMEOUT_MS,
+        });
         if (gen !== generation) return null;
         set({ gameId, game, status: 'playing', error: null });
         stateRevision += 1;
         return game;
       } catch (error) {
         if (gen !== generation) return null;
+        const current = get();
+        if (current.gameId === gameId && current.game?.game_id === gameId) {
+          // An authoritative WS state snapshot already supplied this game;
+          // a slow/timed-out GET must not replace it with an error banner.
+          return null;
+        }
         set((state) => ({
           status: 'error',
           error: errorMessage(error),
@@ -128,7 +139,9 @@ export function createPlayStore(client: ApiClient = api) {
       const rev = stateRevision;
       const request = ++syncSeq;
       try {
-        const game = await client.getGameState(gameId, tokenFor(gameId));
+        const game = await client.getGameState(gameId, tokenFor(gameId), {
+          timeoutMs: GAME_STATE_TIMEOUT_MS,
+        });
         const current = get();
         if (
           request !== syncSeq ||
@@ -233,10 +246,10 @@ export function createPlayStore(client: ApiClient = api) {
       const current = get().gameId;
       if (current !== null && parsed.data.game_id !== current) return false;
       const currentStatus = get().status;
-      const status =
-        currentStatus === 'loading' || currentStatus === 'submitting'
-          ? currentStatus
-          : 'playing';
+      // A matching authoritative snapshot supersedes a pending/failed GET:
+      // flip loading/error to playable now (keep submitting until its response
+      // settles so mutation controls stay locked).
+      const status = currentStatus === 'submitting' ? 'submitting' : 'playing';
       set({ gameId: parsed.data.game_id, game: parsed.data, status, error: null });
       stateRevision += 1;
       return true;
@@ -262,6 +275,9 @@ export function createPlayStore(client: ApiClient = api) {
         status: message && state.status === 'loading' ? 'error' : state.status,
       }));
       stateRevision += 1;
+    },
+    dismissError: () => {
+      set({ error: null });
     },
     reset: () => {
       generation += 1;

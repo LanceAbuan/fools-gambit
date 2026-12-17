@@ -9,6 +9,8 @@ interface BoardPanelProps {
   backend: BackendStatus;
   hasGame: boolean;
   loading: boolean;
+  canRetryLoad: boolean;
+  onRetryLoad: () => void;
   boardProps: ComponentProps<typeof Board>;
   onStartDemo: () => void;
 }
@@ -18,6 +20,8 @@ export function BoardPanel({
   backend,
   hasGame,
   loading,
+  canRetryLoad,
+  onRetryLoad,
   boardProps,
   onStartDemo,
 }: BoardPanelProps) {
@@ -31,6 +35,22 @@ export function BoardPanel({
   }
 
   if (!hasGame) {
+    if (canRetryLoad) {
+      return (
+        <div className="board-frame board-frame--empty">
+          <EmptyState
+            icon={<span aria-hidden="true">!</span>}
+            title="Game not loaded"
+            description="The server game is preserved. Retry loading it instead of starting a new game."
+            action={
+              <Button variant="primary" onClick={onRetryLoad}>
+                Retry loading game
+              </Button>
+            }
+          />
+        </div>
+      );
+    }
     const offline = backend === 'offline' || backend === 'degraded';
     return (
       <div className="board-frame board-frame--empty">

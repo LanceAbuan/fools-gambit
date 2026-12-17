@@ -26,7 +26,14 @@ export function usePlayController() {
   const isSubmitting = mode === 'live' ? live.status === 'submitting' : false;
   const isLoading = mode === 'live' && live.status === 'loading';
   const isBusy = isSubmitting || isLoading || (mode === 'demo' && demo.thinking);
-  const { move: liveMove, undo: liveUndo, resign: liveResign, newGame } = live;
+  const {
+    move: liveMove,
+    undo: liveUndo,
+    resign: liveResign,
+    newGame,
+    loadGame: loadLiveGame,
+    dismissError: dismissLiveError,
+  } = live;
   const {
     move: demoMove,
     undo: demoUndo,
@@ -69,6 +76,15 @@ export function usePlayController() {
     // leaves the previous game/token intact.
     await newGame({ color, opponent, strength });
   }, [color, opponent, strength, stopDemo, newGame]);
+
+  const liveGameId = live.gameId;
+  const retryLoad = useCallback(async () => {
+    if (mode !== 'live' || !liveGameId) return;
+    await loadLiveGame(liveGameId);
+  }, [mode, liveGameId, loadLiveGame]);
+
+  const canRetryLoad =
+    mode === 'live' && !game && !!live.gameId && live.status === 'error';
 
   const startDemo = useCallback(() => {
     // Keep the live session intact so exiting demo returns to it.
@@ -140,6 +156,9 @@ export function usePlayController() {
     undo,
     resign,
     exportPgn,
+    dismissError: dismissLiveError,
+    canRetryLoad,
+    retryLoad,
     ...board,
   };
 }

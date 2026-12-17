@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { MoveRequest, NewGameRequest } from '../../lib/api';
 import {
   playStore,
@@ -25,6 +25,7 @@ export interface LiveGameApi {
   move: (input: MoveRequest) => Promise<boolean>;
   undo: () => Promise<boolean>;
   resign: () => Promise<boolean>;
+  dismissError: () => void;
   reset: () => void;
 }
 
@@ -41,7 +42,9 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
   const move = usePlayStore((state) => state.move);
   const undo = usePlayStore((state) => state.undo);
   const resign = usePlayStore((state) => state.resign);
+  const dismissError = usePlayStore((state) => state.dismissError);
   const reset = usePlayStore((state) => state.reset);
+  const autoRetriedFor = useRef<string | null>(null);
   const sessionGameId = useSessionStore((state) => state.gameId);
   const playToken = useSessionStore((state) => state.playToken);
   const orientation = useSessionStore((state) => state.orientation);
@@ -53,11 +56,21 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
 
   useEffect(() => {
     if (!enabled || !sessionGameId || game?.game_id === sessionGameId) return;
+    const current = playStore.getState();
     // newGame()/loadGame() set status=loading while their authoritative fetch
     // is in flight; avoid issuing a duplicate request for the same identity.
-    if (playStore.getState().status === 'loading') return;
+    if (current.status === 'loading' || current.status === 'submitting') return;
+    if (current.status === 'error' && autoRetriedFor.current !== sessionGameId) {
+      // One automatic retry on the loading -> error transition recovers a
+      // transient failed/timed-out fetch without looping; explicit Retry
+      // loading game remains available afterwards.
+      autoRetriedFor.current = sessionGameId;
+      void loadGame(sessionGameId);
+      return;
+    }
+    if (current.status === 'error') return;
     void loadGame(sessionGameId);
-  }, [enabled, sessionGameId, game, loadGame]);
+  }, [enabled, sessionGameId, game, loadGame, status, errorSeq]);
 
   useEffect(() => {
     if (!enabled || !gameId) return;
@@ -113,6 +126,7 @@ export function useLiveGame(enabled: boolean, onError: (message: string) => void
     move,
     undo,
     resign,
+    dismissError,
     reset,
   };
 }

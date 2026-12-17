@@ -14,12 +14,7 @@ export function PlayView() {
   const controller = usePlayController();
   const { canUndo, undo, flip, pendingPromotion } = controller;
   const [pgnOpen, setPgnOpen] = useState(false);
-  const [dismissedErrorSeq, setDismissedErrorSeq] = useState<number | null>(null);
   const { game } = controller;
-
-  useEffect(() => {
-    setDismissedErrorSeq(null);
-  }, [controller.errorSeq]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -40,9 +35,6 @@ export function PlayView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [canUndo, undo, flip, pendingPromotion, pgnOpen, game]);
 
-  const visibleError =
-    controller.errorSeq === dismissedErrorSeq ? null : controller.error;
-
   return (
     <div className="page play-page">
       <header className="page__header">
@@ -57,11 +49,11 @@ export function PlayView() {
         mode={controller.mode}
         backend={controller.backend}
         checkingHealth={controller.checkingHealth}
-        error={visibleError}
+        error={controller.error}
         onExitDemo={controller.exitDemo}
         onStartDemo={controller.startDemo}
         onRetryHealth={() => void controller.retryHealth()}
-        onDismissError={() => setDismissedErrorSeq(controller.errorSeq)}
+        onDismissError={controller.dismissError}
       />
 
       <div className="play-grid">
@@ -71,6 +63,8 @@ export function PlayView() {
             backend={controller.backend}
             hasGame={!!game}
             loading={controller.isLoading}
+            canRetryLoad={controller.canRetryLoad}
+            onRetryLoad={() => void controller.retryLoad()}
             boardProps={{
               fen: game?.fen ?? '',
               orientation: controller.viewOrientation,
