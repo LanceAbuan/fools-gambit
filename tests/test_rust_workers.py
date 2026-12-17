@@ -425,9 +425,18 @@ def test_fresh_rust_backend_publishes_initial_model_before_collect(tmp_path, mon
     from dataclasses import replace
 
     from training import pipeline
+    from training.model import ModelConfig
 
     profile = replace(
         pipeline.SMOKE_PROFILE,
+        model=ModelConfig(
+            in_channels=104,
+            num_blocks=1,
+            filters=8,
+            value_channels=4,
+            value_fc=16,
+            value_head="wdl",
+        ),
         selfplay_backend="rust_workers",
         iterations=1,
         spool_timeout_s=0.1,

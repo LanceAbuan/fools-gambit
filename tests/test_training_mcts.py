@@ -394,7 +394,9 @@ class TestLegacySignAndResignFixes:
             resign_consecutive=1,
         )
         result = self_play_game(
-            StubEvaluator(value=-1.0), config, rng=np.random.default_rng(3)
+            StubEvaluator(value_fn=lambda b: -1.0 if b.turn == chess.WHITE else 1.0),
+            config,
+            rng=np.random.default_rng(3),
         )
         assert result.resigned_side == "white"
         assert result.moves == []
