@@ -241,7 +241,7 @@ class TestBoardState:
     def test_inconsistent_ep_fen_matches_python_without_phantom_moves(self):
         # White to move with an ep target on the black-side rank is accepted
         # by python-chess but must not generate phantom en-passant captures.
-        fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - - e3 0 1"
+        fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - e3 0 1"
         py = chess.Board(fen)
         rust = gambit_core.Board(fen)
         assert rust.fen() == raw_fen(py)

@@ -1066,7 +1066,7 @@ mod tests {
         // White to move with an ep target on rank 3 (black-side ep square) is
         // accepted by python-chess but yields no ep captures. The crate would
         // reconstruct e6 from the file + side to move and invent d5e6/f5e6.
-        let fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - - e3 0 1";
+        let fen = "4k3/8/8/3PpP2/8/8/8/4K3 w - e3 0 1";
         let pos = Position::from_fen(fen).expect("inconsistent ep FEN is accepted");
         assert_eq!(pos.raw_ep(), Some(Square::E3.to_index() as u8));
         assert!(pos.to_fen().contains(" e3 "), "raw ep field is retained");
