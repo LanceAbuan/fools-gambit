@@ -61,9 +61,12 @@ METRICS_CACHE_TTL_SECONDS = 1.0
 # journal cannot pin the train-feed lock forever; normal appends are 1 chunk.
 MAX_DELTA_CHUNKS_PER_FLUSH = 64
 # Bound emitted frames per tick well under the per-subscriber queue cap (512)
-# and bound intermediate accumulation across chunks.
+# and bound intermediate accumulation across chunks. game_end frames are
+# terminal and exempt from trimming/capping (never dropped).
 MAX_LOG_FRAMES_PER_FLUSH = 100
 MAX_LIVE_FRAMES_PER_FLUSH = 56
+# Kept for readability/docs: terminal frames are NOT capped/dropped; a flush
+# may emit more than this if a burst genuinely contains more game_end events.
 MAX_GAME_END_FRAMES_PER_FLUSH = 100
 MAX_JOURNAL_EVENTS_BUFFERED = 8192
 
@@ -154,7 +157,7 @@ def throttle_frames(
 
     Log frames pass through untouched, ahead of the live/game_end batch;
     kept live frames are ordered by event ts; game_end frames always come
-    last (after their game's final position).
+    last (after their game's final position) and are NEVER dropped.
     """
     budget = max(1, int(LIVE_FRAME_CAP_PER_SECOND * max(interval, 0.001)))
     newest_by_game: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -171,9 +174,23 @@ def throttle_frames(
     live_budget = min(budget, MAX_LIVE_FRAMES_PER_FLUSH)
     if len(logs) > MAX_LOG_FRAMES_PER_FLUSH:
         logs = logs[-MAX_LOG_FRAMES_PER_FLUSH:]
-    if len(ends) > MAX_GAME_END_FRAMES_PER_FLUSH:
-        ends = ends[-MAX_GAME_END_FRAMES_PER_FLUSH:]
     return logs + live[-live_budget:] + ends
+
+
+def _trim_journal_buffer(
+    events: list[tuple[str, dict[str, Any]]], limit: int
+) -> list[tuple[str, dict[str, Any]]]:
+    """Drop oldest non-terminal events over ``limit``; never drop game_end."""
+    overflow = len(events) - limit
+    if overflow <= 0:
+        return events
+    kept: list[tuple[str, dict[str, Any]]] = []
+    for frame in events:
+        if overflow > 0 and frame[0] != journal.GAME_END_FRAME:
+            overflow -= 1
+            continue
+        kept.append(frame)
+    return kept
 
 
 async def _loop(interval: float) -> None:
@@ -223,7 +240,7 @@ async def flush_journal(interval: float | None = None) -> None:
         if has_subscribers and chunk_events:
             events.extend(chunk_events)
             if len(events) > MAX_JOURNAL_EVENTS_BUFFERED:
-                del events[:-MAX_JOURNAL_EVENTS_BUFFERED]
+                events = _trim_journal_buffer(events, MAX_JOURNAL_EVENTS_BUFFERED)
     journal.advance_cursor(next_cursor, next_identity)
     if not events or hub.subscriber_count("train") == 0:
         return

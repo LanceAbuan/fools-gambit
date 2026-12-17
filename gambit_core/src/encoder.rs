@@ -306,8 +306,9 @@ pub fn encode_planes_v2(pos: &Position, history: &[Position]) -> [f32; NUM_PLANE
 /// piece's type is gone). Rows of one game must be consecutive and grow the
 /// stack by exactly one move; a row with an empty stack starts a new game and
 /// anchors the replay. Every row is verified — the replayed position must
-/// FEN-match the given FEN exactly (placement, turn, castling, raw ep,
-/// clocks) — and mismatches raise (ValueError on the python side).
+/// match the given FEN on placement, turn, castling and raw ep plus any
+/// explicitly supplied clocks (omitted clock fields are ignored) — and
+/// mismatches raise (ValueError on the python side).
 pub fn encode_batch_v2_rows(
     fens: &[String],
     stacks: &[Vec<String>],
@@ -362,8 +363,19 @@ pub fn encode_batch_v2_rows(
         let given_fen = cur.to_fen();
         // Compare canonical positions: equivalent inputs may differ in
         // accepted-but-noncanonical spelling (fullmove 0 vs 1, Shredder
-        // castling letters, omitted clock fields, whitespace).
-        if replayed_fen != given_fen {
+        // castling letters, omitted clock fields, whitespace). The v2
+        // encoder planes do not depend on the halfmove/fullmove clocks, so a
+        // FEN with omitted clock fields must not fail after the replay's
+        // real counters advance; explicitly supplied clocks are still checked.
+        let replayed_parts: Vec<&str> = replayed_fen.split_whitespace().collect();
+        let given_parts: Vec<&str> = given_fen.split_whitespace().collect();
+        let given_field_count = fen.split_whitespace().count();
+        let position_mismatch = replayed_parts.get(..4) != given_parts.get(..4);
+        let halfmove_mismatch =
+            given_field_count >= 5 && replayed_parts.get(4) != given_parts.get(4);
+        let fullmove_mismatch =
+            given_field_count >= 6 && replayed_parts.get(5) != given_parts.get(5);
+        if position_mismatch || halfmove_mismatch || fullmove_mismatch {
             return Err(bad(format!(
                 "history replay mismatch: replayed {replayed_fen} != given {fen} (normalized {given_fen})"
             )));
@@ -423,6 +435,58 @@ mod tests {
         assert_eq!(t[28 * 64 + (20usize ^ 56)], 1.0); // ep plane
         assert_eq!(t[(6 * 8 + 4) * 8 + 4], 1.0); // their pawn on e4
         assert_eq!(t[(plane0 * 8 + 1) * 8 + 4], 1.0); // our (black) pawn on e7 -> perspective rank 1
+    }
+
+    #[test]
+    fn encode_batch_v2_ignores_omitted_clocks_but_checks_explicit_ones() {
+        let root = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -";
+        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3";
+        let after_e5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6";
+        let rows = encode_batch_v2_rows(
+            &[
+                root.to_string(),
+                after_e4.to_string(),
+                after_e5.to_string(),
+            ],
+            &[
+                vec![],
+                vec!["e2e4".to_string()],
+                vec!["e2e4".to_string(), "e7e5".to_string()],
+            ],
+        )
+        .expect("omitted clock fields must not fail replay after clocks advance");
+        assert_eq!(rows.len(), 3);
+        // The same rows with explicit real clocks encode identically.
+        let with_clocks = encode_batch_v2_rows(
+            &[
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".to_string(),
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string(),
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2".to_string(),
+            ],
+            &[
+                vec![],
+                vec!["e2e4".to_string()],
+                vec!["e2e4".to_string(), "e7e5".to_string()],
+            ],
+        )
+        .expect("explicit clocks match");
+        for (a, b) in rows.iter().zip(with_clocks.iter()) {
+            assert_eq!(a, b);
+        }
+        // Explicitly supplied but wrong clock fields are still rejected.
+        let wrong = encode_batch_v2_rows(
+            &[
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".to_string(),
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string(),
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 1".to_string(),
+            ],
+            &[
+                vec![],
+                vec!["e2e4".to_string()],
+                vec!["e2e4".to_string(), "e7e5".to_string()],
+            ],
+        );
+        assert!(wrong.is_err(), "explicit fullmove mismatch must fail");
     }
 
     #[test]

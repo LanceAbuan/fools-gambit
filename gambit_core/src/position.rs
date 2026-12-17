@@ -156,50 +156,100 @@ pub struct Position {
 }
 
 impl Position {
-    /// Parse a FEN (4-6 fields; halfmove defaults to 0, fullmove to 1).
+    /// Parse a FEN (1-6 fields; missing turn/castling/ep/clock fields default
+    /// exactly like python-chess: `w`, `-`, `-`, `0`, `1`).
     ///
     /// Input contract: FENs of positions reachable in legal play (or FENs
-    /// python-chess accepts). The chess crate rejects unsane boards (missing
-    /// kings, overlapping pieces, castling rights without rook/king on their
-    /// home squares); python-chess also rejects those in practice.
+    /// python-chess accepts). Castling flags are cleaned against king/rook
+    /// presence before the chess crate constructor runs (the crate rejects
+    /// stale rights that python-chess silently cleans, e.g. KQkq on a bare
+    /// kings-only board). The crate still rejects unsane boards (missing
+    /// kings, overlapping pieces).
     pub fn from_fen(fen: &str) -> Result<Position, String> {
-        let mut parts: Vec<String> = fen.split_whitespace().map(str::to_string).collect();
-        if parts.len() < 4 || parts.len() > 6 {
+        let fields: Vec<&str> = fen.split_whitespace().collect();
+        if fields.is_empty() || fields.len() > 6 {
             return Err(format!(
-                "FEN must have 4-6 fields (placement turn castling ep [halfmove fullmove]): {fen:?}"
+                "FEN must have 1-6 fields (placement [turn castling ep halfmove fullmove]): {fen:?}"
             ));
         }
-        if parts.len() == 4 {
-            parts.push("0".into());
-        }
-        if parts.len() == 5 {
-            parts.push("1".into());
-        }
+        let placement = fields[0];
+        let turn = if fields.len() >= 2 { fields[1] } else { "w" };
         // Match python-chess's FEN grammar: turn is strictly lowercase w/b,
         // castling accepts the python-chess/Shredder alphabet (A-H/a-h plus
         // KQkq) and is normalized to the standard KQkq form for the crate.
-        if parts[1] != "w" && parts[1] != "b" {
+        if turn != "w" && turn != "b" {
             return Err(format!(
                 "expected 'w' or 'b' for turn part of FEN: {fen:?}"
             ));
         }
-        let castling = normalize_castling_field(&parts[2])
-            .map_err(|e| format!("{e} in FEN {fen:?}"))?;
-        parts[2] = castling;
-        let board = Board::from_str(&parts.join(" "))
-            .map_err(|e| format!("invalid FEN {fen:?}: {e}"))?;
-        let raw_ep = if parts[3] == "-" {
+        let castling_field = if fields.len() >= 3 { fields[2] } else { "-" };
+        let ep_field = if fields.len() >= 4 { fields[3] } else { "-" };
+        let halfmove_field = if fields.len() >= 5 { fields[4] } else { "0" };
+        let fullmove_field = if fields.len() >= 6 { fields[5] } else { "1" };
+        let raw_ep = if ep_field == "-" {
             None
         } else {
-            Some(parse_square(&parts[3])?.to_index() as u8)
+            Some(parse_square(ep_field)?.to_index() as u8)
         };
-        let halfmove_clock: u32 = parts[4].parse().map_err(|_| format!("bad halfmove clock in {fen:?}"))?;
+        let halfmove_clock: u32 = halfmove_field
+            .parse()
+            .map_err(|_| format!("bad halfmove clock in {fen:?}"))?;
         // python-chess clamps a zero fullmove number to 1 on FEN parse; mirror
         // that so accepted FENs do not diverge in counters or re-emission.
-        let fullmove_number: u32 = parts[5]
+        let fullmove_number: u32 = fullmove_field
             .parse::<u32>()
             .map_err(|_| format!("bad fullmove number in {fen:?}"))?
             .max(1);
+
+        let castling = normalize_castling_field(castling_field)
+            .map_err(|e| format!("{e} in FEN {fen:?}"))?;
+        // Build the board without castling first: the crate rejects stale
+        // rights (no matching king/rook) that python-chess accepts and cleans
+        // via `clean_castling_rights()`. Sanitize the normalized flags against
+        // the actual placement, then parse the cleaned FEN.
+        let base_fen = format!(
+            "{placement} {turn} - {ep_field} {halfmove_clock} {fullmove_number}"
+        );
+        let base_board = Board::from_str(&base_fen)
+            .map_err(|e| format!("invalid FEN {fen:?}: {e}"))?;
+        let mut cleaned_castling = String::new();
+        if castling != "-" {
+            let white_king_ok = base_board.piece_on(Square::E1) == Some(Piece::King)
+                && base_board.color_on(Square::E1) == Some(Color::White);
+            let black_king_ok = base_board.piece_on(Square::E8) == Some(Piece::King)
+                && base_board.color_on(Square::E8) == Some(Color::Black);
+            let white_rooks = base_board.pieces(Piece::Rook)
+                & *base_board.color_combined(Color::White);
+            let black_rooks = base_board.pieces(Piece::Rook)
+                & *base_board.color_combined(Color::Black);
+            let white_h1 = white_rooks & BitBoard::set(Rank::First, File::H) != BitBoard(0);
+            let white_a1 = white_rooks & BitBoard::set(Rank::First, File::A) != BitBoard(0);
+            let black_h8 = black_rooks & BitBoard::set(Rank::Eighth, File::H) != BitBoard(0);
+            let black_a8 = black_rooks & BitBoard::set(Rank::Eighth, File::A) != BitBoard(0);
+            for (flag, enabled) in [
+                ('K', castling.contains('K') && white_king_ok && white_h1),
+                ('Q', castling.contains('Q') && white_king_ok && white_a1),
+                ('k', castling.contains('k') && black_king_ok && black_h8),
+                ('q', castling.contains('q') && black_king_ok && black_a8),
+            ] {
+                if enabled {
+                    cleaned_castling.push(flag);
+                }
+            }
+        }
+        if cleaned_castling.is_empty() {
+            cleaned_castling.push('-');
+        }
+        let parts = [
+            placement.to_string(),
+            turn.to_string(),
+            cleaned_castling,
+            ep_field.to_string(),
+            halfmove_clock.to_string(),
+            fullmove_number.to_string(),
+        ];
+        let board = Board::from_str(&parts.join(" "))
+            .map_err(|e| format!("invalid FEN {fen:?}: {e}"))?;
         Ok(Position {
             board,
             raw_ep,
@@ -938,6 +988,39 @@ mod tests {
         assert!(pos.to_fen().contains(" w KQkq "));
         let pos = Position::from_fen(&format!("{base} w Hq - 0 1")).expect("partial Shredder FEN");
         assert!(pos.to_fen().contains(" w Kq "));
+    }
+
+    #[test]
+    fn fen_missing_fields_default_like_python_chess() {
+        let placement = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        let one = Position::from_fen(placement).expect("placement-only FEN");
+        assert_eq!(one.to_fen(), format!("{placement} w - - 0 1"));
+        assert_eq!(one.side_to_move(), Color::White);
+        assert_eq!(one.halfmove_clock(), 0);
+        assert_eq!(one.fullmove_number(), 1);
+
+        let two = Position::from_fen(&format!("{placement} b")).expect("turn-only FEN");
+        assert_eq!(two.to_fen(), format!("{placement} b - - 0 1"));
+        assert_eq!(two.side_to_move(), Color::Black);
+
+        let three = Position::from_fen(&format!("{placement} w KQkq")).expect("no-ep FEN");
+        assert_eq!(three.to_fen(), format!("{placement} w KQkq - 0 1"));
+
+        let four = Position::from_fen(&format!("{placement} w KQkq -")).expect("no-clock FEN");
+        assert_eq!(four.to_fen(), format!("{placement} w KQkq - 0 1"));
+    }
+
+    #[test]
+    fn fen_stale_castling_rights_are_cleaned_before_crate_parse() {
+        // python-chess accepts this board and cleans all rights (no rooks).
+        let bare = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1")
+            .expect("stale castling rights are accepted");
+        assert_eq!(bare.to_fen(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+
+        // Only the rooks actually present on the corners keep their rights.
+        let partial = Position::from_fen("r3k3/8/8/8/8/8/8/R3K3 w KQkq - 0 1")
+            .expect("partially stale rights are accepted");
+        assert_eq!(partial.to_fen(), "r3k3/8/8/8/8/8/8/R3K3 w Qq - 0 1");
     }
 
     #[test]

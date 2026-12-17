@@ -233,37 +233,93 @@ def _pop_process(session_id: str) -> chess.engine.SimpleEngine | None:
         return _processes.pop(session_id, None)
 
 
+def _hard_close(proc: chess.engine.SimpleEngine) -> None:
+    """Kill then close one engine process without waiting for a graceful quit."""
+    _kill_hard(proc)
+    try:
+        proc.close()
+    except Exception:
+        log.debug("stockfish transport close after failure failed", exc_info=True)
+
+
+async def _hard_close_async(proc: chess.engine.SimpleEngine, session_id: str) -> None:
+    """Hard-close on a worker thread, still best-effort if this task is cancelled."""
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_hard_close, proc), QUIT_TIMEOUT_S)
+    except asyncio.CancelledError:
+        # Cancellation must not lose the popped process: run the kill/close
+        # synchronously, then propagate the cancellation.
+        try:
+            _hard_close(proc)
+        except Exception:
+            log.warning("stockfish cleanup failed for game %s", session_id, exc_info=True)
+        raise
+    except Exception:
+        log.warning("stockfish hard close timed out/failed for game %s", session_id, exc_info=True)
+        try:
+            _kill_hard(proc)
+        except Exception:
+            log.warning("stockfish fallback kill failed for game %s", session_id, exc_info=True)
+
+
 async def stop(session: Session) -> bool:
     """Gracefully quit the session's engine, hard-killing on refusal. Idempotent.
 
-    Returns True when a registered process was stopped.
+    Returns True when a registered process was stopped. Once the process has
+    been popped from the registry, every exit path (including cancellation)
+    guarantees it is killed/closed and ``session.sf`` is cleared in ``finally``.
     """
-    # Pop on a worker thread: registry access must not block the event loop.
-    proc = await asyncio.to_thread(_pop_process, session.id)
-    if proc is None:
-        return False
-
-    def _quit() -> None:
-        proc.quit()  # sends "quit" and waits for the process to exit
-
     try:
-        await asyncio.wait_for(asyncio.to_thread(_quit), QUIT_TIMEOUT_S)
-    except TimeoutError:
-        log.warning("stockfish quit timed out for game %s; killing", session.id)
-        await asyncio.to_thread(_kill_hard, proc)
+        # Pop on a worker thread: registry access must not block the event loop.
+        # Shield so a cancellation racing the pop does not lose the popped
+        # process: the done callback kills/closes whatever the pop returns.
+        pop_future = asyncio.to_thread(_pop_process, session.id)
+
+        def _late_cleanup(done: asyncio.Future[chess.engine.SimpleEngine | None]) -> None:
+            try:
+                popped = done.result()
+            except BaseException:  # noqa: BLE001 - late cleanup must not leak worker errors
+                return
+            if popped is not None:
+                try:
+                    _hard_close(popped)
+                except Exception:
+                    log.warning(
+                        "stockfish late cleanup failed for game %s",
+                        session.id,
+                        exc_info=True,
+                    )
+
         try:
-            await asyncio.to_thread(proc.close)
-        except Exception:
-            log.debug("stockfish transport close after timeout failed", exc_info=True)
-    except Exception:
-        log.exception("stockfish quit failed for game %s; killing", session.id)
-        await asyncio.to_thread(_kill_hard, proc)
+            proc = await asyncio.shield(pop_future)
+        except asyncio.CancelledError:
+            if pop_future.done():
+                _late_cleanup(pop_future)
+            else:
+                pop_future.add_done_callback(_late_cleanup)
+            raise
+        if proc is None:
+            return False
+
+        def _quit() -> None:
+            proc.quit()  # sends "quit" and waits for the process to exit
+
         try:
-            await asyncio.to_thread(proc.close)
-        except Exception:
-            log.debug("stockfish transport close after failure failed", exc_info=True)
-    session.sf = None
-    return True
+            try:
+                await asyncio.wait_for(asyncio.to_thread(_quit), QUIT_TIMEOUT_S)
+            except TimeoutError:
+                log.warning("stockfish quit timed out for game %s; killing", session.id)
+                await _hard_close_async(proc, session.id)
+            except Exception:
+                log.exception("stockfish quit failed for game %s; killing", session.id)
+                await _hard_close_async(proc, session.id)
+        except asyncio.CancelledError:
+            log.warning("stockfish stop cancelled for game %s; killing", session.id)
+            await _hard_close_async(proc, session.id)
+            raise
+        return True
+    finally:
+        session.sf = None
 
 
 def reset_for_tests() -> None:

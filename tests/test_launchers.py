@@ -238,3 +238,135 @@ def test_rust_worker_salt_and_ort_flat_dylib_lookup() -> None:
     ort = (ROOT / "gambit_core" / "src" / "ort_eval.rs").read_text(encoding="utf-8")
     assert "for name in names {" in ort
     assert "join(names[0])" not in ort
+
+def test_round9_rust_position_encoder_ort_and_readme() -> None:
+    position = (ROOT / "gambit_core" / "src" / "position.rs").read_text(encoding="utf-8")
+    assert "1-6 fields" in position
+    assert "cleaned_castling" in position
+    assert "white_king_ok" in position and "black_a8" in position
+    encoder = (ROOT / "gambit_core" / "src" / "encoder.rs").read_text(encoding="utf-8")
+    assert "given_field_count" in encoder
+    assert "halfmove_mismatch" in encoder and "fullmove_mismatch" in encoder
+    ort = (ROOT / "gambit_core" / "src" / "ort_eval.rs").read_text(encoding="utf-8")
+    assert "None => ort::init()" not in ort
+    assert "ONNX Runtime shared library not found" in ort
+    assert "probe_onnxruntime_package" in ort
+    assert "libonnxruntime.so" in ort and "libonnxruntime.dylib" in ort
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "--features onnx" in readme
+    assert "FSG_REQUIRE_ORT=1" in readme
+    assert "ORT_DYLIB_PATH" in readme
+
+
+def test_round9_backup_copy_streams_states_checkpoints_and_run_id() -> None:
+    text = (ROOT / "scripts" / "backup_run.ps1").read_text(encoding="utf-8")
+    # Temp stream closes before hashing/reopening it on Windows.
+    assert text.index("Get-Sha256 $temp") > text.index("$targetStream.Dispose()")
+    assert "source = $Source; bytes = $dst.Length" in text
+    # Numeric state parsing + newest buffered state retention.
+    assert "function ConvertTo-StateFileInfo" in text
+    assert "^state-(\\d+)(?:_(\\d+))?(-nobuf)?$" in text
+    assert "Buffered" in text
+    assert "Sort-Object Step, Sequence, Name" in text
+    # Champion checkpoints from other runs are namespaced, never colliding.
+    assert "function Get-CheckpointBackupName" in text
+    assert "checkpointDestinationSources" in text
+    assert "checkpoint backup name collision" in text
+    assert "__{1}-{2}{3}" in text
+    # RunId rejects trailing dots and Windows reserved device names.
+    assert "EndsWith('.')" in text
+    assert "CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]" in text
+    assert "Assert-ChildPath" in text
+
+
+def test_round9_manual_promotion_and_restore_publish_manifest_and_sigma() -> None:
+    promote = (ROOT / "scripts" / "promote_from_match.py").read_text(encoding="utf-8")
+    assert "publish_champion_manifest_best_effort" in promote
+    assert "default_artifacts_root()" in promote
+    assert "default_channel()" in promote
+    assert "regime=target.parent.name" in promote
+    assert "glicko=payload[\"glicko\"]" in promote
+    restore = (ROOT / "scripts" / "restore_champion.py").read_text(encoding="utf-8")
+    assert "publish_champion_manifest_best_effort" in restore
+    assert "regime=target_dir.name" in restore
+    assert "glicko=payload[\"glicko\"]" in restore
+    assert "--glicko-sigma" in restore
+    assert '"sigma": float(glicko_sigma)' in restore
+    assert "_load_state_metadata" in restore
+    assert "torch.load(states[-1]" not in restore
+    assert "weights_only=True" in restore  # checkpoint load only, not state
+    assert "_restricted_pickle_load" in restore
+    assert "_state_meta_path" in restore
+
+
+def test_round9_watchdog_feeder_script_guards() -> None:
+    watchdog = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
+    assert "function Test-RepoRootedProcess" in watchdog
+    assert "ParentProcessId" in watchdog
+    assert "children" in watchdog
+    assert "arbitrary uvicorn server.main:app elsewhere" in watchdog
+    replay = (ROOT / "scripts" / "replay_latest_game.py").read_text(encoding="utf-8")
+    assert "record must be a JSON object" in replay
+    assert "bad fens/ucis" in replay
+    assert "previous_game_no = game_no" in replay
+    assert "no replayable finished games" in replay
+    verify_gate = (ROOT / "scripts" / "verify_gate.py").read_text(encoding="utf-8")
+    assert "args.games + (args.games % 2)" in verify_gate
+    assert "args.games <= 0" in verify_gate
+    assert "--sims must be > 0" in verify_gate
+    assert "match.games == planned_games and match.games > 0" in verify_gate
+
+
+def test_round9_bench_export_and_platform_scripts() -> None:
+    bench_sf = (ROOT / "scripts" / "bench_sf.py").read_text(encoding="utf-8")
+    assert "hashlib.sha256" in bench_sf
+    assert "_stable_seed" in bench_sf
+    assert "int.from_bytes(digest[:4]" in bench_sf
+    assert "if not games:" in bench_sf
+    assert "min(g[2] for g in games) + elo_gap(0.02)" in bench_sf
+    assert "weakest rung played" in bench_sf
+    batch = (ROOT / "scripts" / "bench_batch_search.py").read_text(encoding="utf-8")
+    assert "def _mover_sign" in batch
+    assert 'enumerate(game["examples"])' in batch
+    assert "final * _mover_sign(game, index)" in batch
+    puzzles = (ROOT / "scripts" / "bench_puzzles.py").read_text(encoding="utf-8")
+    assert "def parse_puzzle_row" in puzzles
+    assert "board, moves = parse_puzzle_row(puzzle)" in puzzles
+    export = (ROOT / "scripts" / "export_onnx.py").read_text(encoding="utf-8")
+    assert "_replace_staged_outputs" in export
+    assert ".resolve() == default_model_path" in export
+    stream = (ROOT / "scripts" / "verify_journal_stream.py").read_text(encoding="utf-8")
+    assert "invalid JSON" in stream
+    assert "event must be a JSON object" in stream
+    assert "plies != 0" in stream
+    assert "Aborted/failed slot" in stream
+    labels = (ROOT / "scripts" / "gen_sf_labels.py").read_text(encoding="utf-8")
+    assert "FULL_SKILL = 20" in labels
+    assert "_normalize_skill" in labels
+    assert "_resolve_strong_side" in labels
+    assert "strong_side = _resolve_strong_side(args.skill, args.skill_black)" in labels
+    warm = (ROOT / "scripts" / "warmstart_v2.py").read_text(encoding="utf-8")
+    assert "os.replace(tmp, dst)" in warm
+    assert "os.fsync(handle.fileno())" in warm
+    search_bench = (ROOT / "scripts" / "bench_search_backends.py").read_text(encoding="utf-8")
+    assert "statistics.median(rounds) / searches" in search_bench
+    worker = (ROOT / "scripts" / "rust_worker.py").read_text(encoding="utf-8")
+    assert 'getattr(os, "add_dll_directory", None)' in worker
+    assert "libonnxruntime.so" in worker and "libonnxruntime.dylib" in worker
+    assert "ort_dylib_path" in worker
+    assert "_find_dylib_in_dir" in worker
+    selfplay = (ROOT / "scripts" / "bench_selfplay_backends.py").read_text(encoding="utf-8")
+    assert 'os.environ["GAMBIT_ORT_CUDA"] = "0"' in selfplay
+    assert "ort_dylib_path" in selfplay
+    assert "_find_dylib_in_dir" in selfplay
+    assert "used_cuda" in selfplay
+
+
+def test_round9_ci_real_backup_smoke() -> None:
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "Backup non-dry-run smoke test" in text
+    assert "python -m venv" in text
+    assert "PRAGMA quick_check" in text
+    assert "checkpoint manifest entries are not uniquely namespaced" in text
+    assert "old state was not pruned" in text
+    assert "smoke-run." in text

@@ -157,6 +157,21 @@ class TestApiSurface:
         assert gambit_core.Board(f"{base} w HAha - 0 1").fen().split()[2] == "KQkq"
         assert gambit_core.Board(f"{base} w KK - 0 1").fen().split()[2] == "K"
 
+    def test_fen_partial_fields_and_stale_castling_match_python_chess(self):
+        placement = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+        cases = [
+            placement,
+            f"{placement} b",
+            f"{placement} w",
+            f"{placement} w KQkq",
+            "4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1",
+            "r3k3/8/8/8/8/8/8/R3K3 w KQkq - 0 1",
+        ]
+        for fen in cases:
+            oracle = chess.Board(fen)
+            rust = gambit_core.Board(fen)
+            assert rust.fen() == oracle.fen(), fen
+
     def test_copy_on_make(self):
         b = gambit_core.Board()
         b2 = b.make_move("e2e4")
@@ -404,6 +419,35 @@ class TestEncoderV2RustMirror:
             history = replay_history(roots[row], moves)
             expected = encode_v2(board, history)
             assert np.array_equal(rust[row], expected), f"v2 mirror divergence in {fen}"
+
+    def test_encode_v2_accepts_omitted_clocks_after_replay_advances_counters(self):
+        rows = gambit_core.encode_batch_v2(
+            [
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -",
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3",
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6",
+            ],
+            [[], ["e2e4"], ["e2e4", "e7e5"]],
+        )
+        assert rows.shape[0] == 3
+        explicit = gambit_core.encode_batch_v2(
+            [
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+            ],
+            [[], ["e2e4"], ["e2e4", "e7e5"]],
+        )
+        assert np.array_equal(rows, explicit)
+        with pytest.raises(ValueError):
+            gambit_core.encode_batch_v2(
+                [
+                    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                    "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+                    "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 1",
+                ],
+                [[], ["e2e4"], ["e2e4", "e7e5"]],
+            )
 
     def test_encode_v2_normalizes_equivalent_fens(self):
         base = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"

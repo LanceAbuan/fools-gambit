@@ -71,26 +71,51 @@ function Get-ScopedProcs([string]$Pattern, [string]$RunId) {
     return @(Get-Procs $Pattern ("runs\scratch\{0}\" -f $RunId))
 }
 
-function Test-RepoOwnedProcess([int]$ProcessId) {
-    # Port owners may be uvicorn reload children; verify this repository owns
-    # the process via executable path, root path in the command line, or a
-    # repo uvicorn/serve entrypoint before it is eligible to be killed.
-    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction SilentlyContinue
-    if (-not $proc) { return $false }
+function Test-RepoRootedProcess($Proc) {
+    if (-not $Proc) { return $false }
     $rootPrefix = $Root.TrimEnd('\') + '\'
-    $exe = [string]$proc.ExecutablePath
-    $cmd = [string]$proc.CommandLine
+    $exe = [string]$Proc.ExecutablePath
+    $cmd = [string]$Proc.CommandLine
     if ($exe -and $exe.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         return $true
     }
     if ($cmd -and $cmd.IndexOf($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
         return $true
     }
-    if ($proc.Name -eq 'python.exe' -and $cmd -and (
+    return $false
+}
+
+function Test-RepoOwnedProcess([int]$ProcessId) {
+    # Port owners may be uvicorn reload children; verify this repository owns
+    # the process via executable/command-line root path, or a parent/child
+    # relation to a repo-rooted process, before it is eligible to be killed.
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $ProcessId) -ErrorAction SilentlyContinue
+    if (-not $proc) { return $false }
+    if (Test-RepoRootedProcess $proc) { return $true }
+    $cmd = [string]$proc.CommandLine
+    $name = [string]$proc.Name
+    $looksLikeWeb = ($name -eq 'python.exe' -and $cmd -and (
         $cmd -match '(?i)uvicorn\s+server\.main:app' -or
         $cmd -match '(?i)scripts[\\/]serve\.py'
-    )) {
-        return $true
+    ))
+    if (-not $looksLikeWeb) { return $false }
+    # Fallback: only accept an entrypoint-shaped python process when it is
+    # linked by ancestry/descendant to a process rooted in this repo. An
+    # arbitrary uvicorn server.main:app elsewhere on the box is not ours.
+    $seen = @{}
+    $currentParent = $proc.ParentProcessId
+    for ($depth = 0; $depth -lt 8 -and $currentParent; $depth++) {
+        $parentKey = [int]$currentParent
+        if ($seen.ContainsKey($parentKey)) { break }
+        $seen[$parentKey] = $true
+        $parent = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $parentKey) -ErrorAction SilentlyContinue
+        if (-not $parent) { break }
+        if (Test-RepoRootedProcess $parent) { return $true }
+        $currentParent = $parent.ParentProcessId
+    }
+    $children = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId = {0}" -f $ProcessId) -ErrorAction SilentlyContinue)
+    foreach ($child in $children) {
+        if (Test-RepoRootedProcess $child) { return $true }
     }
     return $false
 }

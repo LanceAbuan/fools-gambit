@@ -25,41 +25,82 @@ END_KEYS = {"kind", "run_id", "regime", "game", "result", "plies", "ts"}
 VALID_RESULTS = {"1-0", "0-1", "1/2-1/2"}
 
 
+def _ply_sort_key(event: dict) -> tuple:
+    ply = event.get("ply")
+    if isinstance(ply, int) and not isinstance(ply, bool):
+        return (0, ply)
+    return (1, str(ply))
+
+
 def verify(path: Path) -> int:
     """Print a contract report for `path`; return a process exit code."""
     lines = path.read_text(encoding="utf-8").splitlines()
-    events = [json.loads(line) for line in lines if line.strip()]
+    failures: list[str] = []
+    events: list[dict] = []
+    for line_no, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            failures.append(f"line {line_no}: invalid JSON ({exc})")
+            continue
+        if not isinstance(event, dict):
+            failures.append(
+                f"line {line_no}: event must be a JSON object, got {type(event).__name__}"
+            )
+            continue
+        if not isinstance(event.get("kind"), str) or not event["kind"]:
+            failures.append(f"line {line_no}: event missing string kind")
+            continue
+        events.append(event)
 
     kinds: dict[str, int] = {}
     for event in events:
         kinds[event["kind"]] = kinds.get(event["kind"], 0) + 1
     print(f"{path}: {len(events)} events, kinds={kinds}")
 
-    live = [e for e in events if e["kind"] == "live"]
-    ends = [e for e in events if e["kind"] == "game_end"]
-
-    failures: list[str] = []
-    for event in live:
+    raw_live = [e for e in events if e["kind"] == "live"]
+    raw_ends = [e for e in events if e["kind"] == "game_end"]
+    live: list[dict] = []
+    for event in raw_live:
         missing = LIVE_KEYS - set(event)
         if missing:
             failures.append(f"live event missing keys {sorted(missing)}")
-    for event in ends:
+            continue
+        live.append(event)
+    ends: list[dict] = []
+    for event in raw_ends:
         missing = END_KEYS - set(event)
         if missing:
             failures.append(f"game_end event missing keys {sorted(missing)}")
-        if event.get("result") not in VALID_RESULTS:
-            failures.append(f"game_end bad result {event.get('result')!r}")
+            continue
+        result = event.get("result")
+        plies = event.get("plies")
+        if result == "*":
+            # Failed games close their UI slot with GameStream.end("*", 0).
+            # Accept that sentinel only when it really is an aborted slot.
+            if plies != 0:
+                failures.append(
+                    f"game_end aborted result '*' requires plies==0, got {plies!r}"
+                )
+        elif result not in VALID_RESULTS:
+            failures.append(f"game_end bad result {result!r}")
+        ends.append(event)
 
     def slot_key(event: dict) -> tuple[str, str, object]:
+        game = event.get("game")
+        if isinstance(game, (dict, list)):
+            game = repr(game)
         return (
             str(event.get("run_id", "")),
             str(event.get("source") or "trainer"),
-            event["game"],
+            game,
         )
 
     end_slots = [slot_key(e) for e in ends]
     if len(end_slots) != len(set(end_slots)):
-        failures.append(f"duplicate game_end slots: {sorted(end_slots)}")
+        failures.append(f"duplicate game_end slots: {sorted(end_slots, key=str)}")
 
     for run_id, source, slot in sorted(
         {slot_key(e) for e in live + ends}, key=lambda k: (k[0], k[1], str(k[2]))
@@ -67,9 +108,16 @@ def verify(path: Path) -> int:
         label = f"run {run_id or '?'} source {source} slot {slot}"
         game_events = sorted(
             (e for e in live if slot_key(e) == (run_id, source, slot)),
-            key=lambda e: e["ply"],
+            key=_ply_sort_key,
         )
         end = next((e for e in ends if slot_key(e) == (run_id, source, slot)), None)
+        if (
+            end is not None
+            and end.get("result") == "*"
+            and end.get("plies") == 0
+        ):
+            # Aborted/failed slot: no replayable game, skip count/replay checks.
+            continue
         opening_fen = next(
             (e["opening_fen"] for e in game_events if isinstance(e.get("opening_fen"), str) and e["opening_fen"]),
             None,
@@ -87,52 +135,57 @@ def verify(path: Path) -> int:
         else:
             try:
                 board = chess.Board(opening_fen) if opening_fen else chess.Board()
-            except ValueError:
+            except (ValueError, TypeError):
                 failures.append(f"{label}: invalid opening_fen {opening_fen!r}")
                 continue
 
         for expected_ply, event in enumerate(game_events, start=1):
-            if event["ply"] != expected_ply:
-                failures.append(f"{label}: ply {event['ply']} out of sequence")
+            if event.get("ply") != expected_ply:
+                failures.append(f"{label}: ply {event.get('ply')} out of sequence")
                 break
             if chain_from_fen:
                 try:
-                    event_board = chess.Board(event["fen"])
-                except ValueError:
-                    failures.append(f"{label} ply {event['ply']}: invalid FEN")
+                    event_board = chess.Board(event.get("fen"))
+                except (ValueError, TypeError):
+                    failures.append(f"{label} ply {event.get('ply')}: invalid FEN")
                     break
                 if board is None:
                     board = event_board
                 else:
                     try:
-                        board.push_uci(event["move"])
-                    except ValueError:
+                        board.push_uci(event.get("move"))
+                    except (ValueError, TypeError):
                         failures.append(
-                            f"{label} ply {event['ply']}: illegal uci {event['move']!r}"
+                            f"{label} ply {event.get('ply')}: illegal uci {event.get('move')!r}"
                         )
                         break
-                    if board.fen() != event["fen"]:
-                        failures.append(f"{label} ply {event['ply']}: FEN mismatch")
+                    if board.fen() != event.get("fen"):
+                        failures.append(f"{label} ply {event.get('ply')}: FEN mismatch")
                         break
             else:
                 assert board is not None
                 try:
-                    board.push_uci(event["move"])
-                except ValueError:
+                    board.push_uci(event.get("move"))
+                except (ValueError, TypeError):
                     failures.append(
-                        f"{label} ply {event['ply']}: illegal uci {event['move']!r}"
+                        f"{label} ply {event.get('ply')}: illegal uci {event.get('move')!r}"
                     )
                     break
-                if board.fen() != event["fen"]:
-                    failures.append(f"{label} ply {event['ply']}: FEN mismatch")
+                if board.fen() != event.get("fen"):
+                    failures.append(f"{label} ply {event.get('ply')}: FEN mismatch")
                     break
         else:
-            if end is not None and len(game_events) != end["plies"]:
+            if end is not None and len(game_events) != end.get("plies"):
                 failures.append(
-                    f"{label}: {len(game_events)} live events != plies {end['plies']}"
+                    f"{label}: {len(game_events)} live events != plies {end.get('plies')}"
                 )
 
-    span = max((e["ts"] for e in live), default=0.0) - min((e["ts"] for e in live), default=0.0)
+    numeric_ts = [
+        e["ts"]
+        for e in live
+        if isinstance(e.get("ts"), (int, float)) and not isinstance(e.get("ts"), bool)
+    ]
+    span = max(numeric_ts, default=0.0) - min(numeric_ts, default=0.0)
     rate = len(live) / span if span > 0 else 0.0
     print(
         f"live={len(live)} game_end={len(ends)} | "

@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,6 +151,19 @@ def _channel_model_id(path: Path) -> str | None:
     return None
 
 
+def _safe_elo(raw: object) -> float:
+    """Finite Elo metadata or the default base rating (overflow/NaN guarded)."""
+    if raw is None:
+        return DEFAULT_ELO
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_ELO
+    if not math.isfinite(value):
+        return DEFAULT_ELO
+    return value
+
+
 def _load_manifest(bundle_dir: Path) -> ArtifactManifest | None:
     path = bundle_dir / "manifest.json"
     if not path.is_file():
@@ -157,7 +171,7 @@ def _load_manifest(bundle_dir: Path) -> ArtifactManifest | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return ArtifactManifest.from_dict(data)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -179,11 +193,7 @@ def _manifest_ref(
     tag = metadata.get("tag")
     if not isinstance(tag, str) or not tag:
         tag = manifest.artifact_id
-    elo_raw = metadata.get("elo")
-    try:
-        elo = DEFAULT_ELO if elo_raw is None else float(elo_raw)
-    except (TypeError, ValueError):
-        elo = DEFAULT_ELO
+    elo = _safe_elo(metadata.get("elo"))
     regime = metadata.get("regime")
     if not isinstance(regime, str) or not regime:
         regime = "artifacts"
@@ -271,11 +281,7 @@ def _legacy_ref_from_pointer(pointer: Path, *, repo_root: Path) -> ModelRef | No
     tag = data.get("tag")
     if not isinstance(tag, str) or not tag:
         tag = checkpoint.stem
-    elo_raw = data.get("elo")
-    try:
-        elo = DEFAULT_ELO if elo_raw is None else float(elo_raw)
-    except (TypeError, ValueError):
-        elo = DEFAULT_ELO
+    elo = _safe_elo(data.get("elo"))
     config = data.get("model_config")
     if not isinstance(config, dict):
         config = None

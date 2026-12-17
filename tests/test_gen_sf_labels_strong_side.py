@@ -75,3 +75,15 @@ def test_equal_strength_records_both_sides():
         _StubEngine(), seed=12, weight_version=3, max_plies=6, opening_plies=0
     )
     assert all(ex["policy_masked"] is False for ex in record["examples"])
+
+
+def test_full_strength_none_and_20_are_equal():
+    module = _load_script()
+    assert module._normalize_skill(None) == 20
+    assert module._normalize_skill(20) == 20
+    assert module._strength(None) == 20
+    assert module._resolve_strong_side(None, 20) is None
+    assert module._resolve_strong_side(20, 20) is None
+    assert module._resolve_strong_side(None, 0) == chess.WHITE
+    assert module._resolve_strong_side(0, None) is None
+    assert module._resolve_strong_side(10, 20) == chess.BLACK

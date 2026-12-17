@@ -51,6 +51,21 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    validation_errors = []
+    if args.games <= 0:
+        validation_errors.append("--games must be > 0")
+    if args.sims <= 0:
+        validation_errors.append("--sims must be > 0")
+    if args.parallel <= 0:
+        validation_errors.append("--parallel must be > 0")
+    if args.max_plies <= 0:
+        validation_errors.append("--max-plies must be > 0")
+    if validation_errors:
+        for message in validation_errors:
+            print(f"[gate-verify] {message}", file=sys.stderr)
+        return 2
+    planned_games = args.games + (args.games % 2)  # Arena rounds odd games up for colors
+
     import torch
 
     logging.basicConfig(
@@ -118,7 +133,7 @@ def main() -> int:
         f"(score {score:.3f})",
         flush=True,
     )
-    ok = match.games == args.games and elapsed < 15 * 60
+    ok = match.games == planned_games and match.games > 0 and elapsed < 15 * 60
     print(f"[gate-verify] {'PASS' if ok else 'FAIL'}", flush=True)
     return 0 if ok else 1
 

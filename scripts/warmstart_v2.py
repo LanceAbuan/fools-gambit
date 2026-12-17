@@ -25,8 +25,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -155,23 +157,35 @@ def main() -> int:
         return 1
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model_state": v2.state_dict(),
-            "config": NIGHT_V2_PROFILE.model.to_dict(),
-            "tag": dst.stem,
-            "step": 0,
-            "games": 0,
-            "ts": time.time(),
-            "regime": "scratch",
-            "run_id": None,
-            "warm_started_from": data.get("tag"),
-            "source_step": data.get("step"),
-            "encoder_version": ENCODER_VERSION,
-            "value_head": "wdl",
-        },
-        dst,
-    )
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "wb") as handle:
+            torch.save(
+                {
+                    "model_state": v2.state_dict(),
+                    "config": NIGHT_V2_PROFILE.model.to_dict(),
+                    "tag": dst.stem,
+                    "step": 0,
+                    "games": 0,
+                    "ts": time.time(),
+                    "regime": "scratch",
+                    "run_id": None,
+                    "warm_started_from": data.get("tag"),
+                    "source_step": data.get("step"),
+                    "encoder_version": ENCODER_VERSION,
+                    "value_head": "wdl",
+                },
+                handle,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     print(f"[warm] wrote {dst} (TRANSFER PROVEN: warm KL {kl_warm:.4f} << fresh KL {kl_fresh:.4f})")
     return 0
 

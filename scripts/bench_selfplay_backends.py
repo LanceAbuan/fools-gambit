@@ -34,16 +34,80 @@ if str(ROOT) not in sys.path:
 MODEL_PATH = ROOT / "models" / "gambitnet-v2.onnx"
 
 
+_DYLIB_NAMES = ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib")
+
+
+def _find_dylib_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
+    if not directory.is_dir():
+        return None
+    for name in _DYLIB_NAMES:
+        hit = directory / name
+        if hit.is_file():
+            return hit
+    for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*"):
+        for hit in sorted(directory.glob(pattern)):
+            if hit.is_file():
+                return hit
+    return None
+
+
 def _find_dylib() -> str | None:
     import os
+    import sys
 
     env = os.environ.get("ORT_DYLIB_PATH")
     if env and pathlib.Path(env).is_file():
         return env
-    for profile in ("release", "debug"):
-        hit = ROOT / "target" / profile / "onnxruntime.dll"
-        if hit.is_file():
+    try:
+        import gambit_core
+
+        resolver = getattr(gambit_core, "ort_dylib_path", None)
+        if callable(resolver):
+            resolved = resolver()
+            if resolved and pathlib.Path(resolved).is_file():
+                return str(resolved)
+    except Exception:  # noqa: BLE001, S110 - optional/native lookup
+        pass
+    try:
+        import onnxruntime
+
+        capi = pathlib.Path(onnxruntime.__file__).resolve().parent / "capi"
+        hit = _find_dylib_in_dir(capi)
+        if hit is not None:
             return str(hit)
+    except Exception:  # noqa: BLE001, S110 - onnxruntime python package optional
+        pass
+    candidate_dirs = [
+        ROOT / "target" / profile for profile in ("release", "debug")
+    ]
+    candidate_dirs.extend(
+        [
+            pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "onnxruntime" / "capi",
+            pathlib.Path(sys.prefix)
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+            / "onnxruntime"
+            / "capi",
+            pathlib.Path(sys.prefix) / "lib" / "site-packages" / "onnxruntime" / "capi",
+        ]
+    )
+    for directory in candidate_dirs:
+        hit = _find_dylib_in_dir(directory)
+        if hit is not None:
+            return str(hit)
+    target_dir = ROOT / "target"
+    if target_dir.is_dir():
+        for pattern in (
+            "**/onnxruntime.dll",
+            "**/libonnxruntime.so",
+            "**/libonnxruntime.so.*",
+            "**/libonnxruntime.dylib",
+            "**/libonnxruntime.dylib.*",
+        ):
+            for hit in sorted(target_dir.glob(pattern)):
+                if hit.is_file():
+                    return str(hit)
     return None
 
 
@@ -103,6 +167,9 @@ _RUST_STATE: dict = {}
 def _rust_worker_init(model_path: str, sims: int, max_plies: int) -> None:
     import os
 
+    # Match the Python baseline: this benchmark compares CPU EP on both sides,
+    # never CUDA Rust vs CPU Python on a GPU box.
+    os.environ["GAMBIT_ORT_CUDA"] = "0"
     dylib = _find_dylib()
     if dylib:
         os.environ["ORT_DYLIB_PATH"] = dylib
@@ -124,6 +191,8 @@ def _rust_play_one(game_index: int) -> int:
         opening_seed=None,  # standard start: apples-to-apples with the python loop
         weight_version=0,
     )
+    if game.get("used_cuda"):
+        raise RuntimeError("rust self-play used CUDA EP; CPU-vs-CPU benchmark requires CPU")
     return int(game["ply_count"])
 
 

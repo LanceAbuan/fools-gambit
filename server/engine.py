@@ -21,6 +21,7 @@ import secrets
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -42,7 +43,14 @@ DEFAULT_STRENGTH = "curious"  # fallback for legacy rows predating games.strengt
 # exhausting RAM/CPU/GPU. Tune via config when deployment sizing is known.
 MAX_ACTIVE_SESSIONS = 64
 MAX_STOCKFISH_SESSIONS = 8
+MAX_NN_SESSIONS = model_server.NN_SEARCH_SLOTS
 MAX_ACTIVE_SESSIONS_PER_IP = config.MAX_ACTIVE_GAMES_PER_IP
+# Bounded dedicated pool for game opponent searches (NN MCTS, Stockfish
+# move, Fool demo) so gameplay never contends with the default executor used
+# by persistence/auth/reaper/stockfish stop calls.
+OPPONENT_EXECUTOR_WORKERS = 8
+_opponent_executor_instance: ThreadPoolExecutor | None = None
+_opponent_executor_lock = threading.Lock()
 _RESTORE_ORIENTATIONS = frozenset({"white", "black"})
 _RESTORE_OPPONENTS = frozenset({"fool", "stockfish", "nn"})
 _RESTORE_WINNERS = frozenset({"white", "black", "draw"})
@@ -473,12 +481,27 @@ def _push(session: Session, move: chess.Move) -> str:
     return san
 
 
+def _opponent_executor() -> ThreadPoolExecutor:
+    """Lazily create the bounded dedicated executor for opponent searches."""
+    global _opponent_executor_instance
+    with _opponent_executor_lock:
+        if _opponent_executor_instance is None:
+            _opponent_executor_instance = ThreadPoolExecutor(
+                max_workers=OPPONENT_EXECUTOR_WORKERS,
+                thread_name_prefix="fsg-opponent",
+            )
+        return _opponent_executor_instance
+
+
 def _opponent_move_sync(session: Session) -> chess.Move | None:
     """Blocking opponent move computation. Runs on a worker thread.
 
     A crashed/missing Stockfish degrades to the Fool for that move (logged) so
     a live game is never stranded; the dead process is deregistered and the
-    next move respawns if the binary is available again.
+    next move respawns if the binary is available again. NN search-slot
+    capacity is NOT a model failure and propagates as
+    :class:`model_server.SearchCapacityError` so the caller can report a
+    retryable 503 instead of silently substituting the Fool.
     """
     if session.board.is_game_over(claim_draw=True):
         return None
@@ -487,6 +510,13 @@ def _opponent_move_sync(session: Session) -> chess.Move | None:
     if session.opponent == "nn":
         try:
             return model_server.best_move(session)
+        except model_server.SearchCapacityError:
+            raise
+        except RuntimeError as exc:
+            if "capacity" in str(exc).lower():
+                raise model_server.SearchCapacityError(str(exc)) from exc
+            log.exception("nn model failed for game %s; falling back to the Fool", session.id)
+            return _fool_move(session.board)
         except Exception:
             log.exception("nn model failed for game %s; falling back to the Fool", session.id)
             return _fool_move(session.board)
@@ -512,7 +542,9 @@ async def _opponent_turn(session: Session) -> None:
     # cannot race a later mutation on the live session board.
     search_session = replace(session, board=session.board.copy(stack=False))
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(None, _opponent_move_sync, search_session)
+    future = loop.run_in_executor(
+        _opponent_executor(), _opponent_move_sync, search_session
+    )
 
     def _consume(done: asyncio.Future[Any]) -> None:
         if not done.cancelled():
@@ -521,6 +553,10 @@ async def _opponent_turn(session: Session) -> None:
     future.add_done_callback(_consume)
     try:
         reply = await asyncio.shield(future)
+    except model_server.SearchCapacityError as exc:
+        # Retryable capacity exhaustion: never substitute a Fool move into a
+        # game labelled opponent "nn".
+        raise EngineUnavailable("nn search capacity reached; retry shortly") from exc
     except asyncio.CancelledError:
         if session.opponent == "stockfish":
             with suppress(Exception):
@@ -602,6 +638,10 @@ def register_game(session: Session, *, client_ip: str | None = None) -> Session:
             sf_active = sum(1 for s in active if s.opponent == "stockfish")
             if sf_active >= MAX_STOCKFISH_SESSIONS:
                 raise EngineUnavailable("stockfish capacity reached; try The Fool")
+        if session.opponent == "nn":
+            nn_active = sum(1 for s in active if s.opponent == "nn")
+            if nn_active >= MAX_NN_SESSIONS:
+                raise EngineUnavailable("nn capacity reached; try again shortly")
         _insert_session_locked(session)
     return session
 
@@ -694,7 +734,14 @@ async def _player_move_locked(
 ) -> str:
     """Apply one human turn. Caller must hold ``session.lock``."""
     san = _apply_human_move(session, from_sq, to_sq, promotion)
-    await _opponent_turn(session)
+    try:
+        await _opponent_turn(session)
+    except EngineUnavailable:
+        # The opponent could not search (capacity). Roll the human move back
+        # so the game stays on the human's turn for a retry and is never
+        # persisted with a substitute Fool reply.
+        _pop_plies(session, 1)
+        raise
     return san
 
 
@@ -822,11 +869,25 @@ async def resign_snapshot(session: Session) -> PersistenceSnapshot:
 
 
 async def shutdown_engines() -> int:
-    """Stop every live stockfish process (app shutdown). Returns the count stopped."""
+    """Stop every live stockfish process (app shutdown). Returns the count stopped.
+
+    Each stop is isolated: one failing/cancelled session must not leave the
+    remaining Stockfish processes running. A pending cancellation is re-raised
+    only after every session has been attempted.
+    """
     stopped = 0
+    cancelled: asyncio.CancelledError | None = None
     for session in all_sessions():
-        if await stockfish.stop(session):
-            stopped += 1
+        try:
+            if await stockfish.stop(session):
+                stopped += 1
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            log.warning("shutdown: stockfish stop cancelled for game %s", session.id)
+        except BaseException:
+            log.exception("shutdown: stockfish stop failed for game %s", session.id)
+    if cancelled is not None:
+        raise cancelled
     return stopped
 
 

@@ -23,10 +23,10 @@ async function installFakeSocket(page: Page) {
             }
             if (frame.topic === 'train') {
               emit('train', 'metrics', { elo: 1234, loss: 0.25, win_rate: 0.5, games_played: 12, available: true, source: 'metrics_file', trainer_alive: true, gate_in_progress: false }, 2);
-              emit('train', 'live', { game: 1, ply: 1, move: 'e2e4', fen: '${AFTER_E4}', run_id: 'run-a', ts: Date.now() / 1000 }, 3);
-              emit('train', 'live', { game: 2, ply: 4, move: 'g1f3', fen: '${START_FEN}', run_id: 'run-a', ts: Date.now() / 1000 }, 4);
-              emit('train', 'game_end', { game: 2, result: '1-0', plies: 4, run_id: 'run-a', ts: Date.now() / 1000 }, 5);
-              emit('train', 'game_end', { game: 9, result: '0-1', plies: 9, run_id: 'run-b', ts: Date.now() / 1000 }, 6);
+              emit('train', 'live', { game: 1, ply: 1, move: 'e2e4', fen: '${AFTER_E4}', run_id: '20260101-000000', ts: Date.now() / 1000 }, 3);
+              emit('train', 'live', { game: 2, ply: 4, move: 'g1f3', fen: '${START_FEN}', run_id: '20260101-000000', ts: Date.now() / 1000 }, 4);
+              emit('train', 'game_end', { game: 2, result: '1-0', plies: 4, run_id: '20260101-000000', ts: Date.now() / 1000 }, 5);
+              emit('train', 'game_end', { game: 9, result: '0-1', plies: 9, run_id: '20251231-235959', ts: Date.now() / 1000 }, 6);
               const line = { level: 'info', message: 'dedupe-marker', line_id: 'journal-1' };
               emit('train', 'log', { ...line, replayed: true }, 7);
               emit('train', 'log', line, 8);

@@ -36,6 +36,27 @@ def load_puzzles(path: Path) -> list[dict]:
     return puzzles
 
 
+def parse_puzzle_row(puzzle) -> tuple:
+    """Validate one puzzle row and build its board; raises ValueError on bad rows."""
+    import chess
+
+    if not isinstance(puzzle, dict):
+        raise ValueError(  # noqa: TRY004 - public parser contract
+            "puzzle row must be a JSON object"
+        )
+    fen = puzzle.get("fen")
+    moves = puzzle.get("moves")
+    if not isinstance(fen, str) or not fen.strip():
+        raise ValueError("puzzle row missing string fen")
+    if (
+        not isinstance(moves, list)
+        or not moves
+        or not all(isinstance(move, str) and move for move in moves)
+    ):
+        raise ValueError("puzzle row missing non-empty moves string list")
+    return chess.Board(fen), list(moves)
+
+
 def play_puzzle(board, moves: list[str], choose_move, max_bot_plies: int = 8) -> bool:
     """Replay one puzzle; True when every bot move matches the solution.
 
@@ -95,7 +116,6 @@ def main() -> int:
         return 1
 
     sys.path.insert(0, str(ROOT))
-    import chess
     import torch
 
     from training.model import GambitNet, ModelConfig
@@ -125,14 +145,13 @@ def main() -> int:
     solved = 0
     failures = 0
     for i, puzzle in enumerate(puzzles):
-        board = chess.Board(puzzle["fen"])
-
         def choose(b):
             move = search.search(b).chosen_move
             return move
 
         try:
-            ok = play_puzzle(board, puzzle["moves"], choose)
+            board, moves = parse_puzzle_row(puzzle)
+            ok = play_puzzle(board, moves, choose)
         except Exception:  # noqa: BLE001 - a bad puzzle row must not stop the bench
             failures += 1
             continue

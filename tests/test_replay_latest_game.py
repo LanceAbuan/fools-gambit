@@ -112,3 +112,59 @@ def test_cursor_corrupt_falls_back_to_base(tmp_path):
     cursor = tmp_path / "cursor.json"
     cursor.write_text("not-json", encoding="utf-8")
     assert module.load_next_game(cursor) == 1000
+
+
+def test_replay_skips_non_object_and_non_string_payloads(tmp_path):
+    module = _load_module()
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    payloads = [
+        "[]\n",
+        "42\n",
+        '"word"\n',
+        json.dumps({"fens": "not-a-list", "ucis": ["e2e4"]}) + "\n",
+        json.dumps({"fens": [1], "ucis": [2]}) + "\n",
+        json.dumps({"fens": ["x"], "ucis": ["e2e4", "e7e5"]}) + "\n",
+        json.dumps({"fens": ["x", ""], "ucis": ["e2e4", "e7e5"]}) + "\n",
+    ]
+    for index, payload in enumerate(payloads):
+        game = processed / f"game-bad-{index}.jsonl"
+        game.write_text(payload, encoding="utf-8")
+        journal = tmp_path / f"journal-{index}.jsonl"
+        cursor = module.cursor_path_for(journal)
+        assert module.replay(game, journal, "run-x", 0.0, 1000) == 1000
+        assert not journal.exists()
+        assert module.load_next_game(cursor) == 1000
+
+
+def test_once_returns_nonzero_when_only_newest_game_is_malformed(tmp_path, monkeypatch):
+    module = _load_module()
+    run_root = tmp_path / "runs" / "scratch" / "run-x"
+    processed = run_root / "spool" / "inbox" / "processed"
+    processed.mkdir(parents=True)
+    (run_root / "run.json").write_text(
+        json.dumps({"effective_profile": {"selfplay_backend": "rust_workers"}}),
+        encoding="utf-8",
+    )
+    (processed / "game-w0-1-bad.jsonl").write_text("[]\n", encoding="utf-8")
+    journal = tmp_path / "train_log.jsonl"
+    monkeypatch.setattr(
+        module.sys,
+        "argv",
+        [
+            "replay_latest_game.py",
+            "--processed",
+            str(processed),
+            "--journal",
+            str(journal),
+            "--run-id",
+            "run-x",
+            "--pacing",
+            "0",
+            "--poll",
+            "0",
+            "--once",
+        ],
+    )
+    assert module.main() == 1
+    assert not journal.exists()

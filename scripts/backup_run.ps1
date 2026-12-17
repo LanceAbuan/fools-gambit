@@ -20,8 +20,15 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $PSBoundParameters.ContainsKey('RunId') -and $env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
 # RunId is joined into both source and destination paths: accept only a single
-# safe path segment (no separators, drive/root prefixes or dot segments).
-if (-not $RunId -or $RunId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or [System.IO.Path]::IsPathRooted($RunId)) {
+# safe path segment (no separators, drive/root prefixes, dot segments, trailing
+# dots/spaces, or Windows reserved device names such as CON/NUL/COM1).
+$runIdValid = $RunId -and
+    ($RunId -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') -and
+    (-not $RunId.EndsWith('.')) -and
+    (-not $RunId.EndsWith(' ')) -and
+    ($RunId -notmatch '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') -and
+    (-not [System.IO.Path]::IsPathRooted($RunId))
+if (-not $runIdValid) {
     [Console]::Error.WriteLine(("backup FAILED: invalid RunId: {0}" -f $RunId))
     exit 1
 }
@@ -100,11 +107,14 @@ function Copy-Verified([string]$Source, [string]$Target) {
     $sourceStream = $null
     $targetStream = $null
     $tmpHash = $null
+    [int64]$bytes = 0
+    $srcHash = $null
     try {
         # Stream-copy while hashing the exact byte snapshot we read: a live
         # append-only source may keep growing, so never compare against a
-        # second read of the live source after the copy. Verify the temp
-        # sibling's own hash/length before atomically replacing the target.
+        # second read of the live source after the copy. Close the temp handle
+        # BEFORE hashing/reopening it: Get-Sha256 reopens the sibling path and
+        # fails on Windows while the FileShare.None Create stream is still open.
         try {
             $sha = [System.Security.Cryptography.SHA256]::Create()
             $share = [System.IO.FileShare](
@@ -115,7 +125,6 @@ function Copy-Verified([string]$Source, [string]$Target) {
             )
             $targetStream = [System.IO.File]::Create($temp)
             $buffer = New-Object byte[] (1024 * 1024)
-            [int64]$bytes = 0
             while (($read = $sourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $targetStream.Write($buffer, 0, $read)
                 [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
@@ -124,19 +133,19 @@ function Copy-Verified([string]$Source, [string]$Target) {
             $targetStream.Flush()
             [void]$sha.TransformFinalBlock([byte[]]@(), 0, 0)
             $srcHash = ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant()
-            $tmp = Get-Item -LiteralPath $temp
-            if ($tmp.Length -ne $bytes) {
-                throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $bytes, $tmp.Length)
-            }
-            $tmpHash = Get-Sha256 $temp
-            if ($srcHash -ne $tmpHash) {
-                throw ("hash mismatch after copy: {0}" -f $Source)
-            }
         }
         finally {
             if ($targetStream) { $targetStream.Dispose(); $targetStream = $null }
             if ($sourceStream) { $sourceStream.Dispose(); $sourceStream = $null }
             if ($sha) { $sha.Dispose(); $sha = $null }
+        }
+        $tmp = Get-Item -LiteralPath $temp
+        if ($tmp.Length -ne $bytes) {
+            throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $bytes, $tmp.Length)
+        }
+        $tmpHash = Get-Sha256 $temp
+        if ($srcHash -ne $tmpHash) {
+            throw ("hash mismatch after copy: {0}" -f $Source)
         }
         Move-Atomic $temp $Target
     }
@@ -146,7 +155,60 @@ function Copy-Verified([string]$Source, [string]$Target) {
         }
     }
     $dst = Get-Item -LiteralPath $Target
-    return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $tmpHash }
+    return @{ name = $dst.Name; source = $Source; bytes = $dst.Length; sha256 = $tmpHash }
+}
+
+function ConvertTo-StateFileInfo([System.IO.FileInfo]$File) {
+    # state-<step>[ _<sequence>][-nobuf].pt: parse step/sequence numerically
+    # (the trainer emits retry and OOM-fallback suffixed names).
+    $step = [int64]-1
+    $sequence = [int64]-1
+    $buffered = $true
+    if ($File.BaseName -match '^state-(\d+)(?:_(\d+))?(-nobuf)?$') {
+        $step = [int64]$Matches[1]
+        $sequence = if ($Matches[2]) { [int64]$Matches[2] } else { [int64]0 }
+        $buffered = if ($Matches[3]) { $false } else { $true }
+    }
+    [pscustomobject]@{
+        File = $File
+        Step = $step
+        Sequence = $sequence
+        Buffered = $buffered
+        Name = $File.Name
+    }
+}
+
+function Get-CheckpointBackupName([string]$SourcePath) {
+    # A champion pointer may reference a checkpoint from another run with the
+    # same leaf name as one in this run. Namespace external-run checkpoints by
+    # source run id + path hash so they never overwrite or duplicate a rolling
+    # checkpoint target; same-run checkpoints keep their historical leaf name.
+    $fullPath = [System.IO.Path]::GetFullPath($SourcePath)
+    $leaf = Split-Path -Leaf $fullPath
+    $sourceDir = Split-Path -Parent $fullPath
+    $runCheckpointsFull = [System.IO.Path]::GetFullPath((Join-Path $Run 'checkpoints'))
+    if ($sourceDir.Equals($runCheckpointsFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $leaf
+    }
+    $runName = ''
+    if ((Split-Path -Leaf $sourceDir) -ieq 'checkpoints') {
+        $runDir = Split-Path -Parent $sourceDir
+        if ($runDir) { $runName = Split-Path -Leaf $runDir }
+    }
+    if (-not $runName) { $runName = Split-Path -Leaf $sourceDir }
+    $runName = ($runName -replace '[^A-Za-z0-9._-]', '_')
+    if (-not $runName) { $runName = 'external' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($fullPath.ToLowerInvariant()))
+        $shortHash = ([System.BitConverter]::ToString($digest)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+    $extension = [System.IO.Path]::GetExtension($leaf)
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+    return ("{0}__{1}-{2}{3}" -f $stem, $runName, $shortHash, $extension)
 }
 
 # Single-instance guard: overlapping backups must not race pointer/DB
@@ -314,14 +376,24 @@ try {
             }
             $champItem = Get-Item -LiteralPath $champPath
             $checkpointFiles[$champItem.FullName] = $champItem
-            $protectedCheckpointNames += $champItem.Name
+            $protectedCheckpointNames += (Get-CheckpointBackupName $champItem.FullName)
         }
         catch {
             throw ("could not resolve champion checkpoint from {0}: {1}" -f $pointerPath, $_.Exception.Message)
         }
     }
-    foreach ($ckpt in $checkpointFiles.Values) {
-        $entry = Copy-Verified $ckpt.FullName (Join-Path $Dest ("checkpoints\{0}" -f $ckpt.Name))
+    $checkpointDestinationSources = @{}
+    foreach ($ckpt in ($checkpointFiles.Values | Sort-Object FullName)) {
+        $backupCheckpointName = Get-CheckpointBackupName $ckpt.FullName
+        if ($checkpointDestinationSources.ContainsKey($backupCheckpointName)) {
+            $otherSource = $checkpointDestinationSources[$backupCheckpointName]
+            if ($otherSource -ne $ckpt.FullName) {
+                throw ("checkpoint backup name collision: {0} <- {1} and {2}" -f $backupCheckpointName, $otherSource, $ckpt.FullName)
+            }
+            continue
+        }
+        $checkpointDestinationSources[$backupCheckpointName] = $ckpt.FullName
+        $entry = Copy-Verified $ckpt.FullName (Join-Path $Dest ("checkpoints\{0}" -f $backupCheckpointName))
         if ($entry) { $manifest.files += $entry }
     }
 
@@ -387,16 +459,19 @@ try {
         }
     }
 
-    # Newest resume states (~0.7 GB each) - enough to resume from. Select by
-    # parsed numeric step, not lexicographic name.
+    # Newest resume states (~0.7 GB each) - enough to resume from. Parse
+    # step + retry sequence numerically (including -nobuf suffix) and always
+    # include the newest buffered state, matching resume preference.
     $states = Get-ChildItem (Join-Path $Run 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
-        ForEach-Object {
-            $step = [int64]-1
-            if ($_.BaseName -match '^state-(\d+)$') { $step = [int64]$Matches[1] }
-            [pscustomobject]@{ File = $_; Step = $step; Name = $_.Name }
-        } |
-        Sort-Object Step, Name | Select-Object -Last 2
-    foreach ($state in $states) {
+        ForEach-Object { ConvertTo-StateFileInfo $_ }
+    $selectedStateNames = @{}
+    foreach ($state in ($states | Sort-Object Step, Sequence, Name | Select-Object -Last 2)) {
+        $selectedStateNames[$state.Name] = $true
+    }
+    foreach ($buffered in @($states | Where-Object { $_.Buffered } | Sort-Object Step, Sequence, Name | Select-Object -Last 1)) {
+        $selectedStateNames[$buffered.Name] = $true
+    }
+    foreach ($state in @($states | Where-Object { $selectedStateNames.ContainsKey($_.Name) } | Sort-Object Step, Sequence, Name)) {
         $entry = Copy-Verified $state.File.FullName (Join-Path $Dest ("state\{0}" -f $state.Name))
         if ($entry) { $manifest.files += $entry }
     }
@@ -416,8 +491,13 @@ try {
             $pointerJson = Get-Content -LiteralPath $destinationPointer -Raw -ErrorAction Stop | ConvertFrom-Json
             $rawCheckpoint = [string]$pointerJson.checkpoint_path
             if ($rawCheckpoint) {
-                $leaf = Split-Path -Leaf ($rawCheckpoint -replace '/', '\')
-                if ($leaf) { $destinationProtectedNames += $leaf }
+                $resolvedPointerCheckpoint = if ([System.IO.Path]::IsPathRooted($rawCheckpoint)) {
+                    $rawCheckpoint
+                }
+                else {
+                    Join-Path $Root ($rawCheckpoint -replace '/', '\')
+                }
+                $destinationProtectedNames += (Get-CheckpointBackupName $resolvedPointerCheckpoint)
             }
         }
         catch {
@@ -466,12 +546,14 @@ try {
             $keepCheckpointNames[$entryName] = $true
         }
     }
-    $stateEntries = @(Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue | ForEach-Object {
-        $step = [int64]-1
-        if ($_.BaseName -match '^state-(\d+)$') { $step = [int64]$Matches[1] }
-        [pscustomobject]@{ File = $_; Step = $step; Name = $_.Name }
-    })
-    $oldStates = @($stateEntries | Sort-Object Step, Name | Select-Object -SkipLast 4 |
+    $stateEntries = @(
+        Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
+            ForEach-Object { ConvertTo-StateFileInfo $_ }
+    )
+    foreach ($buffered in @($stateEntries | Where-Object { $_.Buffered } | Sort-Object Step, Sequence, Name | Select-Object -Last 1)) {
+        $keepStateNames[$buffered.Name] = $true
+    }
+    $oldStates = @($stateEntries | Sort-Object Step, Sequence, Name | Select-Object -SkipLast 4 |
         Where-Object { -not $keepStateNames.ContainsKey($_.Name) } |
         ForEach-Object { $_.File })
     foreach ($old in $oldStates) {

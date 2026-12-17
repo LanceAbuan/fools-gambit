@@ -38,7 +38,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     try:
         analyze.startup()
         await asyncio.to_thread(db.migrate)
-        backfilled = await asyncio.to_thread(db.backfill_arena)
+        try:
+            backfilled = await asyncio.to_thread(db.backfill_arena)
+        except Exception:
+            # Startup must survive a malformed ledger row/file: log and keep
+            # serving with whatever SQLite already holds; periodic backfill
+            # retries later.
+            log.warning("startup arena backfill failed; continuing", exc_info=True)
+            backfilled = 0
         if backfilled:
             log.info("backfilled %d arena ledger row(s) at startup", backfilled)
         # Keep the mirror current while up: the trainer appends ledger rows

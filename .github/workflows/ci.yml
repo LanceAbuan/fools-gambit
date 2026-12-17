@@ -134,6 +134,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Parse PowerShell scripts
         shell: pwsh
         run: |
@@ -188,6 +192,109 @@ jobs:
           if ($LASTEXITCODE -eq 0) { Write-Error 'invalid RunId was not rejected'; exit 1 }
           # The expected rejection above left $LASTEXITCODE=1; reset it so the
           # runner's trailing native-command exit check sees success.
+          $global:LASTEXITCODE = 0
+          Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Backup non-dry-run smoke test (temp sandbox, Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP ("fg-backup-real-" + [guid]::NewGuid().ToString('N'))
+          $root = Join-Path $sandbox 'repo'
+          $dest = Join-Path $sandbox 'dest'
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $root 'scripts'), `
+            (Join-Path $root 'runs\scratch\smoke-run\checkpoints'), `
+            (Join-Path $root 'runs\scratch\smoke-run\state'), `
+            (Join-Path $root 'runs\scratch\external-run\checkpoints'), `
+            (Join-Path $root 'data'), $dest | Out-Null
+          Copy-Item 'scripts\backup_run.ps1' (Join-Path $root 'scripts\backup_run.ps1')
+
+          # Real venv + tiny SQLite database: backup_run invokes .venv python
+          # for the SQLite online-backup snapshot and quick_check.
+          python -m venv (Join-Path $root '.venv')
+          $py = Join-Path $root '.venv\Scripts\python.exe'
+          & $py -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table t(x integer)'); c.execute('insert into t values (42)'); c.commit(); c.close()" (Join-Path $root 'data\gambit.db')
+          if ($LASTEXITCODE -ne 0) { Write-Error 'failed to create smoke sqlite db'; exit 1 }
+          Set-Content -Path (Join-Path $root 'data\arena.jsonl') -Value '{}' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'data\metrics.json') -Value '{}' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\run.json') -Value '{}' -Encoding ascii
+
+          # Retry-suffixed AND -nobuf states: newest buffered state must be
+          # copied even when the newest two chronological states are nobuf.
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\state\state-000001.pt') -Value 'old' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\state\state-000002_000001.pt') -Value 'buffered-retry' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\state\state-000003_000001-nobuf.pt') -Value 'nobuf-1' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\state\state-000003_000002-nobuf.pt') -Value 'nobuf-2' -Encoding ascii
+
+          # Current-run checkpoint and external champion checkpoint reuse the
+          # same leaf name with different bytes: both must be backed up under
+          # distinct names and appear as distinct manifest entries.
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\checkpoints\ckpt-000003-0003.pt') -Value 'current-run' -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\external-run\checkpoints\ckpt-000003-0003.pt') -Value 'external-run' -Encoding ascii
+          $pointer = @{ tag = 'ckpt-000003-0003'; checkpoint_path = 'runs\scratch\external-run\checkpoints\ckpt-000003-0003.pt' } | ConvertTo-Json
+          Set-Content -Path (Join-Path $root 'runs\scratch\smoke-run\champion.json') -Value $pointer -Encoding ascii
+          Set-Content -Path (Join-Path $root 'runs\scratch\champion.json') -Value $pointer -Encoding ascii
+
+          # Seed destination clutter + existing publish targets so retention
+          # pruning and File.Replace paths are actually exercised.
+          $destRun = Join-Path $dest 'smoke-run'
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $destRun 'state'), `
+            (Join-Path $destRun 'checkpoints'), `
+            (Join-Path $destRun 'data') | Out-Null
+          for ($i = 0; $i -lt 6; $i++) {
+            Set-Content -Path (Join-Path $destRun ("state\state-000000_000{0}.pt" -f $i)) -Value 'stale' -Encoding ascii
+          }
+          for ($i = 0; $i -lt 12; $i++) {
+            Set-Content -Path (Join-Path $destRun ("checkpoints\ckpt-000000-{0:D4}.pt" -f $i)) -Value 'stale' -Encoding ascii
+          }
+          Set-Content -Path (Join-Path $destRun 'champion-run.json') -Value '{}' -Encoding ascii
+          Set-Content -Path (Join-Path $destRun 'data\gambit.db') -Value 'stale-db' -Encoding ascii
+
+          $script = Join-Path $root 'scripts\backup_run.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -RunId 'smoke-run' -Destination $dest
+          if ($LASTEXITCODE -ne 0) { Write-Error 'non-dry-run backup failed'; exit 1 }
+
+          $manifest = Get-Content -LiteralPath (Join-Path $destRun 'manifest.json') -Raw | ConvertFrom-Json
+          if ($manifest.dry_run) { Write-Error 'manifest incorrectly marked dry_run'; exit 1 }
+          $names = @($manifest.files | ForEach-Object { [string]$_.name })
+          if (@($names | Group-Object | Where-Object { $_.Count -gt 1 }).Count -gt 0) {
+            Write-Error 'manifest has duplicate names'; exit 1
+          }
+          foreach ($requiredState in @('state-000002_000001.pt', 'state-000003_000001-nobuf.pt', 'state-000003_000002-nobuf.pt')) {
+            if ($names -notcontains $requiredState) { Write-Error "missing backup state $requiredState"; exit 1 }
+          }
+          $currentEntries = @($manifest.files | Where-Object { $_.name -eq 'ckpt-000003-0003.pt' })
+          $externalEntries = @($manifest.files | Where-Object { $_.name -like 'ckpt-000003-0003__external-run-*.pt' })
+          if ($currentEntries.Count -ne 1 -or $externalEntries.Count -ne 1) {
+            Write-Error 'checkpoint manifest entries are not uniquely namespaced'; exit 1
+          }
+          foreach ($entry in @($currentEntries + $externalEntries)) {
+            $file = Join-Path $destRun ("checkpoints\{0}" -f $entry.name)
+            if (-not (Test-Path -LiteralPath $file)) { Write-Error "missing checkpoint backup $($entry.name)"; exit 1 }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+            if ($actualHash -ne [string]$entry.sha256) { Write-Error "hash mismatch $($entry.name)"; exit 1 }
+          }
+          $externalContent = (Get-Content -LiteralPath (Join-Path $destRun ("checkpoints\{0}" -f $externalEntries[0].name)) -Raw).Trim()
+          if ($externalContent -ne 'external-run') { Write-Error 'external checkpoint bytes were overwritten'; exit 1 }
+          if (Test-Path -LiteralPath (Join-Path $destRun 'state\state-000000_0000.pt')) {
+            Write-Error 'old state was not pruned'; exit 1
+          }
+          if (Test-Path -LiteralPath (Join-Path $destRun 'checkpoints\ckpt-000000-0000.pt')) {
+            Write-Error 'old checkpoint was not pruned'; exit 1
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $destRun 'champion-regime.json'))) {
+            Write-Error 'regime pointer was not published'; exit 1
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $destRun 'champion-run.json'))) {
+            Write-Error 'run pointer was not published'; exit 1
+          }
+          & $py -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); row=c.execute('PRAGMA quick_check').fetchone(); val=c.execute('select x from t').fetchone(); c.close(); sys.exit(0 if row and str(row[0]).lower()=='ok' and val and int(val[0])==42 else 1)" (Join-Path $destRun 'data\gambit.db')
+          if ($LASTEXITCODE -ne 0) { Write-Error 'sqlite snapshot validation failed'; exit 1 }
+          foreach ($badRunId in @('CON', 'smoke-run.')) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -RunId $badRunId -Destination $dest -DryRun
+            if ($LASTEXITCODE -eq 0) { Write-Error "invalid RunId $badRunId was not rejected"; exit 1 }
+          }
           $global:LASTEXITCODE = 0
           Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 

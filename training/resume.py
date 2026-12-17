@@ -50,6 +50,12 @@ from .regimes import REGIME_NAMES, RunPaths
 log = logging.getLogger(__name__)
 
 STATE_PREFIX = "state-"
+STATE_METADATA_SUFFIX = ".meta.json"
+
+
+def state_metadata_path(state_path: Path) -> Path:
+    """Sidecar beside each state file carrying plain-JSON rating metadata."""
+    return state_path.with_name(state_path.name + STATE_METADATA_SUFFIX)
 # Audit F-2: the replay buffer dominates state-file size (~26 KB/example as a
 # pickled list). Tensors persist as an npz blob: v1 planes are 0/1 (fp16-exact),
 # v2 planes stay fp32 because repetition planes contain 1/3 and 2/3, and policy
@@ -495,6 +501,7 @@ def _prune_state_files(paths: RunPaths, keep: int = STATE_FILES_TO_KEEP) -> list
     stale = [path for path in states if path not in keep_set]
     for path in stale:
         path.unlink(missing_ok=True)
+        state_metadata_path(path).unlink(missing_ok=True)
     if stale:
         log.info("[RESUME] pruned %d old state file(s); keeping newest %d", len(stale), keep)
     return stale
@@ -682,6 +689,35 @@ def save_run_state(
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+    # Plain-JSON sidecar so rating recovery (scripts/restore_champion.py) can
+    # read champion provenance without unpickling numpy RNG objects in the
+    # state file under weights_only=True. Best-effort: older/newer readers
+    # fall back to restricted pickle metadata extraction.
+    meta_path = state_metadata_path(target)
+    meta_tmp = meta_path.with_name(meta_path.name + ".tmp")
+    try:
+        with open(meta_tmp, "w", encoding="utf-8") as meta_fh:
+            json.dump(
+                {
+                    "champion_tag": champion_tag,
+                    "champion_elo": champion_elo_value,
+                    "champion_glicko": champion_glicko,
+                    "iterations_completed": int(iterations_completed),
+                    "steps": int(steps),
+                    "games_played": int(games_played),
+                    "arena_games_total": int(arena_games_total),
+                    "ts": time.time(),
+                },
+                meta_fh,
+                allow_nan=False,
+            )
+            meta_fh.flush()
+            os.fsync(meta_fh.fileno())
+        os.replace(meta_tmp, meta_path)
+    except (OSError, ValueError, TypeError) as exc:
+        log.warning("[RESUME] state metadata sidecar failed for %s: %s", target, exc)
+        with contextlib.suppress(OSError):
+            meta_tmp.unlink()
     # Prune only after the new state is durable and structurally valid. Keep
     # two, so even a semantic load failure leaves the previous resume point.
     _prune_state_files(paths)

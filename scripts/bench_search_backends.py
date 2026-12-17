@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import statistics
 import time
 from collections.abc import Callable, Sequence
 
@@ -70,7 +71,7 @@ def _bench(call: Callable[[], object], searches: int) -> float:
         for _ in range(searches):
             call()
         rounds.append(time.perf_counter() - start)
-    return min(rounds) / searches
+    return statistics.median(rounds) / searches
 
 
 def main() -> int:

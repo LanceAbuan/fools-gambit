@@ -92,6 +92,50 @@ async def _ws_close(ws: WebSocket, code: int) -> None:
         await ws.close(code=code)
 
 
+async def _close_socket_direct(ws: WebSocket, code: int) -> None:
+    """Close a socket without waiting on the shared per-socket send lock."""
+    await ws.close(code=code)
+
+
+async def _force_close_transport(ws: WebSocket, code: int) -> None:
+    """Best-effort transport close bypassing locks after a timed-out close.
+
+    Starlette's WebSocket exposes the raw ASGI ``_send`` callable; invoking it
+    directly with ``websocket.close`` avoids both the shared send lock (which a
+    stalled sibling pump might still hold) and a wedged ``close()`` state
+    machine. Non-Starlette/test doubles without ``_send`` are left alone.
+    """
+    send = getattr(ws, "_send", None)
+    if not callable(send):
+        return
+    try:
+        await asyncio.wait_for(
+            send({"type": "websocket.close", "code": code}),
+            timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        log.debug("hub: force transport close failed", exc_info=True)
+
+
+async def _cancel_and_await_tasks(
+    tasks: list[asyncio.Task[Any]], *, timeout: float | None = None
+) -> None:
+    """Cancel tasks and await their termination (bounded when ``timeout`` set)."""
+    current = asyncio.current_task()
+    pending = [task for task in tasks if task is not current and not task.done()]
+    for task in pending:
+        task.cancel()
+    if not pending:
+        return
+    done, still = await asyncio.wait(pending, timeout=timeout)
+    for task in still:
+        task.cancel()
+    for task in done:
+        if not task.cancelled():
+            with suppress(Exception):
+                task.result()
+
+
 def train_feed_lock() -> asyncio.Lock:
     """The train-feed handoff lock for the running event loop."""
     loop = asyncio.get_running_loop()
@@ -326,6 +370,30 @@ class Hub:
                     except Exception:
                         log.debug("hub: pump task stop failed", exc_info=True)
 
+    async def unsubscribe_all(self, ws: WebSocket) -> None:
+        """Remove every topic subscription for one socket (overflow drop).
+
+        Cancels all of the socket's pumps without touching the shared send
+        lock, so a stalled sibling topic pump can never keep the socket
+        registered or its admission slot alive.
+        """
+        pump_tasks: list[asyncio.Task[Any]] = []
+        async with self._lock:
+            for topic in list(self._subs):
+                connections = self._subs[topic]
+                sub = connections.pop(ws, None)
+                if sub is None:
+                    continue
+                if not connections:
+                    self._subs.pop(topic, None)
+                    if topic.startswith("game:"):
+                        self._seq.pop(topic, None)
+                if sub.task is not None:
+                    pump_tasks.append(sub.task)
+        await _cancel_and_await_tasks(
+            pump_tasks, timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+        )
+
     async def reserve_seq(self, topic: str) -> int:
         """Allocate the next per-topic sequence number.
 
@@ -364,21 +432,26 @@ class Hub:
             # cancelled; `wait_for` + `except Exception` keep a wedged
             # transport from leaking this task.
             async def _drop() -> None:
-                await self.unsubscribe(topic, sub.ws)
+                # Remove ALL topics for the dropped socket (not just the
+                # overflowing one): sibling pumps must not stay registered or
+                # keep holding the shared send lock after the drop.
+                await self.unsubscribe_all(sub.ws)
                 log.warning(
                     "hub: closing dropped %s transport with code %d",
                     topic, OVERFLOW_CLOSE_CODE,
                 )
                 try:
                     await asyncio.wait_for(
-                        _ws_close(sub.ws, OVERFLOW_CLOSE_CODE),
+                        _close_socket_direct(sub.ws, OVERFLOW_CLOSE_CODE),
                         timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
                     )
                 except Exception:
                     log.warning(
-                        "hub: close of dropped %s transport failed or timed out (code %d)",
+                        "hub: close of dropped %s transport failed or timed out (code %d); forcing transport close",
                         topic, OVERFLOW_CLOSE_CODE, exc_info=True,
                     )
+                    with suppress(Exception):
+                        await _force_close_transport(sub.ws, OVERFLOW_CLOSE_CODE)
 
             if task is not None:
                 task.cancel()
@@ -480,11 +553,15 @@ class Hub:
                 sub for connections in self._subs.values() for sub in connections.values()
             ]
             self._subs.clear()
+            drop_tasks = list(self._drop_tasks)
             for topic in [name for name in self._seq if name.startswith("game:")]:
                 self._seq.pop(topic, None)
-        for sub in subscribers:
-            if sub.task is not None:
-                sub.task.cancel()
+        tasks: list[asyncio.Task[Any]] = [
+            sub.task for sub in subscribers if sub.task is not None
+        ]
+        tasks.extend(drop_tasks)
+        await _cancel_and_await_tasks(tasks, timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS)
+        self._drop_tasks.clear()
         with _conn_lock:
             _connections_total = 0
             _connections_by_ip.clear()

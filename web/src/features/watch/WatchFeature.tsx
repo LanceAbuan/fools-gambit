@@ -21,6 +21,7 @@ export function WatchFeature() {
   const connection = CONNECTION[feed.connection];
   const source = feed.metrics?.source;
   const available = feed.metrics?.available;
+  const runId = feed.runId && feed.runId.trim().length > 0 ? feed.runId : null;
 
   return (
     <div className="page watch-page">
@@ -48,8 +49,8 @@ export function WatchFeature() {
           </div>
           <div className="feature-status-cell">
             <span className="label">Run</span>
-            <span className="feature-status-cell__value mono" title={feed.runId ?? undefined}>
-              {feed.runId ?? '—'}
+            <span className="feature-status-cell__value mono" title={runId ?? undefined}>
+              {runId ?? '—'}
             </span>
           </div>
           <div className="feature-status-cell">
@@ -73,7 +74,7 @@ export function WatchFeature() {
             activeTotal={feed.activeTotal}
             staleHidden={feed.staleHidden}
             connection={feed.connection}
-            runId={feed.runId}
+            runId={runId}
             metrics={feed.metrics}
             onReconnect={feed.reconnect}
           />

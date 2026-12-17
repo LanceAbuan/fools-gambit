@@ -161,14 +161,23 @@ def replay(path: Path, journal: Path, run_id: str, pacing: float, game_no: int) 
     try:
         with open(path, encoding="utf-8") as fh:
             rec = json.loads(fh.readline())
-    except (OSError, json.JSONDecodeError) as exc:
+        if not isinstance(rec, dict):
+            raise ValueError(  # noqa: TRY004 - handled by the replay error path
+                f"record must be a JSON object, got {type(rec).__name__}"
+            )
+        fens = rec.get("fens")
+        ucis = rec.get("ucis")
+        if (
+            not isinstance(fens, list)
+            or not isinstance(ucis, list)
+            or not fens
+            or len(fens) != len(ucis)
+            or not all(isinstance(fen, str) and fen for fen in fens)
+            or not all(isinstance(uci, str) and uci for uci in ucis)
+        ):
+            raise ValueError("bad fens/ucis")
+    except (OSError, ValueError, TypeError) as exc:
         print(f"[replay] skip {path.name}: {exc}", flush=True)
-        return game_no
-
-    fens = rec.get("fens") or []
-    ucis = rec.get("ucis") or []
-    if not fens or len(fens) != len(ucis):
-        print(f"[replay] skip {path.name}: bad fens/ucis", flush=True)
         return game_no
 
     result = str(rec.get("result") or "1/2-1/2")
@@ -265,10 +274,15 @@ def main() -> int:
         if fresh:
             for game in fresh:
                 seen.add(game.name)
+                previous_game_no = game_no
                 game_no = replay(game, journal, args.run_id, args.pacing, game_no)
-                replayed_any = True
-                if args.once:
-                    return 0
+                if game_no != previous_game_no:
+                    replayed_any = True
+                    if args.once:
+                        return 0
+            if args.once and not replayed_any:
+                print("[replay] no replayable finished games in the spool yet", file=sys.stderr)
+                return 1
         elif args.once and not replayed_any:
             print("[replay] no finished games in the spool yet", file=sys.stderr)
             return 1
