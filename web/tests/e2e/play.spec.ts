@@ -109,6 +109,60 @@ test('black ownership uses the server orientation and opening reply', async ({ p
   await expect(page.getByRole('button', { name: /^e7, black pawn/ })).toBeVisible();
 });
 
+test('failed state fetch preserves the created game and offers explicit reload', async ({ page }) => {
+  await mockHealth(page);
+  await mockSocket(page);
+  let newCalls = 0;
+  let stateCalls = 0;
+  const tokens: Array<string | undefined> = [];
+  await page.route('**/api/play/new', (route) => {
+    newCalls += 1;
+    return route.fulfill({
+      json: {
+        game_id: 'g1',
+        fen: START_FEN,
+        orientation: 'white',
+        play_token: 'test-token',
+      },
+    });
+  });
+  await page.route('**/api/play/g1', (route) => {
+    stateCalls += 1;
+    tokens.push(route.request().headers()['x-play-token']);
+    if (stateCalls <= 2) {
+      return route.fulfill({ status: 503, json: { detail: 'state temporarily unavailable' } });
+    }
+    return route.fulfill({ json: gameState() });
+  });
+
+  await page.goto('/play');
+  await page.getByRole('button', { name: 'Start game' }).click();
+  const retryButton = page.getByRole('button', { name: 'Retry loading game' });
+  await expect(retryButton).toBeVisible();
+  await retryButton.click();
+  await expect(page.getByRole('group', { name: 'Chess board' })).toBeVisible();
+  expect(newCalls).toBe(1);
+  expect(stateCalls).toBeGreaterThanOrEqual(3);
+  expect(tokens.every((token) => token === 'test-token')).toBe(true);
+});
+
+test('dismissed error stays dismissed after navigating away and back', async ({ page }) => {
+  await mockHealth(page);
+  await mockSocket(page);
+  await page.route('**/api/play/new', (route) =>
+    route.fulfill({ status: 503, json: { detail: 'stockfish binary not found' } }),
+  );
+  await page.goto('/play');
+  await page.getByRole('button', { name: 'Stockfish' }).click();
+  await page.getByRole('button', { name: 'Start game' }).click();
+  await expect(page.getByText(/stockfish binary not found/i)).toBeVisible();
+  await page.getByRole('button', { name: 'Dismiss error' }).click();
+  await expect(page.getByText(/stockfish binary not found/i)).toHaveCount(0);
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Home', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Play', exact: true }).click();
+  await expect(page.getByText(/stockfish binary not found/i)).toHaveCount(0);
+});
+
 test('unavailable opponents are disabled from health and API errors', async ({ page }) => {
   await mockHealth(page, false);
   await mockSocket(page);

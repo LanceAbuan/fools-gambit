@@ -46,15 +46,23 @@ export function AppShell() {
   const socketState = useSessionStore((state) => state.socketState);
   const status = SOCKET_STATUS[socketState];
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuOpenRef = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const previousPath = useRef(location.pathname);
   const closeMenu = useCallback((restoreFocus = false) => {
+    if (!menuOpenRef.current) return;
+    menuOpenRef.current = false;
     setMenuOpen(false);
     if (restoreFocus) toggleRef.current?.focus();
   }, []);
 
   useEffect(() => {
+    menuOpenRef.current = menuOpen;
+  }, [menuOpen]);
+
+  useEffect(() => {
+    menuOpenRef.current = false;
     setMenuOpen(false);
     document.title = routeTitle(location.pathname);
     if (previousPath.current !== location.pathname) {
@@ -96,7 +104,13 @@ export function AppShell() {
             className="app-nav-toggle"
             aria-expanded={menuOpen}
             aria-controls="primary-nav"
-            onClick={() => setMenuOpen((open) => !open)}
+            onClick={() =>
+              setMenuOpen((open) => {
+                const next = !open;
+                menuOpenRef.current = next;
+                return next;
+              })
+            }
           >
             {menuOpen ? <X size={18} aria-hidden="true" /> : <Menu size={18} aria-hidden="true" />}
             <span>{menuOpen ? 'Close' : 'Menu'}</span>
