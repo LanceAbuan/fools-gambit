@@ -1258,7 +1258,8 @@ mod tests {
         let legal = root.legal_moves_python_order();
         let mut tree = Tree::new();
         let (logits, _values) = evaluator.evaluate(std::slice::from_ref(root));
-        expand(&mut tree, tree.root(), &legal, &logits[..POLICY_MOVES], None, cfg);
+        let root_node = tree.root();
+        expand(&mut tree, root_node, &legal, &logits[..POLICY_MOVES], None, cfg);
         for _ in 0..cfg.num_simulations {
             let mut pos = *root;
             let mut node = tree.root();
