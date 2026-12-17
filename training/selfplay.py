@@ -818,7 +818,7 @@ class SearchConfig:
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"{name} must be a finite number, got {value!r}")
+                raise TypeError(f"{name} must be a finite number, got {value!r}")
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name} must be finite, got {value!r}")
         if self.cpuct < 0.0:

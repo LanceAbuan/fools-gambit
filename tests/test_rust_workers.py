@@ -116,7 +116,13 @@ def test_profile_rejects_unknown_backend():
 def test_profile_rejects_rust_workers_incompatible_heads():
     from training.model import ModelConfig
 
-    base = dict(in_channels=104, num_blocks=1, filters=8, value_channels=4, value_fc=16)
+    base = {
+        "in_channels": 104,
+        "num_blocks": 1,
+        "filters": 8,
+        "value_channels": 4,
+        "value_fc": 16,
+    }
     with pytest.raises(ValueError, match="rust_workers"):
         TrainingProfile(
             name="t",
@@ -529,13 +535,20 @@ def test_rust_startup_rejects_missing_or_corrupt_pointer_model(tmp_path, monkeyp
 
         seen: dict[str, object] = {}
 
-        def stop_after_check(spool_dir, want, **kwargs):
-            pointer = read_model_pointer(onnx_dir)
+        def stop_after_check(
+            spool_dir,
+            want,
+            *,
+            _onnx_dir=onnx_dir,
+            _seen=seen,
+            **kwargs,
+        ):
+            pointer = read_model_pointer(_onnx_dir)
             assert pointer is not None
             assert pointer.weight_version == 0
             assert pointer.path.is_file()
-            watcher = ModelWatcher(onnx_dir)
-            seen["pointer"] = watcher.current()
+            watcher = ModelWatcher(_onnx_dir)
+            _seen["pointer"] = watcher.current()
             raise RuntimeError("stop-after-pointer-check")
 
         monkeypatch.setattr(pipeline, "collect_from_spool", stop_after_check)

@@ -1617,10 +1617,9 @@ def run_training(
                     weight_version=expected_version,
                 )
             except Exception:
-                log.error(
+                log.exception(
                     "[RUST-EXPORT] initial export v%d failed; aborting before collect",
                     expected_version,
-                    exc_info=True,
                 )
                 raise
             current_weight_version = pointer.weight_version
