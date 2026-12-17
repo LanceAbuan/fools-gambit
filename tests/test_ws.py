@@ -87,7 +87,7 @@ def test_malformed_json_rejected_without_traceback(client):
 
 def test_deeply_nested_and_huge_int_json_rejected_without_traceback(client):
     with client.websocket_connect("/ws") as ws:
-        for payload in ("[" * 2000 + "]" * 2000, "9" * 5000):
+        for payload in ("[" * 5000 + "]" * 5000, "9" * 5000):
             ws.send_text(payload)
             msg = ws.receive_json()
             assert msg["type"] == "error"
