@@ -60,8 +60,9 @@ def test_watchdog_logs_off_the_return_stream_and_skips_python_fleet() -> None:
 
 def test_watchdog_supervises_current_and_legacy_trainer_entrypoints() -> None:
     text = (ROOT / "scripts" / "watchdog.ps1").read_text(encoding="utf-8")
-    assert "*launch_night.py*" in text
-    assert "*train.py*" in text
+    assert "*scripts\\launch_night.py*" in text
+    assert "*scripts/train.py*" in text
+    assert "*scripts\\bench_train.py*" not in text
 
 
 def test_fleet_and_feeder_launchers_use_configurable_run_id() -> None:
@@ -162,6 +163,9 @@ def test_ci_exercises_onnx_and_windows_scripts() -> None:
     assert "FSG_REQUIRE_ORT=1" in text
     assert "windows-latest" in text
     assert "Parser]::ParseFile" in text
+    assert "cargo test --manifest-path gambit_core/Cargo.toml --features onnx" in text
+    assert "cargo clippy --manifest-path gambit_core/Cargo.toml --features onnx" in text
+    assert "ORT_DYLIB_PATH" in text
 
 
 def test_watchdog_round5_stage_timeout_run_scoping_and_tree_kill() -> None:
@@ -203,6 +207,12 @@ def test_backup_round5_atomic_replace_and_staged_publication() -> None:
     assert text.index("staged backup artifact missing before publish") > text.index(
         "$states = Get-ChildItem"
     )
+    # Retention pruning happens only after the new manifest is published.
+    assert text.index("$oldStates = Get-ChildItem") > text.index(
+        "Move-Atomic $manifestTemp $manifestPath"
+    )
+    # Destination pointer snapshots keep their referenced checkpoints protected.
+    assert "$destinationProtectedNames" in text
 
 
 def test_rust_worker_salt_and_ort_flat_dylib_lookup() -> None:

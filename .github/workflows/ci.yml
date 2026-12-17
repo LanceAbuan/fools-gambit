@@ -107,11 +107,21 @@ jobs:
         with:
           workspaces: gambit_core
 
-      - name: Tests (cargo test)
-        run: cargo test --manifest-path gambit_core/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
 
-      - name: Lint (clippy)
-        run: cargo clippy --manifest-path gambit_core/Cargo.toml --all-targets -- -D warnings
+      - name: Install onnxruntime for the ORT fixture gate
+        run: python -m pip install --disable-pip-version-check onnxruntime
+
+      - name: Tests (cargo test, onnx feature)
+        run: |
+          ORT_DYLIB_PATH="$(python -c "import onnxruntime, pathlib; capi=pathlib.Path(onnxruntime.__file__).resolve().parent/'capi'; print(next(p for p in sorted(capi.glob('libonnxruntime.so*')) if p.is_file()))")"
+          export ORT_DYLIB_PATH
+          cargo test --manifest-path gambit_core/Cargo.toml --features onnx
+
+      - name: Lint (clippy, onnx feature)
+        run: cargo clippy --manifest-path gambit_core/Cargo.toml --features onnx --all-targets -- -D warnings
 
   windows-scripts:
     name: Windows scripts (PowerShell + launcher tests)
