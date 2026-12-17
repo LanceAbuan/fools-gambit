@@ -327,3 +327,41 @@ def test_idle_topic_fanout_is_cheap():
         assert eager.received[0]["seq"] == 2  # stream stays monotonic
 
     asyncio.run(scenario())
+
+
+def test_game_topic_seq_entries_are_ephemeral():
+    """Abandoned game broadcasts and finished subscriptions cannot grow _seq."""
+
+    async def scenario() -> None:
+        hub = Hub()
+        for i in range(20):
+            await hub.send(f"game:g{i}", "state", {})
+        assert not [name for name in hub._seq if name.startswith("game:")]
+
+        eager = _EagerSocket()
+        await hub.subscribe_snapshot("game:g0", eager, "state", {})
+        await hub.send("game:g0", "position", {})
+        await asyncio.sleep(0.05)
+        assert "game:g0" in hub._seq
+        await hub.unsubscribe("game:g0", eager)
+        assert "game:g0" not in hub._seq
+
+        await hub.subscribe("train", eager)
+        await hub.send("train", "log", {})
+        await hub.unsubscribe("train", eager)
+        assert hub._seq.get("train", 0) >= 1
+
+    asyncio.run(scenario())
+
+
+def test_reject_send_timeout_becomes_disconnect(monkeypatch: pytest.MonkeyPatch):
+    class StuckSocket:
+        async def send_json(self, message: dict) -> None:
+            await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        monkeypatch.setattr(ws_mod, "OVERFLOW_CLOSE_TIMEOUT_SECONDS", 0.02)
+        with pytest.raises(ws_mod.WebSocketDisconnect):
+            await ws_mod._reject(StuckSocket(), "malformed JSON")
+
+    asyncio.run(scenario())

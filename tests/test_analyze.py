@@ -569,6 +569,31 @@ def test_stockfish_analyze_sync_bounds_lock_wait(monkeypatch: pytest.MonkeyPatch
         analyze._SF_LOCK.release()
 
 
+def test_collect_lines_reports_watchdog_timeout_not_engine_termination(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import time
+
+    analyze.reset_for_tests()
+    monkeypatch.setattr(analyze, "ANALYSIS_HARD_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(analyze, "_close_hard", lambda engine: None)
+
+    class EngineKilledByWatchdog:
+        def analysis(self, board, limit, multipv):
+            class Ctx:
+                def __enter__(self):
+                    time.sleep(0.08)
+                    raise chess.engine.EngineTerminatedError("engine process died")
+
+                def __exit__(self, *args):
+                    return False
+
+            return Ctx()
+
+    with pytest.raises(TimeoutError, match="stockfish analysis timed out"):
+        analyze._collect_lines(EngineKilledByWatchdog(), chess.Board(), 6, 1)
+
+
 def test_pop_engine_leaves_engine_when_lock_is_busy(monkeypatch: pytest.MonkeyPatch):
     analyze.reset_for_tests()
     marker = object()

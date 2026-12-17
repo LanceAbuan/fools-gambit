@@ -94,6 +94,27 @@ def test_client_key_uses_persisted_hmac_secret(tmp_path, monkeypatch):
         engine.reset_for_tests()
 
 
+def test_legacy_sha_client_key_counts_toward_ip_admission_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "legacykey.db")
+    monkeypatch.delenv("FSG_CLIENT_KEY_SECRET", raising=False)
+    engine.reset_for_tests()
+    try:
+        legacy = engine.Session(
+            id="legacy01",
+            kind="play",
+            orientation="white",
+            opponent="fool",
+            client_key=engine.legacy_client_key_for("203.0.113.7"),
+        )
+        with engine._lock:
+            engine._sessions[legacy.id] = legacy
+        monkeypatch.setattr(engine, "MAX_ACTIVE_SESSIONS_PER_IP", 1)
+        with pytest.raises(engine.EngineUnavailable, match="too many active games"):
+            engine.create_game("white", "fool", client_ip="203.0.113.7")
+    finally:
+        engine.reset_for_tests()
+
+
 def test_failed_opening_reply_discards_session(client, monkeypatch):
     async def boom(_session):
         raise engine.EngineUnavailable("boom")

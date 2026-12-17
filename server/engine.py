@@ -119,6 +119,13 @@ def client_key_for(client_ip: str | None) -> str | None:
     return digest.hexdigest()
 
 
+def legacy_client_key_for(client_ip: str | None) -> str | None:
+    """Pre-HMAC bare client hash still stored on restored round-4 rows."""
+    if not client_ip:
+        return None
+    return hashlib.sha256(client_ip.encode("utf-8")).hexdigest()
+
+
 def verify_play_token(session: Session, token: str | None) -> bool:
     """Constant-time capability check.
 
@@ -488,6 +495,7 @@ def create_game(
     orientation = color if color != "random" else random.choice(["white", "black"])
     token = new_play_token()
     client_key = client_key_for(client_ip)
+    legacy_client_key = legacy_client_key_for(client_ip)
     session = Session(
         id=uuid.uuid4().hex[:12],
         kind="play",
@@ -504,7 +512,13 @@ def create_game(
         if len(active) >= MAX_ACTIVE_SESSIONS:
             raise EngineUnavailable("server is at active-game capacity")
         if client_key is not None:
-            same_client = sum(1 for s in active if s.client_key == client_key)
+            # Restored round-4 rows carry the bare sha256(client_ip); count
+            # them alongside new HMAC rows so a deploy/restart cannot double a
+            # client's per-IP active-game allowance.
+            accepted_keys = {client_key}
+            if legacy_client_key is not None:
+                accepted_keys.add(legacy_client_key)
+            same_client = sum(1 for s in active if s.client_key in accepted_keys)
             if same_client >= MAX_ACTIVE_SESSIONS_PER_IP:
                 raise EngineUnavailable("too many active games for this client")
         if opponent == "stockfish":
