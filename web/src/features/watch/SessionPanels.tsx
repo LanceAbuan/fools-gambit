@@ -80,7 +80,9 @@ export function FinishesPanel({
           {finishes.map((slot) => (
             <li className="watch-finish-row" key={slot.key}>
               <span className="label feature-section__meta">{formatClock(toEpochMs(slot.endedAt))}</span>
-              <span className="mono">Game {slot.game} · run {slot.runId}</span>
+              <span className="mono">
+                Game {slot.game} · {slot.runId ? `run ${slot.runId}` : 'legacy run'}
+              </span>
               <span className="watch-finish-row__result mono">
                 {slot.result ?? 'finished'}{typeof slot.plies === 'number' ? ` · ${slot.plies} plies` : ''}
               </span>

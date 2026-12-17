@@ -54,6 +54,7 @@ export function createWatchStore() {
             live: liveRunReducer(state.live, {
               type: 'live',
               payload: parsed.data,
+              // receivedAt is local freshness only; run ordering uses payload.ts.
               receivedAt: Date.now(),
             }),
           }));
@@ -67,6 +68,7 @@ export function createWatchStore() {
             live: liveRunReducer(state.live, {
               type: 'game_end',
               payload: parsed.data,
+              // receivedAt is local freshness only; run ordering uses payload.ts.
               receivedAt: Date.now(),
             }),
           }));

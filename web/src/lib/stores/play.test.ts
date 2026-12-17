@@ -459,4 +459,89 @@ describe('play store round-6 recovery', () => {
     resolveMove(g1);
     await expect(moving).resolves.toBe(true);
   });
+
+  it('resyncs authoritative state and restores playing after a failed mutation', async () => {
+    const g1 = { ...game, game_id: 'g1' };
+    const authoritative = {
+      ...game,
+      game_id: 'g1',
+      fen: 'authoritative-fen',
+      moves: ['e4'],
+      last_move: 'e2e4',
+    };
+    const newGame = vi.fn(async () => ({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white' as const,
+      play_token: 'tok',
+    }));
+    const getGameState = vi
+      .fn()
+      .mockResolvedValueOnce(g1)
+      .mockResolvedValueOnce(authoritative);
+    const move = vi.fn(async () => {
+      throw new Error('illegal move');
+    });
+    const store = createPlayStore({
+      newGame,
+      getGameState,
+      move,
+    } as unknown as ApiClient).store;
+
+    await store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' });
+    expect(store.getState().status).toBe('playing');
+
+    await expect(store.getState().move({ from: 'e2', to: 'e4' })).resolves.toBe(false);
+    expect(getGameState).toHaveBeenCalledTimes(2);
+    expect(getGameState.mock.calls[1]?.[2]).toEqual({ timeoutMs: 10_000 });
+    expect(store.getState().game).toEqual(authoritative);
+    expect(store.getState().status).toBe('playing');
+    expect(store.getState().error).toBe('illegal move');
+  });
+
+  it('keeps the board locked on failed resync until syncGame recovers it', async () => {
+    const g1 = { ...game, game_id: 'g1' };
+    const authoritative = {
+      ...game,
+      game_id: 'g1',
+      fen: 'authoritative-fen',
+      moves: ['e4'],
+      last_move: 'e2e4',
+    };
+    const newGame = vi.fn(async () => ({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white' as const,
+      play_token: 'tok',
+    }));
+    const getGameState = vi
+      .fn()
+      .mockResolvedValueOnce(g1)
+      .mockRejectedValueOnce(new Error('resync unavailable'))
+      .mockResolvedValueOnce(authoritative);
+    const undo = vi.fn(async () => {
+      throw new Error('undo rejected');
+    });
+    const store = createPlayStore({
+      newGame,
+      getGameState,
+      undo,
+    } as unknown as ApiClient).store;
+
+    await store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' });
+    await expect(store.getState().undo()).resolves.toBe(false);
+    expect(getGameState).toHaveBeenCalledTimes(2);
+    expect(store.getState().status).toBe('error');
+    expect(store.getState().game).toEqual(g1);
+    expect(store.getState().error).toBe('undo rejected');
+
+    // Stale error state blocks further mutations until the authoritative sync.
+    await expect(store.getState().undo()).resolves.toBe(false);
+    expect(undo).toHaveBeenCalledTimes(1);
+
+    await expect(store.getState().syncGame('g1')).resolves.toBe(true);
+    expect(getGameState).toHaveBeenCalledTimes(3);
+    expect(store.getState().game).toEqual(authoritative);
+    expect(store.getState().status).toBe('playing');
+  });
 });
