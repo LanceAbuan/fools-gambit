@@ -317,9 +317,9 @@ def validate_profile_signature(
         if key in saved and key in current:
             if saved.get(key) != current.get(key):
                 drifted.append(key)
-        elif key in saved:
-            drifted.append(key)
-        elif key in documented_defaults and current.get(key) != documented_defaults[key]:
+        elif key in saved or (
+            key in documented_defaults and current.get(key) != documented_defaults[key]
+        ):
             drifted.append(key)
     if drifted:
         log.warning("[RESUME] profile drift on non-strict keys: %s", ", ".join(sorted(drifted)))

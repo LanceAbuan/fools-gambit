@@ -317,7 +317,7 @@ def build_from_run(
     for state_path in states:
         try:
             state = torch.load(state_path, map_location="cpu", weights_only=False)
-        except Exception:
+        except Exception:  # noqa: BLE001, S112 - skip unreadable state candidates
             continue
         if not isinstance(state, dict):
             continue
