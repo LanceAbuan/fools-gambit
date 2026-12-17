@@ -75,6 +75,25 @@ def test_cookie_secure_policy(monkeypatch):
     assert cookie_secure(https) is False
 
 
+def test_client_key_uses_persisted_hmac_secret(tmp_path, monkeypatch):
+    import hashlib
+
+    from server import engine
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "clientkey.db")
+    monkeypatch.delenv("FSG_CLIENT_KEY_SECRET", raising=False)
+    engine.reset_for_tests()
+    try:
+        key = engine.client_key_for("203.0.113.5")
+        assert key is not None
+        assert key != hashlib.sha256(b"203.0.113.5").hexdigest()
+        assert (tmp_path / "clientkey.db.client_key_secret").is_file()
+        engine.reset_for_tests()
+        assert engine.client_key_for("203.0.113.5") == key
+    finally:
+        engine.reset_for_tests()
+
+
 def test_failed_opening_reply_discards_session(client, monkeypatch):
     async def boom(_session):
         raise engine.EngineUnavailable("boom")

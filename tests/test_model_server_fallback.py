@@ -210,6 +210,73 @@ def test_failed_manifest_cache_invalidates_on_artifact_change(monkeypatch, tmp_p
     assert attempts["n"] == 2
 
 
+def test_transient_manifest_failure_with_fallback_retries_manifest(monkeypatch):
+    manifest = _ref("1" * 64, "manifest", "manifest-recovered")
+    legacy = _ref("legacy:scratch:old:abc", "legacy", "legacy-champion")
+    manifest_attempts = {"n": 0}
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.source == "manifest":
+            manifest_attempts["n"] += 1
+            if manifest_attempts["n"] == 1:
+                raise OSError("temporary busy")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [legacy])
+
+    server = model_server.ModelServer()
+    first = server.current()
+    assert first is not None and first.tag == "legacy-champion"
+    # The transient manifest failure must not cache the fallback: retry now.
+    recovered = server.current()
+    assert recovered is not None and recovered.tag == "manifest-recovered"
+    assert manifest_attempts["n"] == 2
+    assert loads == [manifest.model_id, legacy.model_id, manifest.model_id]
+
+
+def test_transient_fallback_failure_not_cached_when_manifest_permanent(monkeypatch):
+    manifest = _ref("2" * 64, "manifest", "broken-manifest")
+    legacy = _ref("legacy:scratch:new:333", "legacy", "legacy-new")
+    legacy_attempts = {"n": 0}
+    loads: list[str] = []
+
+    def fake_load(ref: ModelRef) -> model_server.Champion:
+        loads.append(ref.model_id)
+        if ref.source == "manifest":
+            raise ValueError("sha256 mismatch")
+        legacy_attempts["n"] += 1
+        if legacy_attempts["n"] == 1:
+            raise OSError("temporary fallback read failure")
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", fake_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [legacy])
+
+    server = model_server.ModelServer()
+    assert server.current() is None
+    served = server.current()
+    assert served is not None and served.tag == "legacy-new"
+    assert loads.count(manifest.model_id) == 2
+    assert loads.count(legacy.model_id) == 2
+
+
+def test_transient_runtime_errors_are_not_permanent():
+    assert not model_server.ModelServer._permanent_load_error(
+        RuntimeError("CUDA out of memory while loading checkpoint")
+    )
+    assert not model_server.ModelServer._permanent_load_error(
+        RuntimeError("device-side assert triggered")
+    )
+    assert model_server.ModelServer._permanent_load_error(
+        RuntimeError("PytorchStreamReader failed reading zip archive")
+    )
+
+
 def test_broken_manifest_fallback_refreshes_on_newer_legacy(monkeypatch):
     broken = _ref("a" * 64, "manifest", "broken-manifest")
     old_legacy = _ref("legacy:scratch:old:111", "legacy", "legacy-old")

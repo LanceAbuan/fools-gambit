@@ -58,7 +58,10 @@ def _header_values(headers: Mapping[str, Any], name: str) -> list[str] | None:
     """
     getlist = getattr(headers, "getlist", None)
     if callable(getlist):
-        return [str(value) for value in getlist(name)]
+        values = [str(value) for value in getlist(name)]
+        # Starlette's Headers.getlist returns [] for an absent header; callers
+        # treat None as absent and a present-but-blank header as fail-closed.
+        return values or None
     matches: list[str] = []
     found = False
     for key, value in headers.items():
@@ -103,14 +106,16 @@ def resolve_client_ip(peer: str | None, headers: Mapping[str, Any] | None) -> st
         return peer_norm
 
     cf_values = _header_values(headers, "cf-connecting-ip")
-    if cf_values is not None and any(value.strip() for value in cf_values):
-        # A trusted proxy overwrites CF-Connecting-IP as a single header line;
-        # duplicates indicate smuggling/appending ambiguity -> fail closed.
+    if cf_values is not None:
+        # A trusted proxy overwrites CF-Connecting-IP as a single valid header
+        # line. Duplicates, blank values, or malformed values indicate
+        # ambiguity/smuggling and must fail closed rather than fall through to
+        # a client-controlled X-Forwarded-For.
         if len(cf_values) != 1:
             return peer_norm
         cf_ip = _normalize(cf_values[0])
         if cf_ip is None:
-            return peer_norm  # fail closed on a malformed trusted header
+            return peer_norm
         return cf_ip
 
     forwarded_values = _header_values(headers, "x-forwarded-for")

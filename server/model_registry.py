@@ -464,11 +464,15 @@ def resolve_onnx_export(
         exported_at=pointer.exported_at,
     )
     if verify:
-        if not pointer.path.is_file():
-            log.warning("onnx pointer names a missing file: %s", pointer.path)
-            return None
-        if _sha256_file(pointer.path) != pointer.sha256:
-            log.warning("onnx export hash mismatch: %s", pointer.path)
+        try:
+            if not pointer.path.is_file():
+                log.warning("onnx pointer names a missing file: %s", pointer.path)
+                return None
+            if _sha256_file(pointer.path) != pointer.sha256:
+                log.warning("onnx export hash mismatch: %s", pointer.path)
+                return None
+        except OSError as exc:
+            log.warning("onnx export unreadable: %s (%s)", pointer.path, exc)
             return None
     return ref
 

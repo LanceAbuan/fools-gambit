@@ -271,12 +271,34 @@ class ModelServer:
                 TypeError,
                 FileNotFoundError,
                 EOFError,
-                RuntimeError,
                 zipfile.BadZipFile,
                 pickle.UnpicklingError,
             ),
         ):
             return True
+        if isinstance(error, RuntimeError):
+            message = str(error).lower()
+            # CUDA/OOM/device failures are transient environment errors, not
+            # proof that the artifact itself is corrupt.
+            if any(
+                marker in message
+                for marker in ("out of memory", "cuda", "cublas", "cudnn", "driver", "device")
+            ):
+                return False
+            return any(
+                marker in message
+                for marker in (
+                    "pytorchstreamreader",
+                    "failed finding central directory",
+                    "failed reading zip archive",
+                    "invalid serialized file header",
+                    "archive is not a valid",
+                    "unexpected eof",
+                    "corrupt",
+                    "invalid zip",
+                    "size mismatch",
+                )
+            )
         # Bare OSError (no errno) is treated as transient I/O; structural
         # filesystem errors are deterministic and safe to cache.
         return isinstance(error, OSError) and error.errno in (
@@ -490,18 +512,24 @@ class ModelServer:
                 champion = self._load_ref(fallback)
             except Exception as fallback_error:
                 log.exception("legacy fallback model %s also failed", fallback.model_id)
-                if (cause is not None and self._permanent_load_error(cause)) or (
-                    self._permanent_load_error(fallback_error)
-                ):
+                cause_permanent = (
+                    self._permanent_load_error(cause) if cause is not None else True
+                )
+                if cause_permanent and self._permanent_load_error(fallback_error):
                     self._remember_failure(ref, fallback.model_id)
                 self._fallback_ids.pop(ref.model_id, None)
                 return None
         self._failed_models.pop(ref.model_id, None)
-        self._fallback_ids[ref.model_id] = _FallbackEntry(
-            fallback_id=fallback.model_id,
-            fingerprint=self._ref_fingerprint(ref),
-            expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
-        )
+        if cause is None or self._permanent_load_error(cause):
+            self._fallback_ids[ref.model_id] = _FallbackEntry(
+                fallback_id=fallback.model_id,
+                fingerprint=self._ref_fingerprint(ref),
+                expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
+            )
+        else:
+            # Transient manifest failures (I/O contention, OOM) must be
+            # retried on the next lookup instead of pinning the fallback.
+            self._fallback_ids.pop(ref.model_id, None)
         return champion
 
     def _load_with_fallback(self, ref: ModelRef) -> Champion | None:
