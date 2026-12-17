@@ -313,6 +313,15 @@ def validate_profile_signature(
     drifted: list[str] = []
     for key in sorted(set(saved) | set(current)):
         if key in excluded:
+            # Strict/present-strict keys were checked above. Legacy state files
+            # still warn when a missing strict-if-present key resumes onto
+            # non-default semantics (e.g. search_kind -> gumbel).
+            if (
+                key not in saved
+                and key in documented_defaults
+                and current.get(key) != documented_defaults[key]
+            ):
+                drifted.append(key)
             continue
         if key in saved and key in current:
             if saved.get(key) != current.get(key):
