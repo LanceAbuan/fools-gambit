@@ -14,6 +14,7 @@ export interface PlayState {
   errorSeq: number;
   newGame: (input: NewGameRequest) => Promise<GameState | null>;
   loadGame: (gameId: string) => Promise<GameState | null>;
+  autoRetryLoad: (gameId: string) => Promise<GameState | null>;
   syncGame: (gameId: string) => Promise<boolean>;
   move: (input: MoveRequest) => Promise<boolean>;
   undo: () => Promise<boolean>;
@@ -61,12 +62,18 @@ export function createPlayStore(client: ApiClient = api) {
   // older sync response can never overwrite a newer sync, mutation, or WS frame.
   let syncSeq = 0;
   let stateRevision = 0;
+  // Identity currently targeted by loadGame (null while newGame's POST is in
+  // flight, when a previous game may still be loaded) and the last game id
+  // that spent its automatic error retry.
+  let loadTargetId: string | null = null;
+  let autoRetriedGameId: string | null = null;
 
   return createBoundStore<PlayState>((set, get) => ({
     ...initial,
     newGame: async (input) => {
       const gen = ++generation;
       ++operationSeq;
+      loadTargetId = null;
       set({ status: 'loading', error: null });
       try {
         const created = await client.newGame(input);
@@ -88,10 +95,12 @@ export function createPlayStore(client: ApiClient = api) {
           status: 'loading',
           error: null,
         });
+        loadTargetId = created.game_id;
         stateRevision += 1;
         return await get().loadGame(created.game_id);
       } catch (error) {
         if (gen !== generation) return null;
+        loadTargetId = null;
         set((state) => ({
           status: 'error',
           error: errorMessage(error),
@@ -104,17 +113,28 @@ export function createPlayStore(client: ApiClient = api) {
     loadGame: async (gameId) => {
       const gen = ++generation;
       ++operationSeq;
+      loadTargetId = gameId;
       set({ status: 'loading', error: null });
+      const rev = stateRevision;
       try {
         const game = await client.getGameState(gameId, tokenFor(gameId), {
           timeoutMs: GAME_STATE_TIMEOUT_MS,
         });
         if (gen !== generation) return null;
+        const current = get();
+        if (rev !== stateRevision) {
+          // A newer authoritative state/mutation/WS frame landed while this
+          // GET was in flight; never roll it back with an older snapshot.
+          loadTargetId = null;
+          return current.game?.game_id === gameId ? current.game : null;
+        }
+        loadTargetId = null;
         set({ gameId, game, status: 'playing', error: null });
         stateRevision += 1;
         return game;
       } catch (error) {
         if (gen !== generation) return null;
+        loadTargetId = null;
         const current = get();
         if (current.gameId === gameId && current.game?.game_id === gameId) {
           // An authoritative WS state snapshot already supplied this game;
@@ -129,6 +149,11 @@ export function createPlayStore(client: ApiClient = api) {
         stateRevision += 1;
         return null;
       }
+    },
+    autoRetryLoad: async (gameId) => {
+      if (autoRetriedGameId === gameId) return null;
+      autoRetriedGameId = gameId;
+      return get().loadGame(gameId);
     },
     syncGame: async (gameId) => {
       const initial = get();
@@ -243,13 +268,31 @@ export function createPlayStore(client: ApiClient = api) {
     applyRemoteState: (payload) => {
       const parsed = gameStateSchema.safeParse(payload);
       if (!parsed.success) return false;
-      const current = get().gameId;
-      if (current !== null && parsed.data.game_id !== current) return false;
-      const currentStatus = get().status;
-      // A matching authoritative snapshot supersedes a pending/failed GET:
-      // flip loading/error to playable now (keep submitting until its response
-      // settles so mutation controls stay locked).
-      const status = currentStatus === 'submitting' ? 'submitting' : 'playing';
+      const currentState = get();
+      const current = currentState.gameId;
+      if (
+        current !== null &&
+        parsed.data.game_id !== current &&
+        parsed.data.game_id !== loadTargetId
+      ) {
+        return false;
+      }
+      const currentStatus = currentState.status;
+      let status: PlayStatus;
+      if (currentStatus === 'submitting') {
+        status = 'submitting';
+      } else if (currentStatus === 'loading') {
+        // Only a snapshot for the identity actually being loaded may
+        // supersede loading. While a replacement newGame POST is in flight
+        // (loadTargetId null) the previous game's snapshot must not make the
+        // old board playable beneath the loading skeleton.
+        status =
+          loadTargetId !== null && parsed.data.game_id === loadTargetId
+            ? 'playing'
+            : 'loading';
+      } else {
+        status = 'playing';
+      }
       set({ gameId: parsed.data.game_id, game: parsed.data, status, error: null });
       stateRevision += 1;
       return true;
@@ -284,6 +327,8 @@ export function createPlayStore(client: ApiClient = api) {
       operationSeq += 1;
       syncSeq += 1;
       stateRevision += 1;
+      loadTargetId = null;
+      autoRetriedGameId = null;
       sessionStore.getState().clearSession();
       set({ ...initial });
     },

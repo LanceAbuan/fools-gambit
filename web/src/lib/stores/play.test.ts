@@ -98,6 +98,112 @@ describe('play store round-6 recovery', () => {
     expect(store.getState().error).toBeNull();
   });
 
+  it('ignores a stale loadGame success after a newer authoritative snapshot', async () => {
+    let resolveGet: (state: typeof game) => void = () => undefined;
+    const newer = { ...game, fen: 'newer', moves: ['e4'], last_move: 'e2e4' };
+    const stale = { ...game, fen: 'stale', moves: [] };
+    const { store } = makeStore(
+      async () => ({
+        game_id: 'g1',
+        fen: game.fen,
+        orientation: 'white',
+        play_token: 'tok',
+      }),
+      () =>
+        new Promise<typeof game>((resolve) => {
+          resolveGet = resolve;
+        }),
+    );
+
+    const pending = store.getState().loadGame('g1');
+    expect(store.getState().applyRemoteState(newer)).toBe(true);
+    expect(store.getState().status).toBe('playing');
+    resolveGet(stale);
+    await expect(pending).resolves.toEqual(newer);
+    expect(store.getState().game).toEqual(newer);
+    expect(store.getState().status).toBe('playing');
+  });
+
+  it('keeps loading during replacement newGame when previous game snapshots arrive', async () => {
+    const g1 = { ...game, game_id: 'g1' };
+    const g2 = { ...game, game_id: 'g2' };
+    let resolveCreate: (created: {
+      game_id: string;
+      fen: string;
+      orientation: 'white';
+      play_token: string;
+    }) => void = () => undefined;
+    let newGameCalls = 0;
+    const { store } = makeStore(
+      async () => {
+        newGameCalls += 1;
+        if (newGameCalls === 1) {
+          return {
+            game_id: 'g1',
+            fen: g1.fen,
+            orientation: 'white',
+            play_token: 'tok1',
+          };
+        }
+        return new Promise((resolve) => {
+          resolveCreate = resolve;
+        });
+      },
+      async (gameId) => (gameId === 'g1' ? g1 : g2),
+    );
+
+    await store.getState().newGame({
+      color: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    expect(store.getState().gameId).toBe('g1');
+    expect(store.getState().status).toBe('playing');
+
+    const replacing = store.getState().newGame({
+      color: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    expect(store.getState().status).toBe('loading');
+    expect(store.getState().applyRemoteState({ ...g1, moves: ['e4'] })).toBe(true);
+    expect(store.getState().status).toBe('loading');
+
+    resolveCreate({
+      game_id: 'g2',
+      fen: g2.fen,
+      orientation: 'white',
+      play_token: 'tok2',
+    });
+    await replacing;
+    expect(store.getState().gameId).toBe('g2');
+    expect(store.getState().status).toBe('playing');
+    expect(store.getState().game?.game_id).toBe('g2');
+  });
+
+  it('autoRetryLoad fires at most once per game id across remounts', async () => {
+    const { getGameState, store } = makeStore(
+      async () => ({
+        game_id: 'g1',
+        fen: game.fen,
+        orientation: 'white',
+        play_token: 'tok',
+      }),
+      async () => {
+        throw new Error('state unavailable');
+      },
+    );
+    await store.getState().newGame({
+      color: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    expect(getGameState).toHaveBeenCalledTimes(1);
+    await store.getState().autoRetryLoad('g1');
+    await store.getState().autoRetryLoad('g1');
+    expect(getGameState).toHaveBeenCalledTimes(2);
+  });
+
   it('does not recreate the server game when reloading the preserved identity', async () => {
     const { newGame, getGameState, store } = makeStore(
       async () => ({
