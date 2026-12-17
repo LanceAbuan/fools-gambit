@@ -209,6 +209,47 @@ def test_truncated_buffer_only_commits_claims_inside_persisted_window(tmp_path, 
     assert loaded["spool_claims"] == ["game-new.jsonl"]
 
 
+def test_claim_distances_account_for_intervening_acked_rows(tmp_path, monkeypatch):
+    """A failed-ack claim's distance includes newer rows it is not tracking."""
+    from training import resume as resume_mod
+
+    paths = create_run(get_regime("scratch"), "claims-gap", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=100)
+    planes = np.zeros((29, 8, 8), dtype=np.float32)
+    policy = np.zeros(4672, dtype=np.float32)
+    policy[1] = 1.0
+    buffer.add(
+        [{"board_tensor": planes, "policy": policy, "value": 0.0} for _ in range(4)]
+    )
+    monkeypatch.setattr(resume_mod, "MAX_PERSISTED_EXAMPLES", 3)
+    committed: list[list[str]] = []
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=2,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        spool_claims=["game-old.jsonl", "game-new.jsonl"],
+        spool_claim_distances_from_end={
+            "game-old.jsonl": 4,
+            "game-new.jsonl": 1,
+        },
+        committed_claims_out=committed,
+    )
+    assert committed == [["game-new.jsonl"]]
+    loaded = load_latest_run_state(paths)
+    assert loaded is not None
+    assert loaded["spool_claims"] == ["game-new.jsonl"]
+
+
 def test_resume_falls_back_from_semantically_corrupt_newest_state(tmp_path, caplog):
     import logging
 

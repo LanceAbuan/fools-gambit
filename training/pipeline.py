@@ -93,7 +93,7 @@ from .rust_workers import (
     purge_stale_games,
     read_model_pointer,
     record_to_selfplay_result,
-    recover_spool_claims,
+    recover_spool_claims_status,
     reject_spool_claims_status,
 )
 from .selfplay import (
@@ -1432,12 +1432,38 @@ def run_training(
     # TRN-005: claims are acknowledged only after a run state containing them
     # is durable. Recover any in-flight claims from a previous process now.
     pending_claims: list[str] = []
-    pending_claim_example_counts: dict[str, int] = {}
+    pending_claim_starts: dict[str, int] = {}
+    carry_claims: list[str] = []
+    total_buffer_examples = len(buffer)
     if rust_backend:
         committed_claims = state.get("spool_claims") if isinstance(state, dict) else None
         if not isinstance(committed_claims, (list, tuple)):
             committed_claims = []
-        recover_spool_claims(spool_dir, [str(name) for name in committed_claims])
+        _requeued, _moved, failed_committed = recover_spool_claims_status(
+            spool_dir, [str(name) for name in committed_claims]
+        )
+        # Committed claims whose move to processed/ failed remain in claimed/;
+        # keep carrying them in future states until acknowledgement succeeds.
+        carry_claims = list(dict.fromkeys(failed_committed))
+
+    def _spool_claim_state_for_save() -> tuple[list[str], dict[str, int]]:
+        missing = [claim for claim in pending_claims if claim not in pending_claim_starts]
+        if missing:
+            log.error(
+                "[RUST-SPOOL] missing buffer position for %d pending claim(s)",
+                len(missing),
+            )
+        claims = [*pending_claims, *carry_claims]
+        distances: dict[str, int] = {}
+        for claim in pending_claims:
+            start = pending_claim_starts.get(claim)
+            # Missing position => conservative huge distance (withhold).
+            distances[claim] = (
+                total_buffer_examples - start if start is not None else 2**62
+            )
+        for claim in carry_claims:
+            distances.setdefault(claim, 0)
+        return claims, distances
 
     def _handle_claim_commit(
         persisted_claims_out: list[list[str]],
@@ -1445,17 +1471,19 @@ def run_training(
         *,
         context: str,
     ) -> None:
-        nonlocal pending_claims, pending_claim_example_counts
+        nonlocal pending_claims, pending_claim_starts, carry_claims
         if buffer_omitted:
             log.warning(
                 "[RUST-SPOOL] %s state saved without replay buffer; "
                 "withholding %d claim(s) for retry",
                 context,
-                len(pending_claims),
+                len(pending_claims) + len(carry_claims),
             )
             return
         committed = (
-            persisted_claims_out[0] if persisted_claims_out else list(pending_claims)
+            persisted_claims_out[0]
+            if persisted_claims_out
+            else [*pending_claims, *carry_claims]
         )
         committed_set = set(committed)
         withheld = [claim for claim in pending_claims if claim not in committed_set]
@@ -1471,14 +1499,18 @@ def run_training(
                 "[RUST-SPOOL] %d claim(s) not acknowledged; retrying next save",
                 len(failed_claims),
             )
-            pending_claim_example_counts = {
-                name: pending_claim_example_counts.get(name, 0)
-                for name in failed_claims
+            failed_set = set(failed_claims)
+            pending_claims = [claim for claim in pending_claims if claim in failed_set]
+            pending_claim_starts = {
+                name: start
+                for name, start in pending_claim_starts.items()
+                if name in failed_set
             }
-            pending_claims = list(failed_claims)
+            carry_claims = [claim for claim in carry_claims if claim in failed_set]
         else:
             pending_claims.clear()
-            pending_claim_example_counts.clear()
+            pending_claim_starts.clear()
+            carry_claims.clear()
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
@@ -1490,6 +1522,25 @@ def run_training(
             current_weight_version = pointer.weight_version if pointer is not None else -1
         except ModelPointerError:
             current_weight_version = -1
+        if current_weight_version < 0:
+            # Fresh rust_workers run: workers wait for latest.json and the
+            # trainer waits for the spool, so publish the initial model BEFORE
+            # entering the collect loop.
+            try:
+                pointer = export_model_to_onnx(
+                    model,
+                    onnx_dir,
+                    weight_version=max(summary.steps, 0),
+                )
+                current_weight_version = pointer.weight_version
+                prune_exported_models(onnx_dir)
+                log.info(
+                    "[RUST-EXPORT] initial v%d -> %s",
+                    pointer.weight_version,
+                    pointer.path.name,
+                )
+            except Exception as exc:  # noqa: BLE001 - export must not kill training
+                log.error("[RUST-EXPORT] initial export failed: %s", exc)
         log.info("[SELFPLAY] backend=rust_workers: spool=%s models=%s", spool_dir, onnx_dir)
     queued_evaluator: QueuedNNEvaluator | None = None
     provider = build_data_provider(regime)
@@ -1588,6 +1639,7 @@ def run_training(
                 on_progress=mark_progress,
             )
             games_this_iter: list[SelfPlayResult]
+            game_claim_names: list[str | None] = []
             starved = False
             if rust_backend:
                 # WP-H H4: block for worker games (up to spool_timeout_s);
@@ -1672,7 +1724,9 @@ def run_training(
                     claim = record.get(CLAIM_KEY)
                     if isinstance(claim, str):
                         pending_claims.append(claim)
-                        pending_claim_example_counts[claim] = len(result.examples)
+                        game_claim_names.append(claim)
+                    else:
+                        game_claim_names.append(None)
                 if bad_records:
                     bad_names = claim_names(bad_records)
                     _rejected, failed_rejects = reject_spool_claims_status(
@@ -1710,6 +1764,7 @@ def run_training(
                     stream=stream_context,  # FS-6b: live per-move journal events
                 )
                 journal_slots += profile.games_per_iteration
+                game_claim_names = [None] * len(games_this_iter)
             collect_seconds = time.monotonic() - collect_started
             collect_seconds_total += collect_seconds
             iteration_collect_seconds += collect_seconds
@@ -1725,7 +1780,8 @@ def run_training(
                 games=games_this_iter,
                 game_offset=summary.games_played,
             )
-            for result in games_this_iter:
+            for result, game_claim in zip(games_this_iter, game_claim_names):
+                claim_start = total_buffer_examples
                 buffer.add(
                     {
                         "board_tensor": ex.planes,
@@ -1735,6 +1791,9 @@ def run_training(
                     }
                     for ex in result.examples
                 )
+                total_buffer_examples += len(result.examples)
+                if game_claim is not None:
+                    pending_claim_starts[game_claim] = claim_start
                 summary.games_played += 1
                 session_games += 1
             games_per_hour_measured = (
@@ -1754,10 +1813,11 @@ def run_training(
                 # Never optimize/export a new weight version the fleet has not
                 # played: persist any claimed games already added, then retry
                 # the same iteration without advancing the iteration counter.
-                if games_this_iter or pending_claims:
+                if games_this_iter or pending_claims or carry_claims:
                     elapsed_minutes = _elapsed_minutes_now()
                     buffer_omitted: list[bool] = []
                     persisted_claims_out: list[list[str]] = []
+                    spool_claims_for_save, claim_distances = _spool_claim_state_for_save()
                     save_run_state(
                         paths,
                         iterations_completed=iteration,
@@ -1774,7 +1834,7 @@ def run_training(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
                         ema_state=ema.state_dict() if ema is not None else None,
-                        spool_claims=pending_claims,
+                        spool_claims=spool_claims_for_save,
                         replay_rng_state=(
                             buffer.rng_state() if replay_backend == "engine" else None
                         ),
@@ -1785,7 +1845,7 @@ def run_training(
                         journal_slots=journal_slots,
                         regime=regime,
                         buffer_omitted_out=buffer_omitted,
-                        spool_claim_example_counts=pending_claim_example_counts,
+                        spool_claim_distances_from_end=claim_distances,
                         committed_claims_out=persisted_claims_out,
                     )
                     _handle_claim_commit(
@@ -2098,6 +2158,7 @@ def run_training(
                     elapsed_minutes = _elapsed_minutes_now()
                     buffer_omitted: list[bool] = []
                     persisted_claims_out: list[list[str]] = []
+                    spool_claims_for_save, claim_distances = _spool_claim_state_for_save()
                     save_run_state(
                         paths,
                         iterations_completed=iteration + 1,
@@ -2114,7 +2175,7 @@ def run_training(
                             champion_glicko.to_dict() if champion_glicko is not None else None
                         ),
                         ema_state=ema.state_dict() if ema is not None else None,
-                        spool_claims=pending_claims,
+                        spool_claims=spool_claims_for_save,
                         replay_rng_state=(
                             buffer.rng_state() if replay_backend == "engine" else None
                         ),
@@ -2125,7 +2186,7 @@ def run_training(
                         journal_slots=journal_slots,
                         regime=regime,
                         buffer_omitted_out=buffer_omitted,
-                        spool_claim_example_counts=pending_claim_example_counts,
+                        spool_claim_distances_from_end=claim_distances,
                         committed_claims_out=persisted_claims_out,
                     )
                     _handle_claim_commit(
@@ -2501,6 +2562,7 @@ def run_training(
             elapsed_minutes = _elapsed_minutes_now()
             buffer_omitted: list[bool] = []
             persisted_claims_out: list[list[str]] = []
+            spool_claims_for_save, claim_distances = _spool_claim_state_for_save()
             save_run_state(
                 paths,
                 iterations_completed=iteration + 1,
@@ -2515,7 +2577,7 @@ def run_training(
                 profile=profile,
                 champion_glicko=champion_glicko.to_dict() if champion_glicko is not None else None,
                 ema_state=ema.state_dict() if ema is not None else None,
-                spool_claims=pending_claims,
+                spool_claims=spool_claims_for_save,
                 replay_rng_state=(
                     buffer.rng_state() if replay_backend == "engine" else None
                 ),
@@ -2526,7 +2588,7 @@ def run_training(
                 journal_slots=journal_slots,
                 regime=regime,
                 buffer_omitted_out=buffer_omitted,
-                spool_claim_example_counts=pending_claim_example_counts,
+                spool_claim_distances_from_end=claim_distances,
                 committed_claims_out=persisted_claims_out,
             )
             _apply_gate_pending(

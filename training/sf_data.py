@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 import chess
 import numpy as np
@@ -105,6 +105,30 @@ def _normalized_eval_from_mover_perspective(engine: SFEngine, board: chess.Board
     return value if board.turn == chess.WHITE else -value
 
 
+def _search_basis(result: Any) -> np.ndarray:
+    """Training/sampling distribution: Gumbel improved policy or PUCT visits."""
+    if result.improved_policy is not None:
+        return result.improved_policy
+    return result.visit_counts
+
+
+def _select_search_move(
+    result: Any,
+    legal_map: Any,
+    config: SelfPlayConfig,
+    ply: int,
+    rng: np.random.Generator | None,
+) -> chess.Move:
+    """Mirror self_play_game's Gumbel/PUCT move-selection contract."""
+    basis = _search_basis(result)
+    temperature = config.temperature if ply < config.temperature_plies else 0.0
+    if result.improved_policy is not None and temperature <= 1e-6:
+        gumbel_move = result.chosen_move
+        assert gumbel_move is not None, "gumbel search returned no action on a live position"
+        return gumbel_move
+    return select_move_from_visits(basis, legal_map, temperature, rng)
+
+
 def play_nn_vs_sf(
     nn_evaluator: Evaluator,
     engine: SFEngine,
@@ -133,20 +157,9 @@ def play_nn_vs_sf(
 
         if board.turn == nn_color:
             result = search.search(board)
-            legal_map = legal_move_map(board)
-            total = result.visit_counts.sum()
-            policy = result.visit_counts / total if total > 0 else np.zeros_like(result.visit_counts)
-            pending.append(
-                (
-                    _encode_example_planes(board, prev_board, config.encoder_version),
-                    policy.copy(),
-                    board.turn,
-                )
-            )
-            temperature = config.temperature if ply < config.temperature_plies else 0.0
-            move = select_move_from_visits(result.visit_counts, legal_map, temperature, rng)
             # Resignation (§10 convention): consecutive sub-threshold evals past
-            # the minimum ply, default off via SelfPlayConfig.
+            # the minimum ply, default off via SelfPlayConfig. Check before
+            # recording the example/SAN so resigned games stay aligned.
             if (
                 config.resign_enabled
                 and (ply + 1) >= config.resign_min_ply
@@ -158,6 +171,18 @@ def play_nn_vs_sf(
                     break
             else:
                 streak = 0
+            legal_map = legal_move_map(board)
+            basis = _search_basis(result)
+            total = basis.sum()
+            policy = basis / total if total > 0 else np.zeros_like(basis)
+            pending.append(
+                (
+                    _encode_example_planes(board, prev_board, config.encoder_version),
+                    policy.copy(),
+                    board.turn,
+                )
+            )
+            move = _select_search_move(result, legal_map, config, ply, rng)
         else:
             uci = engine.get_move(board)
             move: chess.Move | None = None
@@ -171,7 +196,7 @@ def play_nn_vs_sf(
                 log.debug("[SF-DATA] engine gave no move at ply %d; NN substitutes", ply)
                 result = search.search(board)
                 legal_map = legal_move_map(board)
-                move = select_move_from_visits(result.visit_counts, legal_map, config.temperature, rng)
+                move = _select_search_move(result, legal_map, config, ply, rng)
 
         sans.append(board.san(move))
         prev_board = board.copy()
@@ -224,8 +249,9 @@ def distill_game(
 
         result = search.search(board)
         legal_map = legal_move_map(board)
-        total = result.visit_counts.sum()
-        visit_policy = result.visit_counts / total if total > 0 else np.zeros_like(result.visit_counts)
+        basis = _search_basis(result)
+        total = basis.sum()
+        visit_policy = basis / total if total > 0 else np.zeros_like(basis)
 
         teacher_policy: np.ndarray | None = None
         teacher_value: float | None = None
@@ -258,8 +284,7 @@ def distill_game(
             )
         )
 
-        temperature = config.temperature if ply < config.temperature_plies else 0.0
-        move = select_move_from_visits(result.visit_counts, legal_map, temperature, rng)
+        move = _select_search_move(result, legal_map, config, ply, rng)
         sans.append(board.san(move))
         prev_board = board.copy()
         board.push(move)

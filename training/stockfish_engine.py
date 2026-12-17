@@ -337,26 +337,24 @@ class StockfishPlayer:
 
             max_multipv = min(num_moves, 50)
             self._engine.update_engine_parameters({"MultiPV": max_multipv})
-
-            eval_map = {}
+            eval_map: dict[str, float] = {}
             try:
-                for _ in range(num_moves):
-                    try:
-                        uci = self._engine.get_best_move()
-                        if uci in ('0-1', '1-0', 'resign', None, ''):
-                            break
-                        info = self._engine.get_evaluation()
-                        cp = 0
-                        if info['type'] == 'cp':
-                            cp = info['value']
-                        elif info['type'] == 'mate':
-                            cp = info['value'] * 10000
-                        eval_map[uci] = cp
-                    except Exception:
-                        break
+                # python-stockfish's get_top_moves handles MultiPV correctly
+                # (repeated get_best_move always returned only the #1 move).
+                # Its default turn_perspective=True yields mover-relative cp.
+                raw_moves = self._engine.get_top_moves(max_multipv)
             finally:
                 self._ensure_multipv_1()
-
+            for m in raw_moves:
+                uci = m.get('Move')
+                if uci in ('0-1', '1-0', 'resign', None, ''):
+                    continue
+                cp: float = 0
+                if m.get('Centipawn') is not None:
+                    cp = float(m['Centipawn'])
+                elif m.get('Mate') is not None:
+                    cp = float(m['Mate']) * 10000.0
+                eval_map[str(uci)] = cp
             for m in legal_moves:
                 uci = m.uci()
                 if uci not in eval_map:

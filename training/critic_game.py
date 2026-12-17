@@ -49,8 +49,12 @@ class CriticGame:
             # Single batch eval covers everything — position + all legal moves
             eval_map = self.stockfish.evaluate_legal_moves_batch(board)
 
-            # Current position eval (from the engine's perspective)
+            # Current position eval in mover-relative centipawns (the wrapper
+            # returns white-positive values; negate for Black to match the
+            # mover-perspective training target convention).
             current_eval = self.stockfish.get_evaluation(board)
+            if board.turn == chess.BLACK:
+                current_eval = -current_eval
 
             # Build move evals list
             move_evals = []

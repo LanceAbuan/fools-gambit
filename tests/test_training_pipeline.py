@@ -897,6 +897,32 @@ def test_apply_gate_pending_rejects_non_finite_elo_before_side_effects(tmp_path)
     journal.close()
 
 
+def test_legacy_trainer_push_checkpoint_uses_utc(tmp_path, monkeypatch):
+    from training import trainer as trainer_mod
+
+    trainer_obj = object.__new__(trainer_mod.Trainer)
+    trainer_obj.step = 1
+    trainer_obj.games_played = 2
+    trainer_obj.buffer = []
+    trainer_obj.loss = 0.5
+    trainer_obj.policy_loss = 0.4
+    trainer_obj.value_loss = 0.6
+    trainer_obj.last_game_pgn = "1. e4 *"
+    trainer_obj.last_game_result = "*"
+    monkeypatch.setattr(trainer_mod, "LOCAL_MODEL_DIR", str(tmp_path))
+    (tmp_path / "checkpoint.pt").write_bytes(b"checkpoint")
+    captured = {}
+
+    def fake_push(path, metadata=None):
+        captured["path"] = path
+        captured["metadata"] = metadata
+        return "ok"
+
+    monkeypatch.setattr(trainer_mod, "push_to_hf", fake_push)
+    assert trainer_obj.push_checkpoint() == "ok"
+    assert captured["metadata"]["pushed_at"].endswith("+00:00")
+
+
 def test_unique_checkpoint_tag_never_overwrites_existing(tmp_path):
     from training.pipeline import _unique_checkpoint_tag
 

@@ -657,16 +657,10 @@ def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
     return reject_spool_claims_status(spool_dir, names)[0]
 
 
-def recover_spool_claims(
+def recover_spool_claims_status(
     spool_dir: Path | str, committed_names: list[str] | tuple[str, ...] = ()
-) -> tuple[int, int]:
-    """Reconcile ``claimed/`` at startup.
-
-    Claims named by the latest durable run state are committed, so they move
-    to ``processed/``. All other claims were in flight when the process died;
-    they go back to ``inbox/`` and will be re-drained. Returns
-    ``(requeued, committed)`` counts.
-    """
+) -> tuple[int, int, list[str]]:
+    """Reconcile ``claimed/`` at startup; report failed committed names."""
     inbox = Path(spool_dir) / INBOX_DIRNAME
     claimed = inbox / CLAIMED_DIRNAME
     processed = inbox / PROCESSED_DIRNAME
@@ -676,6 +670,7 @@ def recover_spool_claims(
     requeued = 0
     committed_moved = 0
     failed: list[str] = []
+    failed_committed: list[str] = []
     for path in claimed.glob("game-*.jsonl"):
         target_dir = processed if path.name in committed else inbox
         try:
@@ -683,6 +678,8 @@ def recover_spool_claims(
         except OSError as exc:
             log.warning("[RUST-SPOOL] claim recovery could not move %s: %s", path.name, exc)
             failed.append(path.name)
+            if target_dir is processed:
+                failed_committed.append(path.name)
             continue
         if target_dir is inbox:
             requeued += 1
@@ -699,6 +696,16 @@ def recover_spool_claims(
             "[RUST-SPOOL] %d claim(s) stayed in claimed/ for retry on next startup",
             len(failed),
         )
+    return requeued, committed_moved, failed_committed
+
+
+def recover_spool_claims(
+    spool_dir: Path | str, committed_names: list[str] | tuple[str, ...] = ()
+) -> tuple[int, int]:
+    """Compatibility wrapper returning only (requeued, committed) counts."""
+    requeued, committed_moved, _failed = recover_spool_claims_status(
+        spool_dir, committed_names
+    )
     return requeued, committed_moved
 
 

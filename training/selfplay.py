@@ -310,7 +310,9 @@ class MCTS:
             if child['visit_count'] == 0:
                 return child
 
-            exploit = child['value']
+            # Child values are stored from the child's own side-to-move
+            # perspective; the parent is choosing for the opponent, so negate.
+            exploit = -child['value']
             explore = self.cpuct * child['prior'] * sqrt_parent / (1 + child['visit_count'])
             score = exploit + explore
 
@@ -1625,6 +1627,28 @@ def self_play_game(
         basis = result.improved_policy if result.improved_policy is not None else result.visit_counts
         total = basis.sum()
         policy = basis / total if total > 0 else np.zeros_like(basis)
+        temperature = config.temperature if ply < config.temperature_plies else 0.0
+        if result.improved_policy is not None and temperature <= 1e-6:
+            gumbel_move = result.chosen_move
+            assert gumbel_move is not None, "gumbel search returned no action on a live position"
+            move = gumbel_move  # A_{n+1}: the gumbel action (paper sec 3)
+        else:
+            move = select_move_from_visits(basis, legal_map, temperature, rng)
+
+        # Resignation happens before recording the example/SAN: a resigned
+        # game must keep moves, examples, PGN and stream ply counts aligned.
+        if (
+            config.resign_enabled
+            and (ply + 1) >= config.resign_min_ply
+            and result.root_value < config.resign_threshold
+        ):
+            streak += 1
+            if streak >= config.resign_consecutive:
+                resigned_side = 'white' if board.turn == chess.WHITE else 'black'
+                break
+        else:
+            streak = 0
+
         if full_search or config.playout_cap_record_fast:
             if config.encoder_version == 2:
                 # WP-D: v2 examples carry the 104-plane encoding with the
@@ -1638,27 +1662,7 @@ def self_play_game(
                     (encode_state(board, prev_board), policy.copy(), board.turn, float(result.root_value))
                 )
 
-        temperature = config.temperature if ply < config.temperature_plies else 0.0
-        if result.improved_policy is not None and temperature <= 1e-6:
-            gumbel_move = result.chosen_move
-            assert gumbel_move is not None, "gumbel search returned no action on a live position"
-            move = gumbel_move  # A_{n+1}: the gumbel action (paper sec 3)
-        else:
-            move = select_move_from_visits(basis, legal_map, temperature, rng)
-
         sans.append(board.san(move))
-        if (
-            config.resign_enabled
-            and (ply + 1) >= config.resign_min_ply
-            and result.root_value < config.resign_threshold
-        ):
-            streak += 1
-            if streak >= config.resign_consecutive:
-                resigned_side = 'white' if board.turn == chess.WHITE else 'black'
-                break
-        else:
-            streak = 0
-
         prev_board = board.copy()
         board.push(move)
         if stream is not None:
