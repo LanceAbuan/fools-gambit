@@ -208,7 +208,7 @@ def test_backup_round5_atomic_replace_and_staged_publication() -> None:
         "$states = Get-ChildItem"
     )
     # Retention pruning happens only after the new manifest is published.
-    assert text.index("$oldStates = Get-ChildItem") > text.index(
+    assert text.index("$oldStates =") > text.index(
         "Move-Atomic $manifestTemp $manifestPath"
     )
     # Destination pointer snapshots keep their referenced checkpoints protected.
