@@ -144,6 +144,33 @@ def test_undo_truncates_only_removed_plies(client: TestClient) -> None:
     assert [row[2] for row in _move_rows(gid)] == engine.get_session(gid).ucis
 
 
+def test_persisted_version_survives_memory_cache_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "evict-version.db")
+    db.reset_for_tests()
+    engine.reset_for_tests()
+    session = engine.create_game("white", "fool")
+    first = session.persistence_snapshot()
+    assert db.persist_session(first) is True
+    engine._push(session, chess.Move.from_uci("e2e4"))
+    second = session.persistence_snapshot()
+    assert db.persist_session(second) is True
+
+    # Evict the in-memory version cache (LRU cap / restart). The DB row remains
+    # authoritative: stale writers lose and rehydration continues the sequence.
+    db._persist_versions.clear()
+    assert db.persisted_version(session.id) == second.version
+    assert db.persist_session(first) is False
+    source = db.restore_one(session.id)
+    assert source is not None
+    row, ucis = source
+    restored = engine._session_from_row(row, ucis)
+    assert restored is not None
+    assert restored.persist_version == second.version
+    assert restored.persistence_snapshot().version == second.version + 1
+
+
 def test_stale_snapshot_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "stale.db")
     db.reset_for_tests()

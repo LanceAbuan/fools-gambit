@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS games (
   kind TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  persist_version INTEGER,
   orientation TEXT NOT NULL,
   opponent TEXT NOT NULL DEFAULT 'fool',
   strength TEXT NOT NULL DEFAULT 'curious',
@@ -148,9 +149,27 @@ def ping() -> bool:
         return False
 
 def persisted_version(gid: str) -> int:
-    """Highest snapshot version written for ``gid`` in this process (0 if none)."""
+    """Highest committed snapshot version for ``gid`` (0 if none).
+
+    The in-memory LRU is only a cache; the games row is the durable source of
+    truth so eviction/restart cannot let a stale snapshot win.
+    """
     with _lock:
-        return _persist_versions.get(gid, 0)
+        cached = _persist_versions.get(gid)
+        if cached is not None:
+            return cached
+    try:
+        row = tx(
+            lambda conn: conn.execute(
+                "SELECT persist_version FROM games WHERE id = ?", (gid,)
+            ).fetchone()
+        )
+    except Exception:
+        log.debug("persisted_version read failed for %s", gid, exc_info=True)
+        return 0
+    if row is None or row["persist_version"] is None:
+        return 0
+    return int(row["persist_version"])
 
 
 def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
@@ -165,14 +184,15 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
     """
     conn.execute(
         "INSERT INTO games"
-        " (id, kind, created_at, updated_at, orientation, opponent, strength,"
-        " status, winner, reason, pgn, play_token_hash, model_id, client_key,"
-        " initial_fen)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " (id, kind, created_at, updated_at, persist_version, orientation,"
+        " opponent, strength, status, winner, reason, pgn, play_token_hash,"
+        " model_id, client_key, initial_fen)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT DO UPDATE SET"
         " kind = excluded.kind,"
         " created_at = excluded.created_at,"
         " updated_at = excluded.updated_at,"
+        " persist_version = excluded.persist_version,"
         " orientation = excluded.orientation,"
         " opponent = excluded.opponent,"
         " strength = excluded.strength,"
@@ -189,6 +209,7 @@ def _upsert_game(conn: sqlite3.Connection, snap: PersistenceSnapshot) -> None:
             snap.kind,
             _iso(snap.created_at),
             _iso(snap.updated_at),
+            snap.version,
             snap.orientation,
             snap.opponent,
             snap.strength,
@@ -253,10 +274,10 @@ def persist_session(session: PersistenceSnapshot | _SnapshotSource) -> bool:
         snapshot = capture()
 
     def _op(conn: sqlite3.Connection) -> bool:
-        current = _persist_versions.get(snapshot.game_id, 0)
+        current = _persist_versions.get(snapshot.game_id)
         # The first write for a game is always accepted (version 0 is a valid
         # caller-built snapshot); later writes must be strictly newer.
-        if snapshot.game_id in _persist_versions and snapshot.version <= current:
+        if current is not None and snapshot.version <= current:
             log.info(
                 "persist: stale snapshot for %s skipped (version %d <= %d)",
                 snapshot.game_id,
@@ -264,6 +285,20 @@ def persist_session(session: PersistenceSnapshot | _SnapshotSource) -> bool:
                 current,
             )
             return False
+        row = conn.execute(
+            "SELECT persist_version FROM games WHERE id = ?", (snapshot.game_id,)
+        ).fetchone()
+        if row is not None and row["persist_version"] is not None:
+            db_version = int(row["persist_version"])
+            if snapshot.version <= db_version:
+                log.info(
+                    "persist: stale snapshot for %s skipped against DB "
+                    "(version %d <= %d)",
+                    snapshot.game_id,
+                    snapshot.version,
+                    db_version,
+                )
+                return False
         _upsert_game(conn, snapshot)
         _sync_moves(conn, snapshot.game_id, snapshot.moves)
         return True
@@ -469,6 +504,8 @@ def _ensure_game_columns(conn: sqlite3.Connection) -> None:
         )
     if "client_key" not in columns:
         _add_game_column(conn, "client_key", "client_key TEXT")
+    if "persist_version" not in columns:
+        _add_game_column(conn, "persist_version", "persist_version INTEGER")
 
 
 def migrate() -> None:
@@ -614,8 +651,8 @@ def downgrade_arena() -> None:
 RestoreSource = tuple[dict[str, Any], list[str]]  # (games row, ordered UCIs)
 
 _GAME_COLUMNS = (
-    "id, kind, created_at, updated_at, orientation, opponent, strength, status, winner, reason,"
-    " play_token_hash, model_id, client_key"
+    "id, kind, created_at, updated_at, persist_version, orientation, opponent, strength,"
+    " status, winner, reason, play_token_hash, model_id, client_key"
 )
 
 

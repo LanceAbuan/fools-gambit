@@ -483,9 +483,18 @@ hub = Hub()
 
 
 async def _reject(ws: WebSocket, message: str, *, topic: str = "") -> None:
-    await _ws_send_json(
-        ws,
-        {"seq": 0, "topic": topic, "type": "error", "payload": {"message": message}, "ts": _now()},
+    await asyncio.wait_for(
+        _ws_send_json(
+            ws,
+            {
+                "seq": 0,
+                "topic": topic,
+                "type": "error",
+                "payload": {"message": message},
+                "ts": _now(),
+            },
+        ),
+        timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
     )
 
 
@@ -553,13 +562,18 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 window_frames = 0
             window_frames += 1
             if window_frames > config.WS_MAX_INBOUND_FRAMES:
-                await _reject(ws, "rate limit exceeded")
+                async def _rate_limit_close() -> None:
+                    await _reject(ws, "rate limit exceeded")
+                    await _ws_close(ws, 1008)
+
                 try:
+                    # Bound BOTH the error frame and close behind the shared
+                    # send lock; a stalled consumer must not pin this endpoint.
                     await asyncio.wait_for(
-                        _ws_close(ws, 1008), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
+                        _rate_limit_close(), timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS
                     )
                 except Exception:
-                    log.debug("ws: rate-limit close failed", exc_info=True)
+                    log.debug("ws: rate-limit reject/close failed", exc_info=True)
                 return
             try:
                 raw = await _receive_json(ws)
@@ -661,9 +675,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 except Exception:
                     log.warning("ws cleanup: unsubscribe %s failed", topic, exc_info=True)
 
+        cleanup_task = asyncio.create_task(_cleanup())
+        pending_cancel: asyncio.CancelledError | None = None
         try:
-            # Shield cleanup so cancellation/shutdown still removes every
-            # subscription and releases the connection admission counters.
-            await asyncio.shield(_cleanup())
+            # Keep a strong reference and await cleanup even if this endpoint
+            # task is cancelled; only then release the admission counters.
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError as exc:
+                    if cleanup_task.done():
+                        break
+                    pending_cancel = exc
+            if cleanup_task.done():
+                with suppress(BaseException):
+                    cleanup_task.result()
         finally:
+            if not cleanup_task.done():
+                with suppress(BaseException):
+                    await cleanup_task
             _release_connection(ip)
+        if pending_cancel is not None:
+            raise pending_cancel

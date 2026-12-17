@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
+import os
 import random
 import secrets
 import threading
@@ -21,6 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import chess
@@ -54,11 +57,66 @@ def hash_play_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+_CLIENT_KEY_SECRETS: dict[str, bytes] = {}
+_CLIENT_KEY_LOCK = threading.Lock()
+
+
+def _client_key_secret() -> bytes:
+    """Server-side pepper for client admission buckets.
+
+    Prefers FSG_CLIENT_KEY_SECRET; otherwise persists a random secret next to
+    the SQLite DB so rehydrated games keep matching their client after restart.
+    """
+    configured = os.environ.get("FSG_CLIENT_KEY_SECRET", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    secret_path = Path(str(config.DB_PATH) + ".client_key_secret")
+    cache_key = str(secret_path)
+    with _CLIENT_KEY_LOCK:
+        cached = _CLIENT_KEY_SECRETS.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            secret_path.parent.mkdir(parents=True, exist_ok=True)
+            if secret_path.is_file():
+                text = secret_path.read_text(encoding="utf-8").strip()
+                if text:
+                    secret = text.encode("utf-8")
+                    _CLIENT_KEY_SECRETS[cache_key] = secret
+                    return secret
+            generated = secrets.token_hex(32)
+            try:
+                fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                text = secret_path.read_text(encoding="utf-8").strip()
+                if text:
+                    secret = text.encode("utf-8")
+                else:
+                    secret_path.write_text(generated, encoding="utf-8")
+                    secret = generated.encode("utf-8")
+            else:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(generated)
+                secret = generated.encode("utf-8")
+        except OSError:
+            log.warning(
+                "client key secret file unavailable at %s; using process-local secret",
+                secret_path,
+                exc_info=True,
+            )
+            secret = secrets.token_hex(32).encode("utf-8")
+        _CLIENT_KEY_SECRETS[cache_key] = secret
+        return secret
+
+
 def client_key_for(client_ip: str | None) -> str | None:
-    """One-way client admission bucket persisted with the game row."""
+    """Keyed client admission bucket persisted with the game row."""
     if not client_ip:
         return None
-    return hashlib.sha256(client_ip.encode("utf-8")).hexdigest()
+    digest = hmac.new(
+        _client_key_secret(), client_ip.encode("utf-8"), hashlib.sha256
+    )
+    return digest.hexdigest()
 
 
 def verify_play_token(session: Session, token: str | None) -> bool:
@@ -289,6 +347,8 @@ def build_pgn(
 def reset_for_tests() -> None:
     with _lock:
         _sessions.clear()
+    with _CLIENT_KEY_LOCK:
+        _CLIENT_KEY_SECRETS.clear()
 
 
 def all_sessions() -> list[Session]:
@@ -781,15 +841,19 @@ def _session_from_row(row: dict[str, Any], ucis: list[str]) -> Session | None:
         reason=reason if finished else None,
         created_at=_parse_iso_ts(row.get("created_at")),
         last_activity=_parse_iso_ts(row.get("updated_at")),
-        # Continue the per-session write sequence from any snapshot this
-        # process already persisted, so a lazily restored game cannot be
-        # rejected as stale against its own newer durable row.
-        persist_version=db.persisted_version(gid),
+        # Continue the per-session write sequence from the durable games row
+        # (falling back to the process version cache for legacy rows/direct
+        # callers), so restore continues monotonically across restarts.
         play_token_hash=(
             str(row["play_token_hash"]) if row.get("play_token_hash") else None
         ),
         model_id=(str(row["model_id"]) if row.get("model_id") else None),
         client_key=(str(row["client_key"]) if row.get("client_key") else None),
+        persist_version=(
+            int(row["persist_version"])
+            if isinstance(row.get("persist_version"), int)
+            else db.persisted_version(gid)
+        ),
     )
 
 

@@ -95,6 +95,18 @@ def test_resolve_onnx_export_verify_checks_hash(tmp_path: Path):
     assert resolve_onnx_export(models) is not None  # hot path stays structural
 
 
+def test_resolve_onnx_export_unreadable_file_fails_verify(tmp_path: Path, monkeypatch):
+    models = tmp_path / "onnx"
+    _write_export(models)
+    from server import model_registry
+
+    def boom(_path):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr(model_registry, "_sha256_file", boom)
+    assert resolve_onnx_export(models, verify=True) is None
+
+
 def test_resolve_onnx_export_missing_file_fails_verify(tmp_path: Path):
     models = tmp_path / "onnx"
     onnx = _write_export(models)

@@ -62,6 +62,22 @@ def test_duplicate_forwarded_headers_fail_closed(monkeypatch):
     assert resolve_client_ip("127.0.0.1", duplicate_cf) == "127.0.0.1"
 
 
+def test_trusted_peer_without_forwarded_headers_uses_peer(monkeypatch):
+    monkeypatch.setattr(config, "TRUSTED_PROXIES", ["127.0.0.1"])
+    # ASGI Headers.getlist returns [] for absent headers.
+    empty = Headers(raw=[(b"host", b"localhost")])
+    assert resolve_client_ip("127.0.0.1", empty) == "127.0.0.1"
+    assert resolve_scheme("127.0.0.1", empty) == "http"
+    # A present-but-blank CF header fails closed instead of falling to XFF.
+    blank_cf = Headers(
+        raw=[
+            (b"cf-connecting-ip", b""),
+            (b"x-forwarded-for", b"203.0.113.9"),
+        ]
+    )
+    assert resolve_client_ip("127.0.0.1", blank_cf) == "127.0.0.1"
+
+
 def test_forwarded_proto_only_trusted_single_header(monkeypatch):
     monkeypatch.setattr(config, "TRUSTED_PROXIES", ["127.0.0.1"])
     assert resolve_scheme("127.0.0.1", {"x-forwarded-proto": "https"}) == "https"

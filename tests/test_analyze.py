@@ -534,6 +534,41 @@ def test_fool_entry_times_out(monkeypatch: pytest.MonkeyPatch):
     assert entry["error"] == "fool analysis timed out"
 
 
+def test_stockfish_entry_times_out(monkeypatch: pytest.MonkeyPatch):
+    analyze.reset_for_tests()
+    monkeypatch.setattr(analyze, "STOCKFISH_REQUEST_TIMEOUT_S", 0.05)
+    done = threading.Event()
+
+    def slow_stockfish(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
+        done.wait(0.5)
+        return _stockfish_payload(depth, multipv)
+
+    monkeypatch.setattr(analyze, "_stockfish_analyze_sync", slow_stockfish)
+
+    async def scenario() -> dict[str, Any]:
+        entry = await analyze._stockfish_entry(chess.Board(), 6, 1)
+        await asyncio.to_thread(done.wait, 1.0)
+        return entry
+
+    try:
+        entry = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert entry["available"] is False
+    assert entry["error"] == "stockfish analysis timed out"
+
+
+def test_stockfish_analyze_sync_bounds_lock_wait(monkeypatch: pytest.MonkeyPatch):
+    analyze.reset_for_tests()
+    monkeypatch.setattr(analyze, "STOCKFISH_LOCK_TIMEOUT_S", 0.01)
+    assert analyze._SF_LOCK.acquire(timeout=0.1)
+    try:
+        with pytest.raises(analyze._StockfishUnavailableError, match="busy"):
+            analyze._stockfish_analyze_sync(chess.Board(), 6, 1)
+    finally:
+        analyze._SF_LOCK.release()
+
+
 def test_pop_engine_leaves_engine_when_lock_is_busy(monkeypatch: pytest.MonkeyPatch):
     analyze.reset_for_tests()
     marker = object()

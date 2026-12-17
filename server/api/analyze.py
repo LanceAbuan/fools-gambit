@@ -91,8 +91,10 @@ QUEUE_FULL_ERROR = "analysis queue is full; retry shortly"
 
 ANALYSIS_TIME_LIMIT_S = 30.0
 ANALYSIS_HARD_TIMEOUT_S = 45.0
+STOCKFISH_REQUEST_TIMEOUT_S = ANALYSIS_HARD_TIMEOUT_S + 5.0
 SHUTDOWN_LOCK_TIMEOUT_S = 2.0
 FOOL_LOCK_TIMEOUT_S = ANALYSIS_TIME_LIMIT_S
+STOCKFISH_LOCK_TIMEOUT_S = ANALYSIS_TIME_LIMIT_S
 
 _analyze_semaphore: asyncio.Semaphore | None = None
 _ANALYZE_EXECUTOR: ThreadPoolExecutor | None = None
@@ -125,10 +127,48 @@ async def _admit() -> bool:
     return True
 
 
-async def _run_analysis(func: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
-    """Run one blocking engine call on the dedicated analysis executor."""
+async def _run_admitted_analysis(
+    func: Callable[..., Any],
+    timeout: float,
+    *args: Any,
+) -> Any:
+    """Run one blocking engine call on the dedicated analysis executor.
+
+    The caller must already hold one admission slot. The slot is released only
+    when the worker thread actually exits: an async timeout bounds the HTTP
+    response but a still-running thread must not free capacity for another
+    worker to pile up behind it.
+    """
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_executor(), func, *args)
+    semaphore = _semaphore()
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            semaphore.release()
+
+    try:
+        future = loop.run_in_executor(_executor(), func, *args)
+    except BaseException:
+        _release_once()
+        raise
+
+    def _release_later(done: asyncio.Future[Any]) -> None:
+        # Retrieve the exception so asyncio does not warn "never retrieved";
+        # exception() only raises CancelledError when the future is cancelled.
+        if not done.cancelled():
+            done.exception()
+        _release_once()
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+    finally:
+        if future.done():
+            _release_once()
+        else:
+            future.add_done_callback(_release_later)
 
 
 # One UCI round-trip at a time on the shared warm analysis engine.
@@ -590,9 +630,13 @@ async def _fool_entry(
     if not await _admit():
         return _unavailable_fool(QUEUE_FULL_ERROR, _elapsed_ms(started))
     try:
-        payload = await asyncio.wait_for(
-            _run_analysis(_fool_analyze_sync, board, visits, multipv, champion),
-            timeout=ANALYSIS_HARD_TIMEOUT_S,
+        payload = await _run_admitted_analysis(
+            _fool_analyze_sync,
+            ANALYSIS_HARD_TIMEOUT_S,
+            board,
+            visits,
+            multipv,
+            champion,
         )
     except TimeoutError:
         log.error("fool analysis timed out after %.1fs", ANALYSIS_HARD_TIMEOUT_S)
@@ -605,8 +649,6 @@ async def _fool_entry(
         log.exception("fool analysis failed")
         detail = str(exc) or exc.__class__.__name__
         return _unavailable_fool(f"fool analysis failed: {detail}", _elapsed_ms(started))
-    finally:
-        _semaphore().release()
     payload["elapsed_ms"] = _elapsed_ms(started)
     return payload
 
@@ -648,12 +690,16 @@ def _drop_engine_locked() -> None:
 
 
 def _close_hard(proc: chess.engine.SimpleEngine) -> None:
-    """Best-effort close + OS-level kill of a misbehaving engine process."""
+    """Best-effort OS-level kill + close of a misbehaving engine process."""
+    # Kill FIRST: a wedged close() must never prevent the process from dying.
+    try:
+        stockfish._kill_hard(proc)  # shared package helper (same kill policy as game engines)
+    except Exception:
+        log.debug("analysis stockfish kill failed", exc_info=True)
     try:
         proc.close()
     except Exception:
         log.debug("analysis stockfish close failed", exc_info=True)
-    stockfish._kill_hard(proc)  # shared package helper (same kill policy as game engines)
 
 
 def _collect_lines(
@@ -671,7 +717,13 @@ def _collect_lines(
     keeps. (Flagged as an interpretation in the task report.)
     """
     lines: dict[int, dict[str, Any]] = {}
-    watchdog = threading.Timer(ANALYSIS_HARD_TIMEOUT_S, _close_hard, args=(engine,))
+    timed_out = threading.Event()
+
+    def _abort() -> None:
+        timed_out.set()
+        _close_hard(engine)
+
+    watchdog = threading.Timer(ANALYSIS_HARD_TIMEOUT_S, _abort)
     watchdog.daemon = True
     watchdog.start()
     try:
@@ -685,8 +737,12 @@ def _collect_lines(
                 index = int(info.get("multipv", 1))
                 if 1 <= index <= multipv:
                     lines[index] = info  # later (deeper) lines supersede earlier ones
+            if timed_out.is_set():
+                raise TimeoutError("stockfish analysis timed out")
     finally:
         watchdog.cancel()
+    if timed_out.is_set():
+        raise TimeoutError("stockfish analysis timed out")
     return lines
 
 
@@ -759,7 +815,9 @@ def _build_stockfish_payload(
 
 def _stockfish_analyze_sync(board: chess.Board, depth: int, multipv: int) -> dict[str, Any]:
     """Blocking Stockfish analysis on the warm engine (worker thread, lock held)."""
-    with _SF_LOCK:
+    if not _SF_LOCK.acquire(timeout=STOCKFISH_LOCK_TIMEOUT_S):
+        raise _StockfishUnavailableError("stockfish analysis busy; retry shortly")
+    try:
         if _closing.is_set():
             raise _StockfishUnavailableError("analysis engine is shutting down")
         try:
@@ -768,9 +826,11 @@ def _stockfish_analyze_sync(board: chess.Board, depth: int, multipv: int) -> dic
         except _StockfishUnavailableError:
             raise
         except Exception:
-            # Dead/hung process: drop it so the next request respawns cleanly.
+            # Dead/hung/timed-out process: drop it so the next request respawns.
             _drop_engine_locked()
             raise
+    finally:
+        _SF_LOCK.release()
     return _build_stockfish_payload(lines, board, depth, multipv)
 
 
@@ -780,15 +840,22 @@ async def _stockfish_entry(board: chess.Board, depth: int, multipv: int) -> dict
     if not await _admit():
         return _unavailable_stockfish(QUEUE_FULL_ERROR, depth, _elapsed_ms(started))
     try:
-        payload = await _run_analysis(_stockfish_analyze_sync, board, depth, multipv)
+        payload = await _run_admitted_analysis(
+            _stockfish_analyze_sync,
+            STOCKFISH_REQUEST_TIMEOUT_S,
+            board,
+            depth,
+            multipv,
+        )
+    except TimeoutError:
+        log.error("stockfish analysis timed out after %.1fs", STOCKFISH_REQUEST_TIMEOUT_S)
+        return _unavailable_stockfish("stockfish analysis timed out", depth, _elapsed_ms(started))
     except _StockfishUnavailableError as exc:
         return _unavailable_stockfish(str(exc), depth, _elapsed_ms(started))
     except Exception as exc:
         log.exception("stockfish analysis failed")
         detail = str(exc) or exc.__class__.__name__
         return _unavailable_stockfish(f"stockfish analysis failed: {detail}", depth, _elapsed_ms(started))
-    finally:
-        _semaphore().release()
     payload["elapsed_ms"] = _elapsed_ms(started)
     return payload
 
@@ -877,14 +944,33 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
     # serve the previous champion's cached best moves/Elo for the TTL window.
     champion_token = "fool=none"
     champion = None
+    fool_pre_error: str | None = None
     if "fool" in engines:
-        # Resolve/load off the event loop; a promotion can otherwise run
-        # torch.load + bundle hashing on the loop thread.
-        champion = await asyncio.to_thread(model_server.current)
-        if champion is not None:
-            champion_token = (
-                f"fool={getattr(champion, 'model_id', '') or f'{champion.tag}:{champion.mtime}'}"
-            )
+        # Resolve/load on the admitted analysis path (dedicated executor), so a
+        # flood of unauthenticated /api/analyze calls cannot saturate the
+        # default executor that gameplay persistence depends on.
+        if not await _admit():
+            fool_pre_error = QUEUE_FULL_ERROR
+        else:
+            try:
+                champion = await _run_admitted_analysis(
+                    model_server.current,
+                    ANALYSIS_HARD_TIMEOUT_S,
+                )
+            except TimeoutError:
+                log.error(
+                    "champion resolution timed out after %.1fs",
+                    ANALYSIS_HARD_TIMEOUT_S,
+                )
+                fool_pre_error = "fool analysis timed out"
+            except Exception as exc:
+                log.exception("champion resolution failed")
+                detail = str(exc) or exc.__class__.__name__
+                fool_pre_error = f"fool analysis failed: {detail}"
+            if champion is not None:
+                champion_token = (
+                    f"fool={getattr(champion, 'model_id', '') or f'{champion.tag}:{champion.mtime}'}"
+                )
     cache_key: CacheKey = (
         fen,
         engines,
@@ -903,12 +989,14 @@ async def analyze(body: AnalyzeIn) -> dict[str, Any]:
         reports = _terminal_entries(board, list(engines), body.depth)
     else:
         tasks: dict[str, Any] = {}
-        if "fool" in engines:
+        if "fool" in engines and fool_pre_error is None:
             tasks["fool"] = _fool_entry(board, body.visits, body.multipv, champion)
         if "stockfish" in engines:
             tasks["stockfish"] = _stockfish_entry(board, body.depth, body.multipv)
-        results = await asyncio.gather(*tasks.values())
+        results = await asyncio.gather(*tasks.values()) if tasks else []
         by_name = dict(zip(tasks.keys(), results))
+        if "fool" in engines and fool_pre_error is not None:
+            by_name["fool"] = _unavailable_fool(fool_pre_error, 0)
         reports = {name: by_name[name] for name in engines}
 
     payload: dict[str, Any] = {
