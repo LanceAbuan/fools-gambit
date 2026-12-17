@@ -298,41 +298,30 @@ try {
         throw "no backup artifacts found for run $RunId"
     }
 
-    # Bound backup retention only after every copy verified.
-    $oldStates = Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
-        Sort-Object Name | Select-Object -SkipLast 4
-    foreach ($old in $oldStates) {
-        if ($DryRun) {
-            Write-Log ("DRYRUN prune {0}" -f $old.FullName)
+    # Protect checkpoints referenced by the destination's existing pointers too:
+    # when a source pointer is absent the prior backup pointer remains in place,
+    # and its checkpoint must not be pruned into a dangling reference.
+    $destinationProtectedNames = @()
+    foreach ($pointerName in @('champion-regime.json', 'champion-run.json')) {
+        $destinationPointer = Join-Path $Dest $pointerName
+        if (-not (Test-Path -LiteralPath $destinationPointer -PathType Leaf)) { continue }
+        try {
+            $pointerJson = Get-Content -LiteralPath $destinationPointer -Raw -ErrorAction Stop | ConvertFrom-Json
+            $rawCheckpoint = [string]$pointerJson.checkpoint_path
+            if ($rawCheckpoint) {
+                $leaf = Split-Path -Leaf ($rawCheckpoint -replace '/', '\')
+                if ($leaf) { $destinationProtectedNames += $leaf }
+            }
         }
-        else {
-            Remove-Item $old.FullName -Force -ErrorAction Stop
-            Write-Log ("pruned old backup state {0}" -f $old.Name)
-        }
-    }
-    $backupCheckpoints = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue)
-    $keepCheckpointNames = @{}
-    foreach ($keep in ($backupCheckpoints | Sort-Object Name | Select-Object -Last 12)) {
-        $keepCheckpointNames[$keep.Name] = $true
-    }
-    foreach ($protectedName in $protectedCheckpointNames) {
-        $keepCheckpointNames[$protectedName] = $true
-    }
-    $oldCheckpoints = $backupCheckpoints | Where-Object { -not $keepCheckpointNames.ContainsKey($_.Name) }
-    foreach ($old in $oldCheckpoints) {
-        if ($DryRun) {
-            Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.FullName)
-        }
-        else {
-            Remove-Item $old.FullName -Force -ErrorAction Stop
-            Write-Log ("pruned old backup checkpoint {0}" -f $old.Name)
+        catch {
+            throw ("could not read destination champion pointer {0}: {1}" -f $destinationPointer, $_.Exception.Message)
         }
     }
 
     # Every copy/DB/state verified: publish staged pointer snapshots and the
-    # consistent DB snapshot only now, then write the manifest last. A failure
-    # before this point leaves the destination's last good pointers/manifest
-    # untouched.
+    # consistent DB snapshot, then write the manifest. Pruning happens only
+    # after the new manifest is durable, so a late failure cannot delete files
+    # still referenced by the previous manifest/pointers.
     if (-not $DryRun) {
         foreach ($publish in @($stagedPublishes)) {
             if (-not (Test-Path -LiteralPath $publish.Stage -PathType Leaf)) {
@@ -352,6 +341,40 @@ try {
             if (Test-Path -LiteralPath $manifestTemp) {
                 Remove-Item -LiteralPath $manifestTemp -Force -ErrorAction SilentlyContinue
             }
+        }
+    }
+
+    # Bound backup retention only after the new manifest is live.
+    $oldStates = Get-ChildItem (Join-Path $Dest 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
+        Sort-Object Name | Select-Object -SkipLast 4
+    foreach ($old in $oldStates) {
+        if ($DryRun) {
+            Write-Log ("DRYRUN prune {0}" -f $old.FullName)
+        }
+        else {
+            Remove-Item $old.FullName -Force -ErrorAction Stop
+            Write-Log ("pruned old backup state {0}" -f $old.Name)
+        }
+    }
+    $backupCheckpoints = @(Get-ChildItem (Join-Path $Dest 'checkpoints') -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue)
+    $keepCheckpointNames = @{}
+    foreach ($keep in ($backupCheckpoints | Sort-Object Name | Select-Object -Last 12)) {
+        $keepCheckpointNames[$keep.Name] = $true
+    }
+    foreach ($protectedName in $protectedCheckpointNames) {
+        $keepCheckpointNames[$protectedName] = $true
+    }
+    foreach ($protectedName in $destinationProtectedNames) {
+        $keepCheckpointNames[$protectedName] = $true
+    }
+    $oldCheckpoints = $backupCheckpoints | Where-Object { -not $keepCheckpointNames.ContainsKey($_.Name) }
+    foreach ($old in $oldCheckpoints) {
+        if ($DryRun) {
+            Write-Log ("DRYRUN prune checkpoint backup {0}" -f $old.FullName)
+        }
+        else {
+            Remove-Item $old.FullName -Force -ErrorAction Stop
+            Write-Log ("pruned old backup checkpoint {0}" -f $old.Name)
         }
     }
     $bytes = 0

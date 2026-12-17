@@ -246,8 +246,15 @@ if ($priorFeederRunId -and $activeRunId -and ($priorFeederRunId -ne $activeRunId
 
 # --- 1/2. trainer ------------------------------------------------------------
 # The current launcher runs scripts/launch_night.py; keep matching the legacy
-# scripts/train.py entrypoint too so either can be supervised.
-$trainer = @(Get-Procs '*launch_night.py*') + @(Get-Procs '*train.py*')
+# scripts/train.py entrypoint too so either can be supervised. Require the
+# scripts\ path segment so scripts\bench_train.py cannot be adopted/killed as
+# the trainer.
+$trainer = @(
+    @(Get-Procs '*scripts\launch_night.py*') +
+    @(Get-Procs '*scripts/launch_night.py*') +
+    @(Get-Procs '*scripts\train.py*') +
+    @(Get-Procs '*scripts/train.py*')
+)
 if ($trainer.Count -eq 0) {
     $lastHeartbeat = Read-JsonFile $HeartbeatPath
     if ($lastHeartbeat -and $lastHeartbeat.stage -eq "done") {
