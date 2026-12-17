@@ -3,6 +3,19 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Review round 7 — status (2026-12-16 static review)
+
+Fixed and tracked through PRs #374-#377 (on top of round 6 through #373):
+- Web (#375): loadGame stateRevision guard rejects stale state responses; auto-retry guard persists per gameId; applyRemoteState load-target guard prevents replacement sessions being overwritten by a superseded load; tests added.
+- Backend (#377): session insertion/eviction centralized so create_game and rehydrate_active enforce MAX_CACHED_SESSIONS (oldest finished by last_activity evicted; active sessions retained and logged); journal tail reads/classification are bounded chunks run off-loop on a dedicated train I/O executor with cursor identity/ownership kept under train_feed_lock and drained to EOF per flush; train metrics snapshots are single-flight cached and train subscribe/tail/backlog I/O isolated from the gameplay persistence executor; unsubscribe acknowledgements use the bounded control-send timeout -> disconnect; Stockfish analysis watchdog abort synchronized with successful completion and timer cancelled/joined; explicit non-string/null WS tokens fall back to the play cookie.
+- Training (#376): fresh rust_workers runs publish the initial ONNX pointer before collect; spool claim persistence uses absolute buffer distances and carries failed committed claims across saves with recover_spool_claims_status; sf data honors Gumbel improved policy/chosen_move and ply-based temperature; resignation check precedes recording so moves/examples/PGN/stream counts stay aligned; Stockfish batch eval uses get_top_moves; CriticGame mover-POV values; legacy MCTS parent-perspective child selection; trainer UTC import; tests updated.
+- Rust/ops (#374): backup destinations namespaced by $RunId; state/checkpoint retention pruning uses numeric keys and protects every current manifest artifact; launcher static assertions updated.
+
+Still open (accepted/deferred):
+- [ ] **Checkpoint/Elo identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags across runs/regimes (gate opening FENs are now durable in ledger rows).
+- [ ] **ORT provider reporting** — `used_cuda`/`providers` report registration intent; verify actual provider assignment when an ort runtime API is available.
+- [ ] **Current-run artifacts on owner "go"** — stamp effective profile into `run.json` (automatic on resume) and freeze `eval_set.npz` + manifest for `night-v2-2026-12-09d` (automatic on resume); restart web/trainer/tunnel and verify.
+
 ## Review round 6 — status (2026-12-16 static review)
 
 Fixed and tracked through PRs #369-#372 (on top of round 5 through #368):
