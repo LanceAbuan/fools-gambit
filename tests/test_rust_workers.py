@@ -43,7 +43,6 @@ from training.rust_workers import (
     record_to_buffer_examples,
     record_to_selfplay_result,
     recover_spool_claims,
-    recover_spool_claims_status,
     write_game_record,
     write_model_pointer,
 )
