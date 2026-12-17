@@ -94,6 +94,11 @@ class RunState:
     # attempts, including failed/skipped parallel games, so slots are never
     # reused within a run).
     journal_slots: int = 0
+    # Current-iteration counters persisted on starved rust-spool retries so a
+    # resume tops up to the iteration target instead of over-collecting and
+    # reports games/hour over the whole iteration.
+    iteration_games: int = 0
+    iteration_collect_seconds: float = 0.0
 
 
 def profile_signature(profile: object, regime: object | None = None) -> dict[str, object]:
@@ -389,10 +394,51 @@ def _examples_from_npz(data: bytes) -> list[dict[str, Any]]:
     ]
 
 
+def _next_state_target(
+    paths: RunPaths, steps: int, buffer_omitted: bool
+) -> Path:
+    """Choose a unique state filename for this save.
+
+    Normal saves at a new step keep the historical ``state-000123.pt`` name.
+    Repeated saves at the same step (starved rust-spool retries) get a
+    zero-padded sequence suffix so they never overwrite the previous good
+    state. Buffer-less OOM-fallback saves always carry ``-nobuf`` so pruning
+    and restore can preserve/prefer the last buffered state.
+    """
+    base = paths.state / f"{STATE_PREFIX}{steps:06d}.pt"
+    prefix = f"{STATE_PREFIX}{steps:06d}_"
+    existing = list(paths.state.glob(f"{prefix}*.pt")) if paths.state.is_dir() else []
+    if not buffer_omitted and not base.exists() and not existing:
+        return base
+    used_sequences = 0
+    for path in existing:
+        head = path.stem[len(prefix):].split("-", 1)[0]
+        if head.isdigit():
+            used_sequences = max(used_sequences, int(head))
+    sequence = used_sequences + 1
+    while True:
+        suffix = f"{sequence:06d}-nobuf" if buffer_omitted else f"{sequence:06d}"
+        candidate = paths.state / f"{prefix}{suffix}.pt"
+        if not candidate.exists():
+            return candidate
+        sequence += 1
+
+
 def _prune_state_files(paths: RunPaths, keep: int = STATE_FILES_TO_KEEP) -> list[Path]:
-    """Delete all but the newest `keep` state files (zero-padded = chronological)."""
+    """Delete all but the newest `keep` state files (zero-padded = chronological).
+
+    The newest buffered (non ``-nobuf``) state is additionally preserved so a
+    run of buffer-less OOM-fallback saves cannot prune the last good resume
+    point.
+    """
     states = sorted(paths.state.glob(f"{STATE_PREFIX}*.pt"))
-    stale = states[:-keep] if len(states) > keep else []
+    if len(states) <= keep:
+        return []
+    keep_set = set(states[-keep:])
+    buffered = [path for path in states if "-nobuf" not in path.name]
+    if buffered:
+        keep_set.add(buffered[-1])
+    stale = [path for path in states if path not in keep_set]
     for path in stale:
         path.unlink(missing_ok=True)
     if stale:
@@ -427,6 +473,8 @@ def save_run_state(
     spool_claim_example_counts: Mapping[str, int] | None = None,
     spool_claim_distances_from_end: Mapping[str, int] | None = None,
     committed_claims_out: list[list[str]] | None = None,
+    iteration_games: int = 0,
+    iteration_collect_seconds: float = 0.0,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -547,11 +595,14 @@ def save_run_state(
         "last_snapshot_minute": float(last_snapshot_minute),
         "elapsed_minutes": float(elapsed_minutes),
         "journal_slots": int(journal_slots),
+        # Current-iteration progress (persisted during starved rust retries).
+        "iteration_games": int(iteration_games),
+        "iteration_collect_seconds": float(iteration_collect_seconds),
         "regime": paths.regime,
         "run_id": paths.run_id,
         "ts": time.time(),
     }
-    target = paths.state / f"{STATE_PREFIX}{steps:06d}.pt"
+    target = _next_state_target(paths, steps, buffer_omitted)
     # Atomic save: write a sibling temp file, flush+fsync, verify the container,
     # then rename. A crash or a torn write during torch.save previously left a
     # half-written state at the FINAL path, and _prune_state_files then deleted
@@ -595,41 +646,69 @@ def save_run_state(
     return target
 
 
+def _load_state_file(path: Path) -> dict[str, object] | None:
+    """Load one state file with one transient retry; None when unreadable."""
+    for attempt in (1, 2):
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as exc:  # noqa: BLE001 - retry then fall back
+            log.error(
+                "[RESUME] state file %s unreadable (attempt %d/2): %s",
+                path.name,
+                attempt,
+                exc,
+            )
+            if attempt == 2:
+                return None
+            time.sleep(2.0)
+            continue
+        if isinstance(state, dict):
+            log.info("[RESUME] loaded state %s", path)
+            return state
+        log.error("[RESUME] state file %s is not a dict; trying an older state", path.name)
+        return None
+    return None
+
+
 def iter_run_state_candidates(paths: RunPaths):
     """Yield readable (path, state) pairs newest-first, one at a time.
 
     Transient load failures are retried and then the next-newest file is tried.
     Yielding lazily keeps only one multi-GB state dict resident while the
     caller tries semantic restore and can fall back to an older candidate.
+    A buffer-less state (OOM fallback) is deferred behind older states that
+    still carry a replay buffer, so it never shadows the last good state; it
+    is still yielded if no buffered candidate is usable.
     Raises RuntimeError only when state files exist but none load at all.
     """
     candidates = sorted(paths.state.glob(f"{STATE_PREFIX}*.pt"))
     if not candidates:
         return
     any_loaded = False
+    deferred_bufferless: list[Path] = []
     for latest in reversed(candidates):
-        for attempt in (1, 2):
-            try:
-                state = torch.load(latest, map_location="cpu", weights_only=False)
-            except Exception as exc:  # noqa: BLE001 - retry then fall back
-                log.error(
-                    "[RESUME] state file %s unreadable (attempt %d/2): %s",
-                    latest.name,
-                    attempt,
-                    exc,
-                )
-                if attempt == 2:
-                    break
-                time.sleep(2.0)
-                continue
-            log.info("[RESUME] loaded state %s", latest)
-            if isinstance(state, dict):
-                any_loaded = True
-                yield latest, state
-                state = None
-            else:
-                log.error("[RESUME] state file %s is not a dict; trying an older state", latest.name)
-            break
+        state = _load_state_file(latest)
+        if state is None:
+            continue
+        any_loaded = True
+        has_buffer = bool(state.get("buffer_npz")) or bool(state.get("buffer_examples"))
+        if not has_buffer:
+            log.warning(
+                "[RESUME] deferring buffer-less state %s in favor of an older state "
+                "with a replay buffer",
+                latest.name,
+            )
+            deferred_bufferless.append(latest)
+            state = None
+            continue
+        yield latest, state
+        state = None
+    for latest in deferred_bufferless:
+        state = _load_state_file(latest)
+        if state is None:
+            continue
+        yield latest, state
+        state = None
     if not any_loaded:
         log.error(
             "[RESUME] NO readable state under %s (%d candidate files) - refusing to start "
@@ -700,6 +779,8 @@ def restore_run_state(
         last_snapshot_minute=float(state.get("last_snapshot_minute", 0.0) or 0.0),
         elapsed_minutes=float(state.get("elapsed_minutes", 0.0) or 0.0),
         journal_slots=int(state.get("journal_slots", 0) or 0),
+        iteration_games=int(state.get("iteration_games", 0) or 0),
+        iteration_collect_seconds=float(state.get("iteration_collect_seconds", 0.0) or 0.0),
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",

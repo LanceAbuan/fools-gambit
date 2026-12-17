@@ -15,10 +15,10 @@ new client beyond the cap evicts the least-recently-seen buckets (oldest
 """
 from __future__ import annotations
 
-import heapq
 import logging
 import math
 import time
+from collections import OrderedDict
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
@@ -37,10 +37,12 @@ class TokenBucketRateLimit:
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self._buckets: dict[str, tuple[float, float]] = {}  # ip -> (tokens, last_refill)
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
 
     def _take(self, ip: str) -> bool:
         """Consume one token for ``ip``; False when the bucket is empty."""
+        if not isinstance(self._buckets, OrderedDict):
+            self._buckets = OrderedDict(self._buckets)
         now = time.monotonic()
         capacity = float(max(1, config.RATE_LIMIT_CAPACITY))
         rate = max(0.001, config.RATE_LIMIT_REFILL)
@@ -48,6 +50,7 @@ class TokenBucketRateLimit:
         tokens = min(capacity, tokens + (now - last) * rate)
         allowed = tokens >= 1.0
         self._buckets[ip] = (tokens - 1.0 if allowed else tokens, now)
+        self._buckets.move_to_end(ip)
         if len(self._buckets) > _MAX_BUCKETS:
             self._shed()
         return allowed
@@ -57,12 +60,11 @@ class TokenBucketRateLimit:
         excess = len(self._buckets) - _MAX_BUCKETS
         if excess <= 0:
             return
-        oldest = heapq.nsmallest(
-            excess, self._buckets, key=lambda key: self._buckets[key][1]
-        )
-        for key in oldest:
-            del self._buckets[key]
-        log.debug("rate-limit buckets evicted: %d oldest entries dropped", len(oldest))
+        evicted = 0
+        while len(self._buckets) > _MAX_BUCKETS:
+            self._buckets.popitem(last=False)
+            evicted += 1
+        log.debug("rate-limit buckets evicted: %d oldest entries dropped", evicted)
 
     def _retry_after(self, ip: str) -> int:
         """Whole seconds until ``ip`` can afford one token (Retry-After)."""
@@ -71,8 +73,25 @@ class TokenBucketRateLimit:
         missing = max(0.0, 1.0 - tokens)
         return max(1, math.ceil(missing / rate))
 
+    @staticmethod
+    def _is_limited(scope: Scope) -> bool:
+        if scope["type"] != "http":
+            return False
+        method = scope.get("method")
+        if method == "POST":
+            return True
+        if method not in ("GET", "HEAD"):
+            return False
+        path = str(scope.get("path", ""))
+        # Expensive unauthenticated read endpoints (file/ledger/SQLite work);
+        # /api/health and static assets stay unmetered for monitors/UI loads.
+        return (
+            path in ("/api/metrics", "/api/checkpoints", "/api/games")
+            or path.startswith("/api/games/")
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("method") != "POST":
+        if not self._is_limited(scope):
             await self.app(scope, receive, send)
             return
         client = scope.get("client")

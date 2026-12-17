@@ -70,6 +70,7 @@ export interface NewGameControlsProps {
   backend: BackendStatus;
   unavailable: UnavailableOpponents;
   loading: boolean;
+  submitting: boolean;
   onColorChange: (color: ColorOrRandom) => void;
   onOpponentChange: (opponent: Opponent) => void;
   onStrengthChange: (strength: Strength) => void;
@@ -84,6 +85,7 @@ export function NewGameControls({
   backend,
   unavailable,
   loading,
+  submitting,
   onColorChange,
   onOpponentChange,
   onStrengthChange,
@@ -161,7 +163,7 @@ export function NewGameControls({
           size="lg"
           onClick={onStart}
           loading={loading}
-          disabled={liveDisabled || loading}
+          disabled={liveDisabled || loading || submitting}
         >
           Start game
         </Button>

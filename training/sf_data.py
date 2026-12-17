@@ -38,7 +38,6 @@ from .selfplay import (
     SelfPlayResult,
     TrainingExample,
     build_pgn,
-    finalize_game_examples,
     game_outcome,
     select_move_from_visits,
 )
@@ -56,7 +55,7 @@ class SFEngine(Protocol):
     def get_move(self, board: chess.Board, depth: int | None = None) -> str | None:
         ...  # pragma: no cover
 
-    def get_evaluation(self, board: chess.Board) -> int:
+    def get_evaluation(self, board: chess.Board) -> int | None:
         ...  # pragma: no cover
 
     def close(self) -> None:
@@ -98,11 +97,52 @@ def _encode_example_planes(
     return encode_state(board, prev_board)
 
 
-def _normalized_eval_from_mover_perspective(engine: SFEngine, board: chess.Board) -> float:
-    """SF eval of `board` in [-1, 1] from the side-to-move's perspective."""
+def _normalized_eval_from_mover_perspective(
+    engine: SFEngine, board: chess.Board
+) -> float | None:
+    """SF eval of `board` in [-1, 1] from the side-to-move's perspective.
+
+    Returns None when the engine cannot supply an evaluation (explicit
+    failure, distinct from a genuine 0.0 draw eval).
+    """
     cp = engine.get_evaluation(board)  # white-positive centipawns (legacy wrapper)
+    if cp is None:
+        return None
     value = max(-1.0, min(1.0, cp / SF_EVAL_CP_SCALE))
     return value if board.turn == chess.WHITE else -value
+
+
+def _parse_uci_move(uci: str | None) -> chess.Move | None:
+    """Parse an engine-supplied UCI string; malformed output is unavailable."""
+    if not uci:
+        return None
+    try:
+        return chess.Move.from_uci(uci)
+    except ValueError:
+        return None
+
+
+def _label_sf_pending(
+    pending: Sequence[tuple[np.ndarray, np.ndarray, chess.Color, float]],
+    outcome: float,
+    *,
+    censored: bool,
+    censored_value_policy: str,
+) -> list[TrainingExample]:
+    """Label recorded plies with outcome or per-ply root values when capped."""
+    if censored and censored_value_policy == "root":
+        return [
+            TrainingExample(planes=planes, policy=policy, value=root_value)
+            for planes, policy, _color, root_value in pending
+        ]
+    return [
+        TrainingExample(
+            planes=planes,
+            policy=policy,
+            value=outcome if color == chess.WHITE else -outcome,
+        )
+        for planes, policy, color, _root_value in pending
+    ]
 
 
 def _search_basis(result: Any) -> np.ndarray:
@@ -146,7 +186,7 @@ def play_nn_vs_sf(
     search = MCTSSearch(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
-    pending: list[tuple[np.ndarray, np.ndarray, chess.Color]] = []
+    pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float]] = []
     sans: list[str] = []
     resigned_side: str | None = None
     streak = 0
@@ -180,16 +220,16 @@ def play_nn_vs_sf(
                     _encode_example_planes(board, prev_board, config.encoder_version),
                     policy.copy(),
                     board.turn,
+                    float(result.root_value),
                 )
             )
             move = _select_search_move(result, legal_map, config, ply, rng)
         else:
             uci = engine.get_move(board)
             move: chess.Move | None = None
-            if uci:
-                candidate = chess.Move.from_uci(uci)
-                if candidate in board.legal_moves:
-                    move = candidate
+            candidate = _parse_uci_move(uci)
+            if candidate is not None and candidate in board.legal_moves:
+                move = candidate
             if move is None:
                 # Engine unavailable for this ply — keep the game alive with the
                 # NN's own search so the training data never stalls.
@@ -205,7 +245,13 @@ def play_nn_vs_sf(
             stream.move(len(sans), move.uci(), board.fen())
 
     outcome, result_str = game_outcome(board, resigned_side)
-    examples = finalize_game_examples(pending, outcome)
+    censored = resigned_side is None and not board.is_game_over(claim_draw=True)
+    examples = _label_sf_pending(
+        pending,
+        outcome,
+        censored=censored,
+        censored_value_policy=config.censored_value_policy,
+    )
     if stream is not None:
         stream.end(result_str, len(sans))
     return SelfPlayResult(
@@ -238,7 +284,7 @@ def distill_game(
     search = MCTSSearch(nn_evaluator, config.search, rng=rng)
     board = chess.Board()
     prev_board: chess.Board | None = None
-    pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float | None]] = []
+    pending: list[tuple[np.ndarray, np.ndarray, chess.Color, float | None, float]] = []
     sans: list[str] = []
     teacher_plies = 0
     fallback_plies = 0
@@ -257,14 +303,14 @@ def distill_game(
         teacher_value: float | None = None
         if not board.is_game_over(claim_draw=True):
             uci = engine.get_move(board)
-            if uci:
-                sf_move = chess.Move.from_uci(uci)
-                if sf_move in legal_map.values():
-                    index = encode_move(board, sf_move)
-                    one_hot = np.zeros(visit_policy.shape[0], dtype=np.float32)
-                    one_hot[index] = 1.0
+            sf_move = _parse_uci_move(uci)
+            if sf_move is not None and sf_move in legal_map.values():
+                index = encode_move(board, sf_move)
+                one_hot = np.zeros(visit_policy.shape[0], dtype=np.float32)
+                one_hot[index] = 1.0
+                teacher_value = _normalized_eval_from_mover_perspective(engine, board)
+                if teacher_value is not None:
                     teacher_policy = one_hot
-                    teacher_value = _normalized_eval_from_mover_perspective(engine, board)
 
         if teacher_policy is not None and teacher_value is not None:
             policy = teacher_policy
@@ -272,7 +318,7 @@ def distill_game(
             teacher_plies += 1
         else:
             policy = visit_policy
-            value_override = None  # fall back to the game outcome label
+            value_override = None  # fall back to the outcome/root censored label
             fallback_plies += 1
 
         pending.append(
@@ -281,6 +327,7 @@ def distill_game(
                 policy,
                 board.turn,
                 value_override,
+                float(result.root_value),
             )
         )
 
@@ -292,18 +339,18 @@ def distill_game(
             stream.move(len(sans), move.uci(), board.fen())
 
     outcome, result_str = game_outcome(board)
+    censored = not board.is_game_over(claim_draw=True)
     if stream is not None:
         stream.end(result_str, len(sans))
     examples = []
-    for planes, policy, color, value_override in pending:
-        outcome_label = outcome if color == chess.WHITE else -outcome
-        examples.append(
-            TrainingExample(
-                planes=planes,
-                policy=policy,
-                value=value_override if value_override is not None else outcome_label,
-            )
-        )
+    for planes, policy, color, value_override, root_value in pending:
+        if value_override is not None:
+            value = value_override
+        elif censored and config.censored_value_policy == "root":
+            value = root_value
+        else:
+            value = outcome if color == chess.WHITE else -outcome
+        examples.append(TrainingExample(planes=planes, policy=policy, value=value))
 
     log.debug(
         "[SF-DATA] distill game: %d teacher plies, %d fallback plies, result %s",

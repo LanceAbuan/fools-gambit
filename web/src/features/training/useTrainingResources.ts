@@ -57,5 +57,16 @@ export function useTrainingResources(refreshKey: unknown) {
     void loadArena();
   }, [loadCheckpoints, loadArena, refreshKey]);
 
+  // Telemetry may not carry every artifact change (e.g. a checkpoint file
+  // added without a new arena timestamp/champion): keep resources fresh on a
+  // bounded cadence while the Training page is mounted.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void loadCheckpoints();
+      void loadArena();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [loadCheckpoints, loadArena]);
+
   return { checkpoints, arena, refreshCheckpoints: loadCheckpoints, refreshArena: loadArena };
 }

@@ -119,7 +119,9 @@ export class LocalGame {
       reason = 'stalemate';
     } else if (position.draw) {
       winner = 'draw';
-      reason = 'draw';
+      if (this.chess.isInsufficientMaterial()) reason = 'insufficient_material';
+      else if (this.chess.isThreefoldRepetition()) reason = 'threefold_repetition';
+      else if (this.chess.isDrawByFiftyMoves()) reason = 'fifty_moves';
     }
 
     return {

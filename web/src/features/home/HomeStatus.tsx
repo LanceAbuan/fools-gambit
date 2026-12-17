@@ -33,24 +33,24 @@ function trainingStatus(telemetry: HomeTelemetry): {
   pulse: boolean;
 } {
   const { metrics, metricsStatus, healthState, socketState } = telemetry;
-  if (metrics?.trainer_alive === true && (healthState !== 'offline' || socketState === 'open')) {
+  if (healthState === 'offline' && socketState !== 'open') {
+    return { label: 'Status unknown', tone: 'neutral', pulse: false };
+  }
+  if (metrics?.available === false) {
+    return { label: 'No run reporting', tone: 'neutral', pulse: false };
+  }
+  if (metrics?.trainer_alive === true) {
     return {
       label: metrics.gate_in_progress === true ? 'Arena gate' : 'Trainer live',
       tone: 'live',
       pulse: true,
     };
   }
-  if (healthState === 'offline' && socketState !== 'open') {
-    return { label: 'Status unknown', tone: 'neutral', pulse: false };
-  }
   if (metricsStatus === 'loading' && !metrics) {
     return { label: 'Checking', tone: 'info', pulse: false };
   }
   if (metricsStatus === 'error' && !metrics) {
     return { label: 'Metrics unavailable', tone: 'warning', pulse: false };
-  }
-  if (metrics?.available === false) {
-    return { label: 'No run reporting', tone: 'neutral', pulse: false };
   }
   if (metrics?.trainer_alive === false) {
     return { label: 'Trainer idle', tone: 'neutral', pulse: false };

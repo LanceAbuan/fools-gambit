@@ -279,16 +279,21 @@ class StockfishPlayer:
         except Exception:
             return None
 
-    def get_evaluation(self, board):
-        """Get Stockfish's evaluation in centipawns (positive = white advantage)."""
+    def get_evaluation(self, board) -> int | None:
+        """Get Stockfish's evaluation in centipawns (positive = white advantage).
+
+        Returns None on engine failure/unavailable so callers can distinguish
+        a failed query from a genuine 0.0 draw evaluation.
+        """
         def _inner():
             self._sync_engine_to_fen(board.fen())
             info = self._engine.get_evaluation()
-            val = 0
             if info['type'] == 'cp':
-                val = info['value']
+                val = int(info['value'])
             elif info['type'] == 'mate':
-                val = info['value'] * 10000
+                val = int(info['value'] * 10000)
+            else:
+                return None
             # Stockfish returns eval from side-to-move perspective; flip for Black
             if board.turn == chess.BLACK:
                 val = -val
@@ -296,11 +301,13 @@ class StockfishPlayer:
         try:
             return self._safe_call(_inner)
         except Exception:
-            return 0
+            return None
 
-    def get_evaluation_normalized(self, board):
+    def get_evaluation_normalized(self, board) -> float | None:
         """Get Stockfish eval normalized to [-1, 1] range for NN training."""
         cp = self.get_evaluation(board)
+        if cp is None:
+            return None
         return max(-1.0, min(1.0, cp / 2000.0))
 
     def evaluate_move(self, board, move):
@@ -332,19 +339,24 @@ class StockfishPlayer:
 
             num_moves = len(legal_moves)
             self._sync_engine_to_fen(board.fen())
-            if depth:
-                self._engine.set_depth(depth)
-
+            depth_overridden = bool(depth)
             max_multipv = min(num_moves, 50)
-            self._engine.update_engine_parameters({"MultiPV": max_multipv})
-            eval_map: dict[str, float] = {}
             try:
+                if depth_overridden:
+                    self._engine.set_depth(depth)
+                self._engine.update_engine_parameters({"MultiPV": max_multipv})
                 # python-stockfish's get_top_moves handles MultiPV correctly
                 # (repeated get_best_move always returned only the #1 move).
                 # Its default turn_perspective=True yields mover-relative cp.
                 raw_moves = self._engine.get_top_moves(max_multipv)
             finally:
                 self._ensure_multipv_1()
+                if depth_overridden:
+                    try:
+                        self._engine.set_depth(self._depth)
+                    except Exception:
+                        pass
+            eval_map: dict[str, float] = {}
             for m in raw_moves:
                 uci = m.get('Move')
                 if uci in ('0-1', '1-0', 'resign', None, ''):
@@ -355,10 +367,14 @@ class StockfishPlayer:
                 elif m.get('Mate') is not None:
                     cp = float(m['Mate']) * 10000.0
                 eval_map[str(uci)] = cp
+            # Moves omitted by the MultiPV cap (or missing from the reply) must
+            # not look best on a 0.0 default when every observed eval is
+            # negative: fill them with the WORST observed evaluation instead.
+            fill_cp = min(eval_map.values()) if eval_map else 0.0
             for m in legal_moves:
                 uci = m.uci()
                 if uci not in eval_map:
-                    eval_map[uci] = 0
+                    eval_map[uci] = fill_cp
             return eval_map
 
         try:
@@ -550,13 +566,10 @@ class StockfishPlayer:
             except Exception:
                 break
         
-        # Build PGN
+        # Build PGN from a fresh board (one replay loop; the old two-loop
+        # version pushed every SAN onto board2 first, so the PGN loop started
+        # from the final position and produced an empty movetext).
         board2 = chess.Board()
-        for san in move_sans:
-            try:
-                board2.push_san(san)
-            except Exception:
-                pass
         game = chess.pgn.Game()
         current = game
         for san in move_sans:

@@ -1,12 +1,16 @@
 import { z } from 'zod';
 
+// The server journal classifier is deliberately tolerant of drifted/legacy
+// lines and emits empty strings for missing fen/run_id; accept them here so
+// those frames still reach the run-scoped reducer (which degrades/displays
+// the missing field) instead of being silently dropped.
 export const livePayloadSchema = z
   .object({
     game: z.number().int().nonnegative(),
     ply: z.number().int().nonnegative(),
     move: z.string(),
-    fen: z.string().min(1),
-    run_id: z.string().min(1),
+    fen: z.string(),
+    run_id: z.string(),
     ts: z.number(),
   })
   .passthrough();
@@ -16,7 +20,7 @@ export const gameEndPayloadSchema = z
     game: z.number().int().nonnegative(),
     result: z.string(),
     plies: z.number().int().nonnegative(),
-    run_id: z.string().min(1),
+    run_id: z.string(),
     ts: z.number(),
   })
   .passthrough();

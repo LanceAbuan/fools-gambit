@@ -242,6 +242,125 @@ class TestSize:
         assert state_size < 0.8 * len(pickled.getvalue())
 
 
+def test_iteration_counters_roundtrip_and_legacy_default(tmp_path):
+    paths = create_run(get_regime("scratch"), "iter-counters", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    save_run_state(
+        paths,
+        iterations_completed=2,
+        model=model,
+        optimizer=optimizer,
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+        steps=5,
+        games_played=3,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        iteration_games=3,
+        iteration_collect_seconds=12.5,
+    )
+    state = load_latest_run_state(paths)
+    assert state is not None
+    restored = restore_run_state(
+        state,
+        model=model,
+        optimizer=optimizer,
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+    )
+    assert restored.iteration_games == 3
+    assert restored.iteration_collect_seconds == pytest.approx(12.5)
+
+    legacy = {
+        "iterations_completed": 1,
+        "steps": 1,
+        "games_played": 1,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "buffer_npz": b"",
+        "torch_rng_state": torch.get_rng_state(),
+        "numpy_rng_state": np.random.get_state(),
+        "play_rng_state": np.random.default_rng(0).bit_generator.state,
+        "champion_tag": None,
+        "champion_elo": 800.0,
+        "profile_signature": {},
+    }
+    restored_legacy = restore_run_state(
+        legacy,
+        model=model,
+        optimizer=optimizer,
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+    )
+    assert restored_legacy.iteration_games == 0
+    assert restored_legacy.iteration_collect_seconds == 0.0
+
+
+def test_bufferless_starved_save_preserves_and_defers_to_good_state(tmp_path, monkeypatch):
+    from training import resume as resume_mod
+
+    paths = create_run(get_regime("scratch"), "bufferless-shadow", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=100)
+    planes = np.zeros((29, 8, 8), dtype=np.float32)
+    buffer.add([
+        {
+            "board_tensor": planes,
+            "policy": _one_hot_policy(1, 1.0),
+            "value": 1.0,
+        }
+    ])
+    good = save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(1),
+        steps=1,
+        games_played=1,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+    )
+    assert good.name == "state-000001.pt"
+    good_bytes = good.read_bytes()
+
+    def fail_npz(examples):
+        raise MemoryError("cannot allocate buffer blob")
+
+    monkeypatch.setattr(resume_mod, "_buffer_npz_bytes", fail_npz)
+    omitted: list[bool] = []
+    for _ in range(3):
+        starved = save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(1),
+            steps=1,
+            games_played=1,
+            champion_tag=None,
+            champion_elo=800.0,
+            profile=tiny_profile(),
+            buffer_omitted_out=omitted,
+        )
+        assert starved != good
+        assert starved.name != good.name
+    assert omitted == [True, True, True]
+    assert good.exists()
+    assert good.read_bytes() == good_bytes, "the prior good state must not be overwritten"
+    files = sorted(paths.state.glob("state-*.pt"))
+    assert len(files) >= 2
+    loaded = load_latest_run_state(paths)
+    assert loaded is not None
+    assert loaded.get("buffer_npz"), "restore must prefer the buffered state"
+
+
 def test_state_restores_arena_totals_and_ladder_clock(tmp_path):
     from training.model import MODEL_TINY, GambitNet
     from training.regimes import create_run, get_regime

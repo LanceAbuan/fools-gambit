@@ -17,7 +17,7 @@ import pytest
 from training.encoder import encode_move, legal_move_map
 from training.fastpath import disable_fastpath
 from training.regimes import REGIMES, config_hash, get_regime
-from training.selfplay import MCTSSearch, SearchConfig, SelfPlayConfig, play_match_game
+from training.selfplay import MCTSSearch, SearchConfig, SelfPlayConfig, _Node, play_match_game
 
 MATE_IN_1_FEN = "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"  # Rd8#
 MATED_FEN = "3R2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1"
@@ -214,6 +214,52 @@ class TestGumbelSearch:
         ).search(board)
         assert gumbel.chosen_move == target
         assert puct.chosen_move == target
+
+
+class TestCompletedQMix:
+    def test_mixed_value_is_visit_weighted(self):
+        """Unvisited Q uses sum(N*q)/sum(N), not prior-weighted visited Q."""
+        search = MCTSSearch(CountingStubEvaluator(), gumbel_config(8))
+        heavy = _Node(move=None, prior=0.9, visit_count=1, value_sum=-1.0)  # q = +1
+        light = _Node(move=None, prior=0.1, visit_count=9, value_sum=9.0)  # q = -1
+        unvisited = _Node(move=None, prior=0.5)
+        completed = search._completed_q([heavy, light, unvisited], root_value=0.5)
+        visit_weighted = (1 * 1.0 + 9 * (-1.0)) / 10.0
+        mixed = (0.5 + 10 * visit_weighted) / 11.0
+        assert completed[0] == pytest.approx(1.0)
+        assert completed[1] == pytest.approx(-1.0)
+        assert completed[2] == pytest.approx(mixed)
+
+    def test_no_visits_uses_root_value(self):
+        search = MCTSSearch(CountingStubEvaluator(), gumbel_config(8))
+        children = [
+            _Node(move=None, prior=0.7),
+            _Node(move=None, prior=0.3),
+        ]
+        completed = search._completed_q(children, root_value=0.25)
+        assert np.allclose(completed, 0.25)
+
+
+class TestConfigValidation:
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"gumbel_candidates": 0}, "gumbel_candidates"),
+            ({"gumbel_candidates": -1}, "gumbel_candidates"),
+            ({"num_simulations": 0}, "num_simulations"),
+            ({"num_simulations": -2}, "num_simulations"),
+            ({"dirichlet_alpha": 0.0}, "dirichlet_alpha"),
+            ({"dirichlet_epsilon": 1.5}, "dirichlet_epsilon"),
+            ({"gumbel_c_visit": 0.0}, "gumbel_c_visit"),
+            ({"gumbel_c_scale": -1.0}, "gumbel_c_scale"),
+            ({"cpuct": float("nan")}, "cpuct"),
+            ({"fp_k": -1.0}, "fp_k"),
+            ({"search_kind": "bogus"}, "search_kind"),
+        ],
+    )
+    def test_invalid_search_knobs_rejected(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            SearchConfig(**kwargs)
 
 
 class TestArenaIntegration:

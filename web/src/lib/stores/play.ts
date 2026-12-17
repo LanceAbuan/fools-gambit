@@ -71,6 +71,8 @@ export function createPlayStore(client: ApiClient = api) {
   return createBoundStore<PlayState>((set, get) => ({
     ...initial,
     newGame: async (input) => {
+      const current = get();
+      if (current.status === 'loading' || current.status === 'submitting') return null;
       const gen = ++generation;
       ++operationSeq;
       loadTargetId = null;
@@ -124,9 +126,19 @@ export function createPlayStore(client: ApiClient = api) {
         const current = get();
         if (rev !== stateRevision) {
           // A newer authoritative state/mutation/WS frame landed while this
-          // GET was in flight; never roll it back with an older snapshot.
+          // GET was in flight. If it supplied this game, keep that newer state;
+          // if no newer state for the target exists (e.g. only an unrelated
+          // error/revision bump occurred), apply the fetched snapshot.
           loadTargetId = null;
-          return current.game?.game_id === gameId ? current.game : null;
+          if (current.game?.game_id === gameId) {
+            if (current.status === 'loading') {
+              set({ status: 'playing', error: null });
+            }
+            return current.game;
+          }
+          set({ gameId, game, status: 'playing', error: null });
+          stateRevision += 1;
+          return game;
         }
         loadTargetId = null;
         set({ gameId, game, status: 'playing', error: null });
@@ -138,7 +150,11 @@ export function createPlayStore(client: ApiClient = api) {
         const current = get();
         if (current.gameId === gameId && current.game?.game_id === gameId) {
           // An authoritative WS state snapshot already supplied this game;
-          // a slow/timed-out GET must not replace it with an error banner.
+          // a slow/timed-out GET must not replace it with an error banner,
+          // but the loading state must not be left stranded.
+          if (current.status === 'loading') {
+            set({ status: 'playing' });
+          }
           return null;
         }
         set((state) => ({
@@ -151,6 +167,10 @@ export function createPlayStore(client: ApiClient = api) {
       }
     },
     autoRetryLoad: async (gameId) => {
+      const state = get();
+      if (state.status !== 'error') return null;
+      if (state.gameId !== null && state.gameId !== gameId) return null;
+      if (sessionStore.getState().gameId !== gameId) return null;
       if (autoRetriedGameId === gameId) return null;
       autoRetriedGameId = gameId;
       return get().loadGame(gameId);
@@ -270,6 +290,11 @@ export function createPlayStore(client: ApiClient = api) {
       if (!parsed.success) return false;
       const currentState = get();
       const current = currentState.gameId;
+      // While a specific load target is in flight, snapshots for another
+      // identity (the old game) must not supersede/invalidate that load.
+      if (loadTargetId !== null && parsed.data.game_id !== loadTargetId) {
+        return false;
+      }
       if (
         current !== null &&
         parsed.data.game_id !== current &&
@@ -299,25 +324,31 @@ export function createPlayStore(client: ApiClient = api) {
     },
     applyPosition: (payload) => {
       const parsed = positionSchema.safeParse(payload);
-      const game = get().game;
+      const state = get();
+      const game = state.game;
       if (!parsed.success || !game) return false;
-      set((state) => ({
+      // A position frame for the game being replaced while a target load is
+      // in flight must not bump the revision/override the incoming target.
+      if (loadTargetId !== null && state.gameId !== loadTargetId) return false;
+      set((current) => ({
         game: { ...game, fen: parsed.data.fen, last_move: parsed.data.last_move },
         status:
-          state.status === 'loading' || state.status === 'submitting'
-            ? state.status
+          current.status === 'loading' || current.status === 'submitting'
+            ? current.status
             : 'playing',
       }));
       stateRevision += 1;
       return true;
     },
     reportError: (message) => {
+      // A WS error carries no game state, so it must not invalidate an
+      // in-flight authoritative GET via stateRevision; errorSeq drives UI
+      // surfacing/dismissal instead.
       set((state) => ({
         error: message,
         errorSeq: message ? state.errorSeq + 1 : state.errorSeq,
         status: message && state.status === 'loading' ? 'error' : state.status,
       }));
-      stateRevision += 1;
     },
     dismissError: () => {
       set({ error: null });

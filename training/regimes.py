@@ -112,6 +112,10 @@ class RegimeConfig:
             raise ValueError("sf_skill_start/sf_skill_end must be SF Skill Levels in [0, 20]")
         if self.search_kind not in ("puct", "gumbel"):
             raise ValueError(f"search_kind must be 'puct' or 'gumbel', got {self.search_kind}")
+        if self.num_simulations < 1:
+            raise ValueError(f"num_simulations must be >= 1, got {self.num_simulations}")
+        if self.gumbel_candidates < 1:
+            raise ValueError(f"gumbel_candidates must be >= 1, got {self.gumbel_candidates}")
         if not 0.0 <= self.playout_cap_full_prob <= 1.0:
             raise ValueError(
                 f"playout_cap_full_prob must be in [0, 1], got {self.playout_cap_full_prob}"

@@ -84,6 +84,20 @@ describe('GambitSocket lifecycle', () => {
     socket.destroy();
   });
 
+  it('does not let seq-0 control frames reset lastSeq', () => {
+    const socket = createSocket();
+    socket.subscribe('train');
+    socket.start();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.open();
+    ws.message({ seq: 7, topic: 'train', type: 'metrics', payload: {}, ts: 'now' });
+    expect(socket.getLastSeq('train')).toBe(7);
+    ws.message({ seq: 0, topic: 'train', type: 'error', payload: { message: 'no' }, ts: 'now' });
+    ws.message({ seq: 0, topic: 'train', type: 'unsubscribed', payload: {}, ts: 'now' });
+    expect(socket.getLastSeq('train')).toBe(7);
+    socket.destroy();
+  });
+
   it('rejects invalid topics without opening a socket', () => {
     const socket = createSocket();
     expect(() => socket.subscribe('game:bad id')).toThrow('Invalid topic');

@@ -28,6 +28,7 @@ import pickle
 import threading
 import time
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -65,6 +66,10 @@ _NN_SLOTS = threading.BoundedSemaphore(2)
 # Bounded negative-cache lifetime: even without a stat change, a repaired
 # bundle is retried after this window.
 LOAD_FAILURE_TTL_S = 300.0
+# Keep only a small LRU window of loaded champions (each owns a full model +
+# evaluator/GPU memory); evicted pinned models reload from disk on demand.
+MAX_CACHED_CHAMPIONS = 4
+MAX_CACHED_REFS = 32
 
 
 def acquire_search_slot(timeout: float = 0.05) -> bool:
@@ -178,8 +183,8 @@ class ModelServer:
     def __init__(self) -> None:
         self._mutex = threading.RLock()
         self._champion: Champion | None = None
-        self._champions: dict[str, Champion] = {}
-        self._refs: dict[str, ModelRef] = {}
+        self._champions: OrderedDict[str, Champion] = OrderedDict()
+        self._refs: OrderedDict[str, ModelRef] = OrderedDict()
         # Failed manifest model_id -> cached legacy fallback entry. Once a
         # manifest fails to load, repeated current()/pinned lookups reuse the
         # cached fallback instead of re-hashing/reloading the broken bundle.
@@ -190,6 +195,7 @@ class ModelServer:
         # are cached; transient errors retry immediately.
         self._failed_models: dict[str, _LoadFailure] = {}
         self._current_id: str | None = None
+        self._champion_signature: tuple[object, ...] | None = None
 
     # -- resolution ---------------------------------------------------------
 
@@ -205,6 +211,7 @@ class ModelServer:
         )
         if ref is not None:
             self._refs[ref.model_id] = ref
+            self._prune_caches_locked()
         return ref
 
     def resolve_model_by_id(self, model_id: str, *, verify: bool = False) -> ModelRef | None:
@@ -223,6 +230,7 @@ class ModelServer:
         )
         if ref is not None:
             self._refs[ref.model_id] = ref
+            self._prune_caches_locked()
         return ref
 
     def resolve_model_ref(self, *, verify: bool = False) -> ModelRef | None:
@@ -357,6 +365,117 @@ class ModelServer:
             return None
         return entry
 
+    @staticmethod
+    def _champion_token(champion: Champion) -> str:
+        model_id = getattr(champion, "model_id", "")
+        if model_id:
+            return f"fool={model_id}"
+        return f"fool={getattr(champion, 'tag', '')}:{getattr(champion, 'mtime', 0.0)}"
+
+    def _channel_signature(self, champion: Champion) -> tuple[object, ...]:
+        """Cheap stat-only fingerprint used to notice channel/pointer changes.
+
+        Avoids reading manifests/checkpoint payloads on cache-hit paths while
+        still invalidating the analysis cache when a promotion repoints the
+        channel or a legacy champion pointer changes.
+        """
+        entries: list[object] = []
+        if champion.source == "manifest":
+            root = Path(config.ARTIFACTS_DIR)
+            names = (
+                (config.ARTIFACT_CHANNEL, f"{config.ARTIFACT_CHANNEL}.json")
+                if not config.ARTIFACT_CHANNEL.endswith(".json")
+                else (config.ARTIFACT_CHANNEL,)
+            )
+            for base in (root / "channels", root / "artifacts" / "channels"):
+                for name in names:
+                    path = base / name
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    entries.append((str(path), st.st_mtime_ns, st.st_size))
+            ref = self._refs.get(champion.model_id)
+            if ref is not None:
+                entries.append(self._ref_fingerprint(ref))
+        else:
+            try:
+                pointers = sorted(
+                    Path(config.RUNS_DIR).glob(f"*/{CHAMPION_FILENAME}")
+                )
+            except OSError:
+                pointers = []
+            for path in pointers:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                entries.append((str(path), st.st_mtime_ns, st.st_size))
+        return tuple(entries)
+
+    def _remember_current_locked(self, champion: Champion) -> Champion:
+        self._champion = champion
+        self._current_id = champion.model_id
+        if champion.model_id in self._champions:
+            self._champions.move_to_end(champion.model_id)
+        self._champion_signature = self._channel_signature(champion)
+        self._prune_caches_locked()
+        return champion
+
+    def _prune_caches_locked(self) -> None:
+        now = time.monotonic()
+        for cache in (self._failed_models, self._fallback_ids):
+            stale = [key for key, entry in cache.items() if entry.expires_at <= now]
+            for key in stale:
+                cache.pop(key, None)
+        if len(self._refs) > MAX_CACHED_REFS:
+            for key in list(self._refs):
+                if len(self._refs) <= MAX_CACHED_REFS:
+                    break
+                if key not in self._champions:
+                    self._refs.pop(key, None)
+
+    def _cache_champion_locked(self, model_id: str, champion: Champion) -> None:
+        self._champions[model_id] = champion
+        self._champions.move_to_end(model_id)
+        self._prune_caches_locked()
+        while len(self._champions) > MAX_CACHED_CHAMPIONS:
+            victim = next(
+                (
+                    key
+                    for key, item in self._champions.items()
+                    if item is not self._champion and key != self._current_id
+                ),
+                None,
+            )
+            if victim is None:
+                break
+            evicted = self._champions.pop(victim)
+            log.debug(
+                "evicted cached champion %s (device %s) from bounded LRU",
+                victim,
+                getattr(getattr(evicted, "device", None), "type", "?"),
+            )
+        self._prune_caches_locked()
+
+    def cached_champion_token(self) -> str | None:
+        """Cheap identity token for the loaded current champion, when still fresh.
+
+        Returns None when nothing is loaded (caller should resolve on the
+        admitted analysis path) or when the channel/pointer changed since the
+        champion was loaded (promotion must invalidate cached analyses).
+        """
+        with self._mutex:
+            champion = self._champion
+            if champion is None:
+                return None
+            if (
+                self._champion_signature is None
+                or self._channel_signature(champion) != self._champion_signature
+            ):
+                return None
+            return self._champion_token(champion)
+
     @property
     def loaded(self) -> Champion | None:
         """The in-memory current champion (None before first use / shutdown)."""
@@ -375,10 +494,12 @@ class ModelServer:
         if model_id is not None:
             return self.for_model(model_id)
         with self._mutex:
+            self._prune_caches_locked()
             ref = self.resolve_model()
             if ref is None:
                 return self._champion  # pointer/channel removed: keep serving memory
             self._refs[ref.model_id] = ref
+            self._refs.move_to_end(ref.model_id)
             fallback_entry = self._fallback_entry_matches(ref)
             if fallback_entry is not None:
                 fallback_id = fallback_entry.fallback_id
@@ -388,17 +509,13 @@ class ModelServer:
                     # stayed broken; refresh instead of serving the stale one.
                     refreshed = self._legacy_fallback(ref)
                     if refreshed is not None:
-                        self._champion = refreshed
-                        self._current_id = refreshed.model_id
-                        return refreshed
+                        return self._remember_current_locked(refreshed)
                     self._fallback_ids.pop(ref.model_id, None)
                     fallback_id = None
                 else:
                     fallback = self._champions.get(fallback_id)
                     if fallback is not None:
-                        self._champion = fallback
-                        self._current_id = fallback.model_id
-                        return fallback
+                        return self._remember_current_locked(fallback)
                     self._fallback_ids.pop(ref.model_id, None)
             if self._failed_cache_matches(ref):
                 return self._champion
@@ -406,28 +523,27 @@ class ModelServer:
                 return self._champion
             cached = self._champions.get(ref.model_id)
             if cached is not None:
-                self._champion = cached
-                self._current_id = ref.model_id
-                return cached
+                self._champions.move_to_end(ref.model_id)
+                return self._remember_current_locked(cached)
             champion = self._load_with_fallback(ref)
             if champion is None:
                 return self._champion
-            self._champion = champion
-            self._current_id = champion.model_id
-            return champion
+            return self._remember_current_locked(champion)
 
     def for_model(self, model_id: str) -> Champion | None:
         """Load/cache one pinned model id; never follows the current channel."""
 
         with self._mutex:
+            self._prune_caches_locked()
             cached = self._champions.get(model_id)
             if cached is not None:
                 # Compatibility: loaded() tracks the most recently used model;
                 # current() still re-resolves the channel on the next call.
-                self._champion = cached
-                self._current_id = cached.model_id
-                return cached
+                self._champions.move_to_end(model_id)
+                return self._remember_current_locked(cached)
             ref = self._refs.get(model_id)
+            if ref is not None:
+                self._refs.move_to_end(model_id)
             fallback_entry = self._fallback_ids.get(model_id)
             if fallback_entry is not None:
                 if ref is None:
@@ -441,16 +557,12 @@ class ModelServer:
                         if ref.source == "manifest":
                             refreshed = self._legacy_fallback(ref)
                             if refreshed is not None:
-                                self._champion = refreshed
-                                self._current_id = refreshed.model_id
-                                return refreshed
+                                return self._remember_current_locked(refreshed)
                         self._fallback_ids.pop(model_id, None)
                     else:
                         fallback = self._champions.get(fallback_id)
                         if fallback is not None:
-                            self._champion = fallback
-                            self._current_id = fallback.model_id
-                            return fallback
+                            return self._remember_current_locked(fallback)
                         self._fallback_ids.pop(model_id, None)
             if ref is None:
                 ref = self.resolve_model_by_id(model_id)
@@ -472,10 +584,10 @@ class ModelServer:
             else:
                 self._failed_models.pop(model_id, None)
                 self._fallback_ids.pop(model_id, None)
-                self._champions[model_id] = champion
-            self._champion = champion
-            self._current_id = champion.model_id
-            return champion
+                self._cache_champion_locked(model_id, champion)
+                self._remember_current_locked(champion)
+                return champion
+            return self._remember_current_locked(champion)
 
     def champion_for_session(self, session: Session) -> Champion:
         """The model this session must use, honoring its pin when present."""
@@ -507,6 +619,8 @@ class ModelServer:
         fallback = legacy[0]
         self._refs[fallback.model_id] = fallback
         champion = self._champions.get(fallback.model_id)
+        if champion is not None:
+            self._champions.move_to_end(fallback.model_id)
         if champion is None:
             try:
                 champion = self._load_ref(fallback)
@@ -546,12 +660,12 @@ class ModelServer:
             return None
         self._failed_models.pop(ref.model_id, None)
         self._fallback_ids.pop(ref.model_id, None)
-        self._champions[ref.model_id] = champion
+        self._cache_champion_locked(ref.model_id, champion)
         return champion
 
     def _load_ref(self, ref: ModelRef) -> Champion:
         champion = _load_ref(ref)
-        self._champions[ref.model_id] = champion
+        self._cache_champion_locked(ref.model_id, champion)
         return champion
 
     # -- inference ----------------------------------------------------------
@@ -596,6 +710,7 @@ class ModelServer:
             self._failed_models.clear()
             self._champion = None
             self._current_id = None
+            self._champion_signature = None
         for champion in champions:
             try:
                 device_type = champion.device.type
@@ -645,6 +760,12 @@ def current(model_id: str | None = None) -> Champion | None:
     """Singleton: current champion, or a pinned model when ``model_id`` is given."""
 
     return _singleton.current(model_id)
+
+
+def cached_champion_token() -> str | None:
+    """Singleton: cheap cache token for the loaded current champion."""
+
+    return _singleton.cached_champion_token()
 
 
 def for_model(model_id: str) -> Champion | None:

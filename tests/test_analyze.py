@@ -316,6 +316,48 @@ def test_cache_short_circuits_identical_calls(client: TestClient, monkeypatch: p
     assert calls["n"] == 2
 
 
+def test_cache_hit_short_circuits_when_admission_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    analyze.reset_for_tests()
+    calls = {"n": 0}
+    champion = SimpleNamespace(tag="a", mtime=1.0, model_id="m1")
+
+    async def fake_fool(
+        board: chess.Board, visits: int, multipv: int, champion: Any = None
+    ) -> dict[str, Any]:
+        calls["n"] += 1
+        return {"available": True, "elapsed_ms": None}
+
+    monkeypatch.setattr(analyze, "_fool_entry", fake_fool)
+    monkeypatch.setattr(analyze.model_server, "current", lambda: champion)
+    monkeypatch.setattr(
+        analyze.model_server, "cached_champion_token", lambda: "fool=m1"
+    )
+    body = analyze.AnalyzeIn(
+        fen=START_FEN, engines=["fool"], visits=8, multipv=1
+    )
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        first = await analyze.analyze(body)
+        sem = analyze._semaphore()
+        for _ in range(analyze._ANALYZE_SLOTS):
+            await sem.acquire()
+        try:
+            second = await analyze.analyze(body)
+        finally:
+            for _ in range(analyze._ANALYZE_SLOTS):
+                sem.release()
+        return first, second
+
+    try:
+        first, second = asyncio.run(scenario())
+    finally:
+        analyze.reset_for_tests()
+    assert first == second
+    assert calls["n"] == 1
+
+
 def test_cache_key_includes_champion_identity(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     calls = {"n": 0}
     current = {"champion": type("Champ", (), {"tag": "a", "mtime": 1.0})()}

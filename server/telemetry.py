@@ -60,6 +60,12 @@ METRICS_CACHE_TTL_SECONDS = 1.0
 # Cap one flush at 64 bounded chunks (64 MiB / 256k lines) so a pathological
 # journal cannot pin the train-feed lock forever; normal appends are 1 chunk.
 MAX_DELTA_CHUNKS_PER_FLUSH = 64
+# Bound emitted frames per tick well under the per-subscriber queue cap (512)
+# and bound intermediate accumulation across chunks.
+MAX_LOG_FRAMES_PER_FLUSH = 100
+MAX_LIVE_FRAMES_PER_FLUSH = 56
+MAX_GAME_END_FRAMES_PER_FLUSH = 100
+MAX_JOURNAL_EVENTS_BUFFERED = 8192
 
 _train_executor: ThreadPoolExecutor | None = None
 _train_executor_lock = threading.Lock()
@@ -101,7 +107,9 @@ def _cached_metrics_snapshot() -> dict[str, Any]:
             return dict(_metrics_cached)
         payload = metrics_snapshot()
         _metrics_cached = dict(payload)
-        _metrics_cached_at = now
+        # Start the TTL at completion: the snapshot itself can be slower than
+        # the TTL (trainer process scan), which previously expired it at once.
+        _metrics_cached_at = time.monotonic()
         return payload
 
 
@@ -160,7 +168,12 @@ def throttle_frames(
         else:
             logs.append((frame_type, payload))
     live = sorted(newest_by_game.values(), key=lambda item: float(item[1]["ts"]))
-    return logs + live[-budget:] + ends
+    live_budget = min(budget, MAX_LIVE_FRAMES_PER_FLUSH)
+    if len(logs) > MAX_LOG_FRAMES_PER_FLUSH:
+        logs = logs[-MAX_LOG_FRAMES_PER_FLUSH:]
+    if len(ends) > MAX_GAME_END_FRAMES_PER_FLUSH:
+        ends = ends[-MAX_GAME_END_FRAMES_PER_FLUSH:]
+    return logs + live[-live_budget:] + ends
 
 
 async def _loop(interval: float) -> None:
@@ -196,6 +209,7 @@ async def flush_journal(interval: float | None = None) -> None:
     """
     cursor, identity = journal.snapshot_cursor()
     next_cursor, next_identity = cursor, identity
+    has_subscribers = hub.subscriber_count("train") > 0
     events: list[tuple[str, dict[str, Any]]] = []
     for _ in range(MAX_DELTA_CHUNKS_PER_FLUSH):
         chunk_cursor, chunk_events, chunk_identity = await _run_train_io(
@@ -206,7 +220,10 @@ async def flush_journal(interval: float | None = None) -> None:
         if chunk_cursor == next_cursor:
             break
         next_cursor = chunk_cursor
-        events.extend(chunk_events)
+        if has_subscribers and chunk_events:
+            events.extend(chunk_events)
+            if len(events) > MAX_JOURNAL_EVENTS_BUFFERED:
+                del events[:-MAX_JOURNAL_EVENTS_BUFFERED]
     journal.advance_cursor(next_cursor, next_identity)
     if not events or hub.subscriber_count("train") == 0:
         return
@@ -249,6 +266,14 @@ def start() -> None:
         log.info("journal feed started (interval %.1fs)", JOURNAL_INTERVAL_SECONDS)
 
 
+def _shutdown_train_executor() -> None:
+    global _train_executor
+    with _train_executor_lock:
+        executor, _train_executor = _train_executor, None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 async def stop() -> None:
     """Cancel both feeds (idempotent; safe before start)."""
     global _task, _journal_task
@@ -266,4 +291,5 @@ async def stop() -> None:
                 await task
             except Exception:
                 log.warning("telemetry task stop failed", exc_info=True)
+    _shutdown_train_executor()
     log.info("telemetry + journal feeds stopped")

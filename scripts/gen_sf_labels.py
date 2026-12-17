@@ -116,7 +116,8 @@ def build_record(
         move = _coerce_move(board, active.get_move(board))
         if move is None:
             break
-        eval_norm = float(active.get_evaluation_normalized(board))
+        eval_norm_raw = active.get_evaluation_normalized(board)
+        eval_norm = 0.0 if eval_norm_raw is None else float(eval_norm_raw)
         # SF eval is WHITE's perspective; spool `value` is the MOVER's. Every
         # Black-to-move row used to be inverted (2026-11-28 review).
         if board.turn == chess.BLACK:

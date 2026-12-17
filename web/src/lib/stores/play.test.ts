@@ -226,4 +226,146 @@ describe('play store round-6 recovery', () => {
     expect(newGame).toHaveBeenCalledTimes(1);
     expect(getGameState).toHaveBeenCalledTimes(2);
   });
+
+  it('a WS error during loading does not discard the authoritative GET', async () => {
+    let resolveGet: (state: typeof game) => void = () => undefined;
+    const { store } = makeStore(
+      async () => ({
+        game_id: 'g1',
+        fen: game.fen,
+        orientation: 'white',
+        play_token: 'tok',
+      }),
+      () =>
+        new Promise<typeof game>((resolve) => {
+          resolveGet = resolve;
+        }),
+    );
+    const pending = store.getState().loadGame('g1');
+    store.getState().reportError('subscription rejected');
+    expect(store.getState().status).toBe('error');
+    resolveGet(game);
+    await expect(pending).resolves.toEqual(game);
+    expect(store.getState().game).toEqual(game);
+    expect(store.getState().status).toBe('playing');
+    expect(store.getState().error).toBeNull();
+  });
+
+  it('restores playing status when a same-id reload fails after a valid state exists', async () => {
+    const { getGameState, store } = makeStore(
+      async () => ({
+        game_id: 'g1',
+        fen: game.fen,
+        orientation: 'white',
+        play_token: 'tok',
+      }),
+      async () => game,
+    );
+    await store.getState().newGame({
+      color: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    getGameState.mockRejectedValueOnce(new Error('timeout'));
+    await expect(store.getState().loadGame('g1')).resolves.toBeNull();
+    expect(store.getState().game).toEqual(game);
+    expect(store.getState().status).toBe('playing');
+  });
+
+  it('ignores old-game snapshots while loading a replacement target', async () => {
+    const g1 = { ...game, game_id: 'g1' };
+    const g2 = { ...game, game_id: 'g2' };
+    let resolveG2: (state: typeof game) => void = () => undefined;
+    const newGame = vi.fn(async () => ({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white' as const,
+      play_token: 'tok',
+    }));
+    const getGameState = vi
+      .fn()
+      .mockResolvedValueOnce(g1)
+      .mockImplementationOnce(
+        () =>
+          new Promise<typeof game>((resolve) => {
+            resolveG2 = resolve;
+          }),
+      );
+    const store = createPlayStore({ newGame, getGameState } as unknown as ApiClient).store;
+    await store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' });
+    expect(store.getState().game?.game_id).toBe('g1');
+
+    const loading = store.getState().loadGame('g2');
+    expect(store.getState().status).toBe('loading');
+    expect(store.getState().applyRemoteState({ ...g1, moves: ['e4'] })).toBe(false);
+    resolveG2(g2);
+    await expect(loading).resolves.toEqual(g2);
+    expect(store.getState().game?.game_id).toBe('g2');
+    expect(store.getState().status).toBe('playing');
+  });
+
+  it('autoRetryLoad only fires for the current session in an error state', async () => {
+    let resolveGet: (state: typeof game) => void = () => undefined;
+    const { getGameState, store } = makeStore(
+      async () => ({
+        game_id: 'g1',
+        fen: game.fen,
+        orientation: 'white',
+        play_token: 'tok',
+      }),
+      () =>
+        new Promise<typeof game>((resolve) => {
+          resolveGet = resolve;
+        }),
+    );
+    sessionStore.getState().setSession({
+      gameId: 'g1',
+      playToken: 'tok',
+      orientation: 'white',
+      opponent: 'fool',
+      strength: 'curious',
+    });
+    const loading = store.getState().loadGame('g1');
+    expect(store.getState().status).toBe('loading');
+    await expect(store.getState().autoRetryLoad('g1')).resolves.toBeNull();
+    expect(getGameState).toHaveBeenCalledTimes(1);
+    resolveGet(game);
+    await loading;
+    await expect(store.getState().autoRetryLoad('g1')).resolves.toBeNull();
+    expect(getGameState).toHaveBeenCalledTimes(1);
+    expect(store.getState().status).toBe('playing');
+  });
+
+  it('newGame is ignored while a move is submitting', async () => {
+    const g1 = { ...game, game_id: 'g1' };
+    let resolveMove: (state: typeof game) => void = () => undefined;
+    const newGame = vi.fn(async () => ({
+      game_id: 'g1',
+      fen: game.fen,
+      orientation: 'white' as const,
+      play_token: 'tok',
+    }));
+    const getGameState = vi.fn(async () => g1);
+    const move = vi.fn(
+      () =>
+        new Promise<typeof game>((resolve) => {
+          resolveMove = resolve;
+        }),
+    );
+    const store = createPlayStore({
+      newGame,
+      getGameState,
+      move,
+    } as unknown as ApiClient).store;
+    await store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' });
+    const moving = store.getState().move({ from: 'e2', to: 'e4' });
+    expect(store.getState().status).toBe('submitting');
+    await expect(
+      store.getState().newGame({ color: 'white', opponent: 'fool', strength: 'curious' }),
+    ).resolves.toBeNull();
+    expect(newGame).toHaveBeenCalledTimes(1);
+    expect(store.getState().status).toBe('submitting');
+    resolveMove(g1);
+    await expect(moving).resolves.toBe(true);
+  });
 });

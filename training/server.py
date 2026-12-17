@@ -220,6 +220,13 @@ def compute_eval_with_stockfish(board):
     try:
         top_moves = sf.get_top_moves(board, num_moves=5)
         pos_eval = sf.get_evaluation(board)
+        if pos_eval is None:
+            return {
+                'eval_cp': 0,
+                'eval_norm': 0.0,
+                'top_moves': [],
+                'move_analysis': [],
+            }
         eval_norm = max(-1.0, min(1.0, pos_eval / 2000.0))
 
         # Build move analysis (top 5 best moves)

@@ -228,3 +228,42 @@ def test_build_from_spool_filters_worker(tmp_path):
     path = build_from_spool(tmp_path / "spool", worker_prefix="sf", count=8)
     data = np.load(path)
     assert data["planes"].shape[0] == 1, "only the sf game contributes"
+
+
+def test_build_from_spool_maps_policy_masked_to_policy_mask(tmp_path):
+    """Spool `policy_masked` rows must become masked eval rows, not default 1.0."""
+    import base64
+
+    from training.eval_set import build_from_spool
+    from training.rust_workers import write_game_record
+
+    masked_policy = np.zeros(4672, dtype=np.float32)
+    teach_policy = np.zeros(4672, dtype=np.float32)
+    teach_policy[0] = 1.0
+    record = {
+        "schema": "gambit.selfplay.v2", "encoding": "f32.le.b64", "weight_version": 1,
+        "worker_id": "sf", "seed": 1, "opening_seed": None, "sims": 0,
+        "max_plies": 2, "temperature": 0.0, "temperature_plies": 0,
+        "opening_fen": "start", "result": "1/2-1/2", "termination": "max-plies",
+        "ucis": ["e2e4", "e7e5"], "moves": ["e4", "e5"],
+        "fens": ["x", "y"], "ply_count": 2,
+        "examples": [
+            {
+                "board_tensor_b64": base64.b64encode(
+                    np.zeros((104, 8, 8), dtype="<f4").tobytes()).decode(),
+                "policy_b64": base64.b64encode(masked_policy.tobytes()).decode(),
+                "value": 0.0, "policy_masked": True,
+            },
+            {
+                "board_tensor_b64": base64.b64encode(
+                    np.ones((104, 8, 8), dtype="<f4").tobytes()).decode(),
+                "policy_b64": base64.b64encode(teach_policy.tobytes()).decode(),
+                "value": 0.0, "policy_masked": False,
+            },
+        ],
+    }
+    write_game_record(tmp_path / "spool", record)
+    path = build_from_spool(tmp_path / "spool", worker_prefix="sf", count=8)
+    data = load_eval_set(path)
+    assert data["policy_masks"].tolist() == [0.0, 1.0]
+    assert load_eval_set_manifest(path)["policy_masked_rows"] == 1

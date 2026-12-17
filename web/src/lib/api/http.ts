@@ -29,6 +29,32 @@ export interface HttpClient {
   text(path: string, options?: RequestOptions): Promise<string>;
 }
 
+// Every request gets a timeout even when the caller omits timeoutMs, so a
+// half-open connection cannot leave Play/Archive/Training actions pending
+// forever. Callers can override (health uses 6s) or disable with <= 0.
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
+function combineSignals(
+  signal: AbortSignal | null | undefined,
+  timeoutSignal: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (!signal) return timeoutSignal;
+  if (!timeoutSignal) return signal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, timeoutSignal]);
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  for (const candidate of [signal, timeoutSignal]) {
+    if (candidate.aborted) {
+      controller.abort();
+      break;
+    }
+    candidate.addEventListener('abort', abort, { once: true });
+  }
+  return controller.signal;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -79,10 +105,12 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
     }
     if (token && !headers.has('X-Play-Token')) headers.set('X-Play-Token', token);
 
+    const effectiveTimeout = timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     const timeoutSignal =
-      timeoutMs !== undefined && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(timeoutMs)
+      effectiveTimeout > 0 && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(effectiveTimeout)
         : undefined;
+    const combinedSignal = combineSignals(signal, timeoutSignal);
 
     let response: Response;
     try {
@@ -90,9 +118,10 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
         ...init,
         credentials: 'include',
         headers,
-        signal: signal ?? timeoutSignal,
+        signal: combinedSignal,
       });
     } catch (error) {
+      if (timeoutSignal?.aborted) throw new TimeoutError();
       if (error instanceof Error && error.name === 'AbortError') throw error;
       if (error instanceof Error && error.name === 'TimeoutError') {
         throw new TimeoutError();
