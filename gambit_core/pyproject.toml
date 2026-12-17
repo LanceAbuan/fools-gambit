@@ -1,6 +1,7 @@
 # maturin build manifest for the gambit_core Python extension.
-# Build from the REPO ROOT so it installs into the main uv venv:
-#     uv run maturin develop --release -m gambit_core/Cargo.toml
+# Build from the REPO ROOT so it installs into the main uv venv (include the
+# onnx feature for ORT inference/selfplay; omit it only for a hermetic build):
+#     uv run maturin develop --release -m gambit_core/Cargo.toml --features onnx
 [build-system]
 requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"

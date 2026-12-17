@@ -2,8 +2,10 @@
 
 Diagnostic CLI (prints, like bench_train.py): parses every line, checks the
 ``live``/``game_end`` key contracts, replays each streamed game move-by-move
-from startpos (FENs must match exactly), asserts game-slot uniqueness, and
-reports the observed live-event rate.
+from its recorded opening FEN (startpos when absent; feeder slots without an
+opening FEN are verified by FEN chaining instead of false-failing against
+startpos), asserts per-run/per-source game-slot uniqueness, and reports the
+observed live-event rate.
 
 Usage:
     python scripts/verify_journal_stream.py [path/to/train_log.jsonl]
@@ -48,30 +50,86 @@ def verify(path: Path) -> int:
         if event.get("result") not in VALID_RESULTS:
             failures.append(f"game_end bad result {event.get('result')!r}")
 
-    end_slots = [e["game"] for e in ends]
+    def slot_key(event: dict) -> tuple[str, str, object]:
+        return (
+            str(event.get("run_id", "")),
+            str(event.get("source") or "trainer"),
+            event["game"],
+        )
+
+    end_slots = [slot_key(e) for e in ends]
     if len(end_slots) != len(set(end_slots)):
         failures.append(f"duplicate game_end slots: {sorted(end_slots)}")
 
-    for slot in sorted({e["game"] for e in live + ends}):
-        board = chess.Board()
-        game_events = sorted((e for e in live if e["game"] == slot), key=lambda e: e["ply"])
+    for run_id, source, slot in sorted(
+        {slot_key(e) for e in live + ends}, key=lambda k: (k[0], k[1], str(k[2]))
+    ):
+        label = f"run {run_id or '?'} source {source} slot {slot}"
+        game_events = sorted(
+            (e for e in live if slot_key(e) == (run_id, source, slot)),
+            key=lambda e: e["ply"],
+        )
+        end = next((e for e in ends if slot_key(e) == (run_id, source, slot)), None)
+        opening_fen = next(
+            (e["opening_fen"] for e in game_events if isinstance(e.get("opening_fen"), str) and e["opening_fen"]),
+            None,
+        )
+        if opening_fen is None and end is not None and isinstance(end.get("opening_fen"), str):
+            opening_fen = end["opening_fen"] or None
+
+        board: chess.Board | None
+        chain_from_fen = opening_fen is None and source == "feeder"
+        if chain_from_fen:
+            # Feeder games may start from sampled openings and older feeder
+            # frames omitted opening_fen; verify move/FEN continuity from the
+            # previously recorded position instead of assuming startpos.
+            board = None
+        else:
+            try:
+                board = chess.Board(opening_fen) if opening_fen else chess.Board()
+            except ValueError:
+                failures.append(f"{label}: invalid opening_fen {opening_fen!r}")
+                continue
+
         for expected_ply, event in enumerate(game_events, start=1):
             if event["ply"] != expected_ply:
-                failures.append(f"slot {slot}: ply {event['ply']} out of sequence")
+                failures.append(f"{label}: ply {event['ply']} out of sequence")
                 break
-            try:
-                board.push_uci(event["move"])
-            except ValueError:
-                failures.append(f"slot {slot} ply {event['ply']}: illegal uci {event['move']!r}")
-                break
-            if board.fen() != event["fen"]:
-                failures.append(f"slot {slot} ply {event['ply']}: FEN mismatch")
-                break
+            if chain_from_fen:
+                try:
+                    event_board = chess.Board(event["fen"])
+                except ValueError:
+                    failures.append(f"{label} ply {event['ply']}: invalid FEN")
+                    break
+                if board is None:
+                    board = event_board
+                else:
+                    try:
+                        board.push_uci(event["move"])
+                    except ValueError:
+                        failures.append(
+                            f"{label} ply {event['ply']}: illegal uci {event['move']!r}"
+                        )
+                        break
+                    if board.fen() != event["fen"]:
+                        failures.append(f"{label} ply {event['ply']}: FEN mismatch")
+                        break
+            else:
+                assert board is not None
+                try:
+                    board.push_uci(event["move"])
+                except ValueError:
+                    failures.append(
+                        f"{label} ply {event['ply']}: illegal uci {event['move']!r}"
+                    )
+                    break
+                if board.fen() != event["fen"]:
+                    failures.append(f"{label} ply {event['ply']}: FEN mismatch")
+                    break
         else:
-            end = next((e for e in ends if e["game"] == slot), None)
             if end is not None and len(game_events) != end["plies"]:
                 failures.append(
-                    f"slot {slot}: {len(game_events)} live events != plies {end['plies']}"
+                    f"{label}: {len(game_events)} live events != plies {end['plies']}"
                 )
 
     span = max((e["ts"] for e in live), default=0.0) - min((e["ts"] for e in live), default=0.0)

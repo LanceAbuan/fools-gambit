@@ -20,6 +20,69 @@ use crate::encoder::policy_index;
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+/// Hard cap on exposed perft depth. Deeper recursion can exhaust the native
+/// stack / wedge a worker; perft(5) from startpos is the correctness gate.
+pub const MAX_PERFT_DEPTH: u32 = 6;
+
+/// Validate the castling field with python-chess's `FEN_CASTLING_REGEX`
+/// grammar (`-` or up to two upper-case KQABCDEFGH followed by up to two
+/// lower-case kqabcdefgh) and normalize Shredder file letters to the chess
+/// crate's standard `KQkq` flags. In standard chess only the corner rooks
+/// (a/h files) can castle, so non-corner file letters carry no right and are
+/// validated then dropped (matching python-chess `clean_castling_rights`).
+fn normalize_castling_field(field: &str) -> Result<String, String> {
+    if field == "-" {
+        return Ok("-".to_string());
+    }
+    if field.is_empty() {
+        return Err("empty castling field".to_string());
+    }
+    let mut flags = [false; 4]; // K, Q, k, q
+    let mut seen_lower = false;
+    let mut upper_count = 0u8;
+    let mut lower_count = 0u8;
+    for byte in field.bytes() {
+        if byte.is_ascii_uppercase() {
+            if seen_lower {
+                return Err(format!("invalid castling field {field:?}"));
+            }
+            upper_count += 1;
+            if upper_count > 2 {
+                return Err(format!("invalid castling field {field:?}"));
+            }
+            match byte {
+                b'K' | b'H' => flags[0] = true,
+                b'Q' | b'A' => flags[1] = true,
+                b'B'..=b'G' => {}
+                _ => return Err(format!("invalid castling field {field:?}")),
+            }
+        } else {
+            seen_lower = true;
+            lower_count += 1;
+            if lower_count > 2 {
+                return Err(format!("invalid castling field {field:?}"));
+            }
+            match byte {
+                b'k' | b'h' => flags[2] = true,
+                b'q' | b'a' => flags[3] = true,
+                b'b'..=b'g' => {}
+                _ => return Err(format!("invalid castling field {field:?}")),
+            }
+        }
+    }
+    let mut normalized = String::new();
+    for (enabled, ch) in flags.iter().zip(['K', 'Q', 'k', 'q']) {
+        if *enabled {
+            normalized.push(ch);
+        }
+    }
+    Ok(if normalized.is_empty() {
+        "-".to_string()
+    } else {
+        normalized
+    })
+}
+
 /// python-chess `BB_DARK_SQUARES`: a1 is dark, dark iff (rank + file) even.
 fn square_is_dark(sq: Square) -> bool {
     let i = sq.to_index();
@@ -112,6 +175,17 @@ impl Position {
         if parts.len() == 5 {
             parts.push("1".into());
         }
+        // Match python-chess's FEN grammar: turn is strictly lowercase w/b,
+        // castling accepts the python-chess/Shredder alphabet (A-H/a-h plus
+        // KQkq) and is normalized to the standard KQkq form for the crate.
+        if parts[1] != "w" && parts[1] != "b" {
+            return Err(format!(
+                "expected 'w' or 'b' for turn part of FEN: {fen:?}"
+            ));
+        }
+        let castling = normalize_castling_field(&parts[2])
+            .map_err(|e| format!("{e} in FEN {fen:?}"))?;
+        parts[2] = castling;
         let board = Board::from_str(&parts.join(" "))
             .map_err(|e| format!("invalid FEN {fen:?}: {e}"))?;
         let raw_ep = if parts[3] == "-" {
@@ -681,8 +755,19 @@ pub fn perft(board: &Board, depth: u32) -> u64 {
     nodes
 }
 
+/// Validate an exposed perft depth against [`MAX_PERFT_DEPTH`].
+pub fn validate_perft_depth(depth: u32) -> Result<(), String> {
+    if depth > MAX_PERFT_DEPTH {
+        return Err(format!(
+            "perft depth {depth} exceeds maximum supported depth {MAX_PERFT_DEPTH}"
+        ));
+    }
+    Ok(())
+}
+
 /// `perft(fen, depth)` entry point used by tests and the Python binding.
 pub fn perft_fen(fen: &str, depth: u32) -> Result<u64, String> {
+    validate_perft_depth(depth)?;
     let pos = Position::from_fen(fen)?;
     Ok(perft(&pos.board, depth))
 }
@@ -826,5 +911,38 @@ mod tests {
             .expect("fullmove zero is accepted");
         assert_eq!(pos.fullmove_number(), 1);
         assert!(pos.to_fen().ends_with(" 0 1"));
+    }
+
+    #[test]
+    fn fen_turn_grammar_matches_python_chess() {
+        let base = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        assert!(Position::from_fen(&format!("{base} W KQkq - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} B KQkq - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} white KQkq - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} w KQkq - 0 1")).is_ok());
+    }
+
+    #[test]
+    fn fen_castling_grammar_and_shredder_normalization() {
+        let base = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        assert!(Position::from_fen(&format!("{base} w X - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} w KQx - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} w qK - 0 1")).is_err());
+        assert!(Position::from_fen(&format!("{base} w KQkqK - 0 1")).is_err());
+        // The python-chess castling regex permits repeated letters; duplicate
+        // flags collapse to one canonical right.
+        let pos = Position::from_fen(&format!("{base} w KK - 0 1")).expect("duplicate K");
+        assert!(pos.to_fen().contains(" w K "));
+        // Shredder letters map to standard KQkq and round-trip canonically.
+        let pos = Position::from_fen(&format!("{base} w HAha - 0 1")).expect("Shredder FEN");
+        assert!(pos.to_fen().contains(" w KQkq "));
+        let pos = Position::from_fen(&format!("{base} w Hq - 0 1")).expect("partial Shredder FEN");
+        assert!(pos.to_fen().contains(" w Kq "));
+    }
+
+    #[test]
+    fn perft_rejects_absurd_depth() {
+        assert!(perft_fen(START_FEN, MAX_PERFT_DEPTH + 1).is_err());
+        assert!(perft_fen(START_FEN, 0).is_ok());
     }
 }

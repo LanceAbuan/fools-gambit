@@ -681,20 +681,38 @@ def _find_dylib():
     env = os.environ.get("ORT_DYLIB_PATH")
     if env and pathlib.Path(env).is_file():
         return pathlib.Path(env)
-    for hit in sorted((ROOT / "target").glob("**/onnxruntime.dll")):
-        return hit
+    candidates = []
+    # The installed package is authoritative across platforms (the CI Linux
+    # runner ships libonnxruntime.so in <site-packages>/onnxruntime/capi).
+    try:
+        import onnxruntime
+
+        candidates.append(pathlib.Path(onnxruntime.__file__).resolve().parent / "capi")
+    except ImportError:
+        pass
+    candidates.append(ROOT / "target")
+    for base in candidates:
+        for pattern in ("onnxruntime.dll", "libonnxruntime.dylib", "libonnxruntime.so*"):
+            for hit in sorted(base.glob(f"**/{pattern}")):
+                return hit
     return None
+
+
+def _missing(message: str) -> None:
+    if os.environ.get("FSG_REQUIRE_ORT") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
 
 
 @pytest.fixture(scope="module")
 def selfplay_env():
     if not hasattr(gambit_core, "selfplay_game"):
-        pytest.skip("wheel built without --features onnx (no selfplay_game)")
+        _missing("wheel built without --features onnx (no selfplay_game)")
     if not MODEL_PATH.is_file():
-        pytest.skip("models/gambitnet-v2.onnx missing (run scripts/export_onnx.py)")
+        _missing("models/gambitnet-v2.onnx missing (run scripts/export_onnx.py)")
     dylib = _find_dylib()
     if dylib is None:
-        pytest.skip("onnxruntime dylib not found under target/ (set ORT_DYLIB_PATH)")
+        _missing("onnxruntime dylib not found (set ORT_DYLIB_PATH)")
     old = os.environ.get("ORT_DYLIB_PATH")
     os.environ["ORT_DYLIB_PATH"] = str(dylib)
     yield dylib

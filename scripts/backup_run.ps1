@@ -19,11 +19,33 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not $PSBoundParameters.ContainsKey('RunId') -and $env:FSG_RUN_ID) { $RunId = $env:FSG_RUN_ID }
+# RunId is joined into both source and destination paths: accept only a single
+# safe path segment (no separators, drive/root prefixes or dot segments).
+if (-not $RunId -or $RunId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or [System.IO.Path]::IsPathRooted($RunId)) {
+    [Console]::Error.WriteLine(("backup FAILED: invalid RunId: {0}" -f $RunId))
+    exit 1
+}
 $Root = Split-Path -Parent $PSScriptRoot
 $Run = Join-Path $Root ("runs\scratch\{0}" -f $RunId)
 # Namespace the destination by run id so retention pruning/pointers/manifests
 # from different runs can never delete or reference each other's artifacts.
 $Dest = Join-Path $Destination $RunId
+function Assert-ChildPath([string]$Child, [string]$Parent, [string]$Label) {
+    $parentFull = [System.IO.Path]::GetFullPath($Parent).TrimEnd('\')
+    $childFull = [System.IO.Path]::GetFullPath($Child)
+    if (-not $childFull.StartsWith($parentFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ("{0} escapes {1}: {2}" -f $Label, $parentFull, $childFull)
+    }
+    return $childFull
+}
+try {
+    $Run = Assert-ChildPath $Run (Join-Path $Root 'runs') 'run path'
+    $Dest = Assert-ChildPath $Dest $Destination 'backup destination'
+}
+catch {
+    [Console]::Error.WriteLine(("backup FAILED: {0}" -f $_.Exception.Message))
+    exit 1
+}
 $Log = Join-Path $Root 'data\backup.log'
 $LogDir = Split-Path -Parent $Log
 if (-not (Test-Path $LogDir)) {
@@ -64,7 +86,7 @@ function Move-Atomic([string]$Source, [string]$Target) {
 }
 
 function Copy-Verified([string]$Source, [string]$Target) {
-    if (-not (Test-Path $Source)) {
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
         throw ("selected backup source disappeared before copy: {0}" -f $Source)
     }
     if ($DryRun) {
@@ -74,32 +96,97 @@ function Copy-Verified([string]$Source, [string]$Target) {
     $targetDir = Split-Path -Parent $Target
     $tempName = ".{0}.{1}.tmp" -f ([IO.Path]::GetFileName($Target)), ([guid]::NewGuid().ToString('N'))
     $temp = Join-Path $targetDir $tempName
+    $sha = $null
+    $sourceStream = $null
+    $targetStream = $null
+    $tmpHash = $null
     try {
-        # Copy + verify the temp sibling first; only a fully verified file may
-        # replace the previous good backup.
-        Copy-Item $Source $temp -Force -ErrorAction Stop
-        $src = Get-Item $Source
-        $tmp = Get-Item $temp
-        if ($src.Length -ne $tmp.Length) {
-            throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $src.Length, $tmp.Length)
+        # Stream-copy while hashing the exact byte snapshot we read: a live
+        # append-only source may keep growing, so never compare against a
+        # second read of the live source after the copy. Verify the temp
+        # sibling's own hash/length before atomically replacing the target.
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $share = [System.IO.FileShare](
+                [int][System.IO.FileShare]::ReadWrite -bor [int][System.IO.FileShare]::Delete
+            )
+            $sourceStream = [System.IO.File]::Open(
+                $Source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share
+            )
+            $targetStream = [System.IO.File]::Create($temp)
+            $buffer = New-Object byte[] (1024 * 1024)
+            [int64]$bytes = 0
+            while (($read = $sourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $targetStream.Write($buffer, 0, $read)
+                [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+                $bytes += $read
+            }
+            $targetStream.Flush()
+            [void]$sha.TransformFinalBlock([byte[]]@(), 0, 0)
+            $srcHash = ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant()
+            $tmp = Get-Item -LiteralPath $temp
+            if ($tmp.Length -ne $bytes) {
+                throw ("size mismatch after copy: {0} ({1} != {2})" -f $Source, $bytes, $tmp.Length)
+            }
+            $tmpHash = Get-Sha256 $temp
+            if ($srcHash -ne $tmpHash) {
+                throw ("hash mismatch after copy: {0}" -f $Source)
+            }
         }
-        $srcHash = Get-Sha256 $Source
-        $tmpHash = Get-Sha256 $temp
-        if ($srcHash -ne $tmpHash) {
-            throw ("hash mismatch after copy: {0}" -f $Source)
+        finally {
+            if ($targetStream) { $targetStream.Dispose(); $targetStream = $null }
+            if ($sourceStream) { $sourceStream.Dispose(); $sourceStream = $null }
+            if ($sha) { $sha.Dispose(); $sha = $null }
         }
         Move-Atomic $temp $Target
     }
     finally {
-        if (Test-Path $temp) {
-            Remove-Item $temp -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $temp) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
         }
     }
-    $dst = Get-Item $Target
+    $dst = Get-Item -LiteralPath $Target
     return @{ name = $dst.Name; bytes = $dst.Length; sha256 = $tmpHash }
 }
 
+# Single-instance guard: overlapping backups must not race pointer/DB
+# publication or retention pruning. Keyed by repo root + destination so
+# independent destinations remain independent.
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $mutexKeyMaterial = "{0}|{1}" -f `
+        ([System.IO.Path]::GetFullPath($Root).ToLowerInvariant()),
+        ([System.IO.Path]::GetFullPath($Destination).ToLowerInvariant())
+    $mutexKey = [System.BitConverter]::ToString(
+        $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($mutexKeyMaterial))
+    ).Replace('-', '').Substring(0, 12)
+}
+finally {
+    $sha.Dispose()
+}
+$mutexName = "Global\FoolsGambitBackup-$mutexKey"
+try {
+    $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+}
+catch {
+    Write-Host ("WARN could not open global backup mutex ({0}); using session-local mutex" -f $_.Exception.Message)
+    $mutex = New-Object System.Threading.Mutex($false, "Local\FoolsGambitBackup-$mutexKey")
+}
+$mutexAcquired = $false
+try {
+    $mutexAcquired = $mutex.WaitOne(0)
+}
+catch [System.Threading.AbandonedMutexException] {
+    $mutexAcquired = $true
+}
+if (-not $mutexAcquired) {
+    Write-Host 'backup already running for this root/destination; exiting'
+    $mutex.Dispose()
+    exit 0
+}
+
 $stagedPublishes = @()
+$exitCode = 1
 try {
     if (-not (Test-Path $Run)) {
         throw ("run directory not found: {0}" -f $Run)
@@ -195,8 +282,20 @@ try {
     $runCheckpoints = Join-Path $Run 'checkpoints'
     if (Test-Path $runCheckpoints) {
         Get-ChildItem $runCheckpoints -Filter 'ckpt-*.pt' -ErrorAction SilentlyContinue |
-            Sort-Object Name | Select-Object -Last 8 |
-            ForEach-Object { $checkpointFiles[$_.FullName] = $_ }
+            ForEach-Object {
+                $step = [int64]-1
+                $games = [int64]-1
+                if ($_.BaseName -match '^ckpt-(\d+)-(\d+)') {
+                    $step = [int64]$Matches[1]
+                    $games = [int64]$Matches[2]
+                }
+                elseif ($_.BaseName -match '^ckpt-(\d+)') {
+                    $step = [int64]$Matches[1]
+                }
+                [pscustomobject]@{ File = $_; Step = $step; Games = $games; Name = $_.Name }
+            } |
+            Sort-Object Step, Games, Name | Select-Object -Last 8 |
+            ForEach-Object { $checkpointFiles[$_.File.FullName] = $_.File }
     }
     foreach ($pointerInfo in $championPointers) {
         $pointerPath = if ($DryRun) { $pointerInfo.Source } else { $pointerInfo.Backup }
@@ -288,11 +387,17 @@ try {
         }
     }
 
-    # Newest resume states (~0.7 GB each) - enough to resume from.
+    # Newest resume states (~0.7 GB each) - enough to resume from. Select by
+    # parsed numeric step, not lexicographic name.
     $states = Get-ChildItem (Join-Path $Run 'state') -Filter 'state-*.pt' -ErrorAction SilentlyContinue |
-        Sort-Object Name | Select-Object -Last 2
+        ForEach-Object {
+            $step = [int64]-1
+            if ($_.BaseName -match '^state-(\d+)$') { $step = [int64]$Matches[1] }
+            [pscustomobject]@{ File = $_; Step = $step; Name = $_.Name }
+        } |
+        Sort-Object Step, Name | Select-Object -Last 2
     foreach ($state in $states) {
-        $entry = Copy-Verified $state.FullName (Join-Path $Dest ("state\{0}" -f $state.Name))
+        $entry = Copy-Verified $state.File.FullName (Join-Path $Dest ("state\{0}" -f $state.Name))
         if ($entry) { $manifest.files += $entry }
     }
 
@@ -415,7 +520,7 @@ try {
     }
     Write-Log ("backup ok: run={0} files={1} bytes={2} dry_run={3}" -f `
         $RunId, $manifest.files.Count, $bytes, [bool]$DryRun)
-    exit 0
+    $exitCode = 0
 }
 catch {
     foreach ($publish in @($stagedPublishes)) {
@@ -424,5 +529,12 @@ catch {
         }
     }
     Write-Log ("backup FAILED: {0}" -f $_.Exception.Message)
-    exit 1
+    $exitCode = 1
 }
+finally {
+    if ($mutexAcquired) {
+        try { $mutex.ReleaseMutex() } catch { }
+    }
+    if ($mutex) { $mutex.Dispose() }
+}
+exit $exitCode

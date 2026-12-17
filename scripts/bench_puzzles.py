@@ -110,7 +110,7 @@ def main() -> int:
             print("[puzzles] no checkpoints found", file=sys.stderr)
             return 1
         ckpt_path = str(files[-1])
-    data = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    data = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     config = ModelConfig.from_dict(data["config"])
     model = GambitNet(config)
     model.load_state_dict(data["model_state"])

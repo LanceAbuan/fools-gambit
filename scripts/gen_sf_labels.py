@@ -50,13 +50,19 @@ def _b64(array: np.ndarray) -> str:
 
 
 def _random_opening(rng: random.Random, plies: int = 6) -> chess.Board:
-    board = chess.Board()
-    for _ in range(plies):
-        moves = list(board.legal_moves)
-        if not moves:
-            break
-        board.push(rng.choice(moves))
-    return board
+    # A random walk can end on a terminal position (or with no legal move at
+    # an early ply); retry until we have a playable opening instead of handing
+    # build_record a position it must reject.
+    for _ in range(64):
+        board = chess.Board()
+        for _ in range(plies):
+            moves = list(board.legal_moves)
+            if not moves:
+                break
+            board.push(rng.choice(moves))
+        if not board.is_game_over(claim_draw=True) and any(board.legal_moves):
+            return board
+    raise ValueError("could not sample a non-terminal opening position")
 
 
 def _coerce_move(board: chess.Board, move) -> chess.Move | None:
@@ -208,6 +214,7 @@ def main() -> int:
         version = pointer.weight_version if pointer is not None else 0
 
     written = 0
+    skipped = 0
     black_engine = None
     # Which side is the teacher? None = full strength (strongest), else the
     # UCI skill value. Equal strength -> record both sides.
@@ -227,15 +234,24 @@ def main() -> int:
             black_engine.__enter__()
         try:
             for i in range(args.games):
-                record = build_record(
-                    engine,
-                    seed=args.seed + i,
-                    weight_version=version,
-                    max_plies=args.max_plies,
-                    opening_plies=args.opening_plies,
-                    black_engine=black_engine,
-                    strong_side=strong_side,
-                )
+                try:
+                    record = build_record(
+                        engine,
+                        seed=args.seed + i,
+                        weight_version=version,
+                        max_plies=args.max_plies,
+                        opening_plies=args.opening_plies,
+                        black_engine=black_engine,
+                        strong_side=strong_side,
+                    )
+                except ValueError as exc:
+                    skipped += 1
+                    print(
+                        f"[sf-labels] skipping game {i+1}/{args.games}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 path = write_game_record(args.spool_dir, record)
                 written += 1
                 print(
@@ -246,8 +262,12 @@ def main() -> int:
         finally:
             if black_engine is not None:
                 black_engine.__exit__(None, None, None)
-    print(f"[sf-labels] wrote {written} games (weight_version {version})", flush=True)
-    return 0
+    print(
+        f"[sf-labels] wrote {written} games (weight_version {version})"
+        + (f", skipped {skipped} failed game(s)" if skipped else ""),
+        flush=True,
+    )
+    return 0 if written > 0 or args.games == 0 else 1
 
 
 if __name__ == "__main__":

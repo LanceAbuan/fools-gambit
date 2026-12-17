@@ -43,7 +43,7 @@ from training.pipeline import NIGHT_V2_PROFILE
 
 
 def load_v1_model(src: Path) -> tuple[GambitNet, dict]:
-    data = torch.load(src, map_location="cpu", weights_only=False)
+    data = torch.load(src, map_location="cpu", weights_only=True)
     cfg = ModelConfig.from_dict(data["config"])  # pre-WP-C dict -> value_head defaults to "scalar"
     model = GambitNet(cfg)
     model.load_state_dict(data["model_state"], strict=True)

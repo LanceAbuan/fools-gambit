@@ -50,11 +50,12 @@ const V2_ENCODE_HISTORY_STEPS: usize = 7;
 
 /// Locate the ONNX Runtime shared library for `load-dynamic` builds.
 ///
-/// Resolution order: `ORT_DYLIB_PATH` (respected untouched) -> the ort-sys
-/// build cache under `<crate>/../target/<profile>/build/ort-sys-*/out/`
-/// (covers `cargo test` and in-tree wheels) -> `None` (ort then falls back to
-/// its default loader search; adjacent-to-.pyd wheel installs should set
-/// `ORT_DYLIB_PATH` from python, see `gambit_core.ort_dylib_path`).
+/// Resolution order: `ORT_DYLIB_PATH` (respected untouched) -> the compiled
+/// extension's matching profile first (release wheels probe `target/release`,
+/// debug/test builds probe `target/debug`) under `<crate>/../target/<profile>/`
+/// and its ort-sys build cache, then the other profile -> `None` (ort then
+/// falls back to its default loader search; adjacent-to-.pyd wheel installs
+/// should set `ORT_DYLIB_PATH` from python, see `gambit_core.ort_dylib_path`).
 pub fn resolve_dylib() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
         if !p.is_empty() {
@@ -63,12 +64,13 @@ pub fn resolve_dylib() -> Option<PathBuf> {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent()?;
-    let mut profiles: Vec<String> = Vec::new();
-    for extra in ["debug", "release"] {
-        if profiles.iter().all(|p| p != extra) {
-            profiles.push(extra.to_string());
-        }
-    }
+    // Prefer the profile that matches the compiled extension (release wheels
+    // probe target/release first; debug/test binaries probe target/debug).
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
     let names = [
         "onnxruntime.dll",
         "libonnxruntime.so",
@@ -78,7 +80,7 @@ pub fn resolve_dylib() -> Option<PathBuf> {
         // The copied-dylib layout (WP-H H2): target/<profile>/<dylib-name>;
         // probe every platform spelling, not only the Windows DLL name.
         for name in names {
-            let flat = root.join("target").join(profile.as_str()).join(name);
+            let flat = root.join("target").join(profile).join(name);
             if flat.is_file() {
                 return Some(flat);
             }
@@ -136,20 +138,35 @@ fn ort_err(context: &str, e: impl std::fmt::Display) -> String {
 /// weight hot-reload keeps working — only the API init + environment are
 /// process-global). The dylib is resolved once, on first use.
 fn shared_environment() -> Result<Environment, String> {
-    static ORT_ENVIRONMENT: std::sync::OnceLock<Result<Environment, String>> =
-        std::sync::OnceLock::new();
-    ORT_ENVIRONMENT
-        .get_or_init(|| {
-            let env_builder = match resolve_dylib() {
-                Some(path) => ort::init_from(&path).map_err(|e| ort_err("dylib load", e))?,
-                None => ort::init(),
-            };
-            env_builder
-                .with_name("gambit-core")
-                .build()
-                .map_err(|e| ort_err("environment", e))
-        })
-        .clone()
+    // Cache only SUCCESS: a transient init failure (missing/blocked dylib)
+    // must be retryable after `ORT_DYLIB_PATH` or environment state changes.
+    static ORT_ENVIRONMENT: std::sync::OnceLock<Environment> = std::sync::OnceLock::new();
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    if let Some(environment) = ORT_ENVIRONMENT.get() {
+        return Ok(environment.clone());
+    }
+    let _guard = INIT_LOCK
+        .lock()
+        .map_err(|_| ort_err("environment", "init lock poisoned"))?;
+    if let Some(environment) = ORT_ENVIRONMENT.get() {
+        return Ok(environment.clone());
+    }
+    let env_builder = match resolve_dylib() {
+        Some(path) => ort::init_from(&path).map_err(|e| ort_err("dylib load", e))?,
+        None => ort::init(),
+    };
+    let environment = env_builder
+        .with_name("gambit-core")
+        .build()
+        .map_err(|e| ort_err("environment", e))?;
+    match ORT_ENVIRONMENT.set(environment.clone()) {
+        Ok(()) => Ok(environment),
+        Err(_) => Ok(ORT_ENVIRONMENT
+            .get()
+            .expect("OnceLock was populated by another thread")
+            .clone()),
+    }
 }
 
 /// A loaded ONNX model + its execution-provider status.

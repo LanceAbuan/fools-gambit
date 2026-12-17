@@ -29,6 +29,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from training.encoder import encoder_version_for_model
 from training.ladder import Arena
 from training.pipeline import _load_champion
 from training.selfplay import ArenaConfig, BatchNNEvaluator
@@ -42,7 +43,12 @@ def main() -> int:
     parser.add_argument("--sims", type=int, default=96)
     parser.add_argument("--parallel", type=int, default=8)
     parser.add_argument("--max-plies", type=int, default=200)
-    parser.add_argument("--search-backend", default="rust", choices=["python", "rust"])
+    parser.add_argument(
+        "--search-backend",
+        default="auto",
+        choices=["auto", "python", "rust"],
+        help="auto selects python for v2 checkpoints (the Rust bridge rejects them)",
+    )
     args = parser.parse_args()
 
     import torch
@@ -52,12 +58,42 @@ def main() -> int:
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     started = time.perf_counter()
-    candidate, cand_tag, _cand_cfg = _load_champion(pathlib.Path(args.candidate), device)
-    champion, champ_tag, _champ_cfg = _load_champion(pathlib.Path(args.champion), device)
+    cand_loaded = _load_champion(pathlib.Path(args.candidate), device)
+    if cand_loaded is None:
+        print(
+            f"[gate-verify] could not load candidate checkpoint: {args.candidate}",
+            file=sys.stderr,
+        )
+        return 2
+    champion_loaded = _load_champion(pathlib.Path(args.champion), device)
+    if champion_loaded is None:
+        print(
+            f"[gate-verify] could not load champion checkpoint: {args.champion}",
+            file=sys.stderr,
+        )
+        return 2
+    candidate, cand_tag, _cand_cfg = cand_loaded
+    champion, champ_tag, _champ_cfg = champion_loaded
+    try:
+        cand_encoder = encoder_version_for_model(candidate)
+        champ_encoder = encoder_version_for_model(champion)
+    except ValueError as exc:
+        print(f"[gate-verify] unsupported checkpoint layout: {exc}", file=sys.stderr)
+        return 2
+    backend = args.search_backend
+    if backend == "auto":
+        backend = "python" if max(cand_encoder, champ_encoder) >= 2 else "rust"
+    if backend == "rust" and max(cand_encoder, champ_encoder) >= 2:
+        print(
+            "[gate-verify] search_backend='rust' cannot search v2 (104-plane) "
+            "checkpoints; rerouting to python",
+            flush=True,
+        )
+        backend = "python"
     print(
         f"[gate-verify] candidate {cand_tag} vs champion {champ_tag} | "
         f"{args.games} games, {args.sims} sims, parallel {args.parallel}, "
-        f"backend {args.search_backend} | device {device}",
+        f"backend {backend} | device {device}",
         flush=True,
     )
 
@@ -70,7 +106,7 @@ def main() -> int:
             max_plies=args.max_plies,
             parallel=args.parallel,
             sprt_early_stop=False,  # SPRT forces the SEQUENTIAL path
-            search_backend=args.search_backend,
+            search_backend=backend,
         ),
     )
     match = arena.match(cand_tag, champ_tag)

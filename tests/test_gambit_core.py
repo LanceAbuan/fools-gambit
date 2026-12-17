@@ -146,6 +146,17 @@ class TestApiSurface:
         assert b.fullmove_number == 1
         assert b.fen().endswith(" 0 1")
 
+    def test_fen_turn_and_castling_grammar_matches_python_chess(self):
+        base = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+        for bad_turn in ("W", "B", "white"):
+            with pytest.raises(ValueError):
+                gambit_core.Board(f"{base} {bad_turn} KQkq - 0 1")
+        for bad_castle in ("X", "KQx", "qK", "KQkqK"):
+            with pytest.raises(ValueError):
+                gambit_core.Board(f"{base} w {bad_castle} - 0 1")
+        assert gambit_core.Board(f"{base} w HAha - 0 1").fen().split()[2] == "KQkq"
+        assert gambit_core.Board(f"{base} w KK - 0 1").fen().split()[2] == "K"
+
     def test_copy_on_make(self):
         b = gambit_core.Board()
         b2 = b.make_move("e2e4")
@@ -174,6 +185,12 @@ class TestPerft:
         # Stalemate: perft(1) == 0.
         stale = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
         assert gambit_core.perft(stale, 1) == 0
+
+    def test_perft_depth_is_bounded(self):
+        with pytest.raises(ValueError):
+            gambit_core.perft(chess.STARTING_FEN, 999)
+        with pytest.raises(ValueError):
+            gambit_core.Board().perft(999)
 
 
 class TestBoardState:
@@ -387,6 +404,18 @@ class TestEncoderV2RustMirror:
             history = replay_history(roots[row], moves)
             expected = encode_v2(board, history)
             assert np.array_equal(rust[row], expected), f"v2 mirror divergence in {fen}"
+
+    def test_encode_v2_normalizes_equivalent_fens(self):
+        base = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+        rows = gambit_core.encode_batch_v2(
+            [
+                f"{base} w HAha - 0 0",
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 0",
+            ],
+            [[], ["e2e4"]],
+        )
+        canonical = gambit_core.encode_batch_v2([f"{base} w KQkq - 0 1"], [[]])
+        assert np.array_equal(rows[0], canonical[0])
 
 
 if __name__ == "__main__":

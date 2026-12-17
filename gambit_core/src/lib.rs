@@ -118,9 +118,11 @@ impl PyBoard {
         self.pos.to_fen()
     }
 
-    /// Count leaf nodes of the legal-move tree to `depth`.
-    fn perft(&self, depth: u32) -> u64 {
-        position::perft(self.pos.board(), depth)
+    /// Count leaf nodes of the legal-move tree to `depth` (bounded to a safe
+    /// recursion depth; deeper requests raise ValueError).
+    fn perft(&self, depth: u32) -> PyResult<u64> {
+        position::validate_perft_depth(depth).map_err(PyValueError::new_err)?;
+        Ok(position::perft(self.pos.board(), depth))
     }
 
     /// Encode this position into a (29, 8, 8) float32 tensor

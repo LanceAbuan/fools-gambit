@@ -359,9 +359,13 @@ pub fn encode_batch_v2_rows(
         }
         let replayed = replay[replay.len() - 1];
         let replayed_fen = replayed.to_fen();
-        if replayed_fen != *fen {
+        let given_fen = cur.to_fen();
+        // Compare canonical positions: equivalent inputs may differ in
+        // accepted-but-noncanonical spelling (fullmove 0 vs 1, Shredder
+        // castling letters, omitted clock fields, whitespace).
+        if replayed_fen != given_fen {
             return Err(bad(format!(
-                "history replay mismatch: replayed {replayed_fen} != given {fen}"
+                "history replay mismatch: replayed {replayed_fen} != given {fen} (normalized {given_fen})"
             )));
         }
         // history = [P_{L-1}, ..., P_0] = python [t-1, t-2, ...].

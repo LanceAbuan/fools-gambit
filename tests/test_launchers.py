@@ -47,6 +47,9 @@ def test_backup_covers_checkpoints_and_sqlite_archive() -> None:
     assert "protectedCheckpointNames" in text
     assert "keepCheckpointNames" in text
     assert "run.json" in text
+    assert "Assert-ChildPath" in text
+    assert "FoolsGambitBackup-" in text
+    assert "TransformBlock" in text
 
 
 def test_watchdog_logs_off_the_return_stream_and_skips_python_fleet() -> None:
@@ -134,6 +137,9 @@ def test_watchdog_keeps_run_identity_durability_and_completion_guards() -> None:
     assert "Clear-TrainerRunState" in text
     assert "$runCompleted" in text
     assert "*serve.py*" in text
+    assert "Test-RepoOwnedProcess" in text
+    assert "active run id is missing/corrupt" in text
+    assert "feeder_heartbeat" in text
 
 
 def test_backup_copies_are_atomic() -> None:
@@ -166,6 +172,11 @@ def test_ci_exercises_onnx_and_windows_scripts() -> None:
     assert "cargo test --manifest-path gambit_core/Cargo.toml --features onnx" in text
     assert "cargo clippy --manifest-path gambit_core/Cargo.toml --features onnx" in text
     assert "ORT_DYLIB_PATH" in text
+    assert "branches: [main, staging]" in text
+    assert "shell: powershell" in text
+    assert "Backup dry-run smoke test" in text
+    pyproject = (ROOT / "gambit_core" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "--features onnx" in pyproject
 
 
 def test_watchdog_round5_stage_timeout_run_scoping_and_tree_kill() -> None:
