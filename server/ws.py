@@ -29,7 +29,6 @@ from weakref import WeakKeyDictionary
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from . import config, engine, journal
-from .api.train import metrics_snapshot
 from .clientip import resolve_client_ip
 
 router = APIRouter()
@@ -494,27 +493,32 @@ class Hub:
 hub = Hub()
 
 
-async def _reject(ws: WebSocket, message: str, *, topic: str = "") -> None:
+async def _send_bounded_json(ws: WebSocket, payload: dict[str, Any]) -> None:
+    """Send one control frame with a timeout; timeout means disconnect."""
     try:
         await asyncio.wait_for(
-            _ws_send_json(
-                ws,
-                {
-                    "seq": 0,
-                    "topic": topic,
-                    "type": "error",
-                    "payload": {"message": message},
-                    "ts": _now(),
-                },
-            ),
+            _ws_send_json(ws, payload),
             timeout=OVERFLOW_CLOSE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
         # A stalled send lock/transport must not raise out of the endpoint as
         # an ASGI traceback; treat the client as disconnected and let the
         # endpoint's cleanup/finally release its admission slot.
-        log.debug("ws: reject send timed out; treating client as disconnected", exc_info=True)
+        log.debug("ws: control send timed out; treating client as disconnected", exc_info=True)
         raise WebSocketDisconnect(1008) from None
+
+
+async def _reject(ws: WebSocket, message: str, *, topic: str = "") -> None:
+    await _send_bounded_json(
+        ws,
+        {
+            "seq": 0,
+            "topic": topic,
+            "type": "error",
+            "payload": {"message": message},
+            "ts": _now(),
+        },
+    )
 
 
 async def _subscribe_train(ws: WebSocket) -> None:
@@ -527,20 +531,19 @@ async def _subscribe_train(ws: WebSocket) -> None:
     subscribers) and no window in which live frames can slip between the
     backlog snapshot and registration.
     """
-    # File scans stay off the event loop. This snapshot may be a little older
-    # than the registration instant; that is fine for telemetry, and it must
-    # not delay the atomic journal handoff below.
-    snapshot = await asyncio.to_thread(metrics_snapshot)
+    # File scans stay off the event loop on the train-feed's dedicated
+    # executor (single-flight cached snapshot). This snapshot may be a little
+    # older than the registration instant; that is fine for telemetry, and it
+    # must not delay the atomic journal handoff below.
     # Local import: telemetry imports this module's hub, so a top-level import
     # would be circular.
-    from .telemetry import flush_journal
+    from .telemetry import flush_journal, load_journal_backlog, load_metrics_snapshot
 
+    snapshot = await load_metrics_snapshot()
     async with train_feed_lock():
         await flush_journal()
         cutoff = journal.cursor()
-        backlog = await asyncio.to_thread(
-            journal.backlog, journal.BACKLOG_LINES, None, end_offset=cutoff
-        )
+        backlog = await load_journal_backlog(cutoff)
         await hub.subscribe_snapshot("train", ws, "metrics", snapshot)
         for payload in backlog:
             # Additive marker: these are replayed backlog lines, not the live
@@ -619,7 +622,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 if topic in joined:
                     await hub.unsubscribe(topic, ws)
                     joined.discard(topic)
-                await _ws_send_json(
+                await _send_bounded_json(
                     ws,
                     {
                         "seq": 0,
@@ -648,7 +651,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 continue
             if topic.startswith("game:"):
                 gid = topic.split(":", 1)[1]
-                token = str(raw.get("token", "")) or ws.cookies.get(f"fsg_play_{gid}")
+                raw_token = raw.get("token")
+                token = (
+                    raw_token
+                    if isinstance(raw_token, str) and raw_token
+                    else ws.cookies.get(f"fsg_play_{gid}")
+                )
                 try:
                     await asyncio.to_thread(engine.authorize_play_game_sync, gid, token)
                     session = await engine.aget_session(gid)

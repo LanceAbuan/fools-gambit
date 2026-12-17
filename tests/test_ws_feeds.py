@@ -82,6 +82,32 @@ def test_backlog_frames_marked_replayed(
         pytest.fail("no replayed backlog log frame arrived")
 
 
+def test_metrics_snapshot_is_single_flight_on_dedicated_executor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+
+    calls: list[str] = []
+
+    def fake_snapshot():
+        calls.append(threading.current_thread().name)
+        return {"games_played": len(calls)}
+
+    monkeypatch.setattr(telemetry, "metrics_snapshot", fake_snapshot)
+    telemetry.reset_metrics_cache()
+
+    async def scenario():
+        return await asyncio.gather(
+            telemetry.load_metrics_snapshot(),
+            telemetry.load_metrics_snapshot(),
+        )
+
+    first, second = asyncio.run(scenario())
+    assert first == second == {"games_played": 1}
+    assert len(calls) == 1
+    assert calls[0].startswith("fsg-train-io")
+
+
 def test_train_feed_idles_without_subscribers(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[str, str]] = []
     original = telemetry.hub.send

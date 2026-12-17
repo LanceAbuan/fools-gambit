@@ -319,6 +319,46 @@ _sessions: dict[str, Session] = {}
 MAX_CACHED_SESSIONS = 200
 _lock = threading.Lock()
 
+
+def _evict_finished_sessions_locked(*, keep_id: str | None = None) -> None:
+    """Drop oldest finished sessions until within MAX_CACHED_SESSIONS.
+
+    Caller holds ``_lock``. Active sessions are never evicted (correctness
+    beats the cache bound; active-only overflow is bounded by the active cap
+    and logged).
+    """
+    overflow = len(_sessions) - MAX_CACHED_SESSIONS
+    if overflow <= 0:
+        return
+    finished = sorted(
+        (
+            (sess.last_activity, key)
+            for key, sess in _sessions.items()
+            if key != keep_id and sess.status == "finished"
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for _activity, key in finished[:overflow]:
+        _sessions.pop(key, None)
+    remaining = len(_sessions) - MAX_CACHED_SESSIONS
+    if remaining > 0:
+        log.warning(
+            "session cache above cap (%d > %d): %d active session(s) retained",
+            len(_sessions),
+            MAX_CACHED_SESSIONS,
+            remaining,
+        )
+
+
+def _insert_session_locked(session: Session, *, keep_existing: bool = False) -> Session:
+    """Insert one session under ``_lock`` and enforce the cache bound."""
+    existing = _sessions.get(session.id)
+    if existing is not None and keep_existing:
+        return existing
+    _sessions[session.id] = session
+    _evict_finished_sessions_locked(keep_id=session.id)
+    return session
+
 _PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
 
 
@@ -525,7 +565,7 @@ def create_game(
             sf_active = sum(1 for s in active if s.opponent == "stockfish")
             if sf_active >= MAX_STOCKFISH_SESSIONS:
                 raise EngineUnavailable("stockfish capacity reached; try The Fool")
-        _sessions[session.id] = session
+        _insert_session_locked(session)
     return session
 
 
@@ -755,19 +795,7 @@ def get_session(gid: str) -> Session:
         existing = _sessions.get(gid)
         if existing is not None:
             return existing
-        _sessions[gid] = restored
-        # Bound the cache: archived rows are restored on demand, and without an
-        # eviction the dict (and the lobby payload built from it) grew for the
-        # process lifetime. Keep the newest MAX_CACHED_SESSIONS, dropping the
-        # oldest FINISHED ones first so in-progress games are never evicted.
-        if len(_sessions) > MAX_CACHED_SESSIONS:
-            finished = [
-                key
-                for key, sess in _sessions.items()
-                if key != gid and sess.status == "finished"
-            ]
-            for key in finished[: max(len(_sessions) - MAX_CACHED_SESSIONS, 0)]:
-                _sessions.pop(key, None)
+        _insert_session_locked(restored)
     return restored
 
 
@@ -889,7 +917,7 @@ def rehydrate_active() -> int:
         if session is None:
             continue
         with _lock:
-            _sessions.setdefault(gid, session)
+            _insert_session_locked(session, keep_existing=True)
         restored += 1
     if restored:
         log.info("rehydrated %d active game session(s) from the database", restored)

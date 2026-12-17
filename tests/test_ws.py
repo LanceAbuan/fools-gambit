@@ -63,6 +63,19 @@ def test_game_topic_auth_error_names_topic(client):
         assert msg["payload"]["message"] == "invalid play token"
 
 
+def test_null_token_falls_back_to_play_cookie(client):
+    created = client.post("/api/play/new", json={"color": "white"}).json()
+    gid = created["game_id"]
+    client.cookies.set(f"fsg_play_{gid}", created["play_token"])
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json(
+            {"seq": 1, "type": "subscribe", "topic": f"game:{gid}", "token": None}
+        )
+        state = ws.receive_json()
+        assert state["type"] == "state"
+        assert state["payload"]["game_id"] == gid
+
+
 def test_unsubscribe_is_supported(client):
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"seq": 1, "type": "subscribe", "topic": "lobby"})
