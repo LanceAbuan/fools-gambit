@@ -15,7 +15,9 @@ function LiveBoardCard({ slot }: { slot: LiveSlot }) {
       <CompactBoard fen={slot.fen} lastMove={slot.move} label={`Game ${slot.game}`} />
       <div className="watch-board-card__footer mono">
         <span>{slot.move || 'awaiting move'}</span>
-        <span title={slot.runId}>run {slot.runId}</span>
+        <span title={slot.runId ?? undefined}>
+          {slot.runId ? `run ${slot.runId}` : 'legacy run'}
+        </span>
       </div>
     </article>
   );

@@ -9,10 +9,10 @@ import {
   type LiveRunState,
 } from './runScoped';
 
-const live = (runId: string, game: number, ply: number, fen: string) =>
+const live = (runId: string, game: number, ply: number, fen: string, ts = ply) =>
   liveRunReducer(initialLiveRunState, {
     type: 'live',
-    payload: { run_id: runId, game, ply, fen, move: 'e2e4', ts: ply },
+    payload: { run_id: runId, game, ply, fen, move: 'e2e4', ts },
   });
 
 describe('run-scoped live reduction', () => {
@@ -36,7 +36,7 @@ describe('run-scoped live reduction', () => {
     const first = live('run-a', 3, 4, 'fen-a');
     const next = liveRunReducer(first, {
       type: 'live',
-      payload: { run_id: 'run-b', game: 3, ply: 1, fen: 'fen-b', move: 'd2d4', ts: 1 },
+      payload: { run_id: 'run-b', game: 3, ply: 1, fen: 'fen-b', move: 'd2d4', ts: 5 },
     });
     expect(next.runId).toBe('run-b');
     expect(Object.keys(next.slots)).toEqual(['run-b:3']);
@@ -133,6 +133,7 @@ describe('run-scoped live reduction', () => {
       payload: { run_id: '', game: 1, result: '1/2-1/2', plies: 10, ts: 5 },
     });
     expect(current.runId).toBeNull();
+    expect(current.slots[':1']?.runId).toBeNull();
     expect(current.slots[':1']?.result).toBe('1/2-1/2');
 
     const legacyLive = liveRunReducer(current, {
@@ -141,6 +142,7 @@ describe('run-scoped live reduction', () => {
     });
     expect(legacyLive.runId).toBeNull();
     expect(legacyLive.slots[':1']?.result).toBe('1/2-1/2');
+    expect(legacyLive.slots[':2']?.runId).toBeNull();
     expect(legacyLive.slots[':2']?.fen).toBe('fen-legacy');
 
     const first = live('run-a', 2, 1, 'fen');
@@ -224,5 +226,80 @@ describe('run-scoped live reduction', () => {
     });
     expect(selectLiveSlots(state).map((slot) => slot.game)).toEqual([1, 3]);
     expect(selectActiveSlots(state).map((slot) => slot.game)).toEqual([1, 3]);
+  });
+
+  it('orders non-timestamp runs by server event ts and rejects late old-run finishes', () => {
+    const oldRun = 'night-v2-2026-12-09c';
+    const newRun = 'night-v2-2026-12-09d';
+    let state = liveRunReducer(initialLiveRunState, {
+      type: 'live',
+      payload: { run_id: oldRun, game: 1, ply: 1, fen: 'fen-old', move: 'e2e4', ts: 100 },
+      receivedAt: 1_000,
+    });
+    state = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: newRun, game: 2, ply: 1, fen: 'fen-new', move: 'd2d4', ts: 200 },
+      receivedAt: 5_000,
+    });
+    expect(state.runId).toBe(newRun);
+    const lateEnd = liveRunReducer(state, {
+      type: 'game_end',
+      payload: { run_id: oldRun, game: 1, result: '1-0', plies: 10, ts: 150 },
+      receivedAt: 9_000,
+    });
+    expect(lateEnd).toBe(state);
+    expect(lateEnd.runId).toBe(newRun);
+    expect(lateEnd.slots[`${newRun}:2`]?.fen).toBe('fen-new');
+    expect(lateEnd.slots[`${oldRun}:1`]).toBeUndefined();
+  });
+
+  it('rejects switching back to a superseded run id even with a later timestamp', () => {
+    const oldRun = 'night-v2-2026-12-09c';
+    const newRun = 'night-v2-2026-12-09d';
+    let state = live(oldRun, 1, 1, 'fen-old', 100);
+    state = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: newRun, game: 2, ply: 1, fen: 'fen-new', move: 'd2d4', ts: 200 },
+    });
+    const replay = liveRunReducer(state, {
+      type: 'game_end',
+      payload: { run_id: oldRun, game: 1, result: '1-0', plies: 2, ts: 300 },
+      receivedAt: 99_000,
+    });
+    expect(replay).toBe(state);
+    const replayLive = liveRunReducer(state, {
+      type: 'live',
+      payload: { run_id: oldRun, game: 3, ply: 1, fen: 'fen-a2', move: 'e2e4', ts: 400 },
+    });
+    expect(replayLive).toBe(state);
+    expect(state.supersededRunIds).toContain(oldRun);
+  });
+
+  it('accepts an equal-timestamp game_end from a newer non-timestamp run', () => {
+    const currentRun = 'night-v2-2026-12-09d';
+    const nextRun = 'night-v2-2026-12-10a';
+    const sameMs = 1_700_000_000_123;
+    const first = liveRunReducer(initialLiveRunState, {
+      type: 'live',
+      payload: { run_id: currentRun, game: 1, ply: 4, fen: 'fen', move: 'e2e4', ts: sameMs },
+    });
+    const ended = liveRunReducer(first, {
+      type: 'game_end',
+      payload: { run_id: nextRun, game: 1, result: '1-0', plies: 10, ts: sameMs },
+      receivedAt: Date.now() + 10_000,
+    });
+    expect(ended.runId).toBe(nextRun);
+    expect(ended.slots[`${nextRun}:1`]?.result).toBe('1-0');
+    expect(ended.supersededRunIds).toContain(currentRun);
+  });
+
+  it('keeps client freshness timestamps separate from server ordering timestamps', () => {
+    const state = liveRunReducer(initialLiveRunState, {
+      type: 'live',
+      payload: { run_id: 'night-v2-2026-12-09d', game: 1, ply: 1, fen: 'fen', move: 'e2e4', ts: 100 },
+      receivedAt: 50_000,
+    });
+    expect(state.latestEventAt).toBe(100_000);
+    expect(state.slots['night-v2-2026-12-09d:1']?.updatedAt).toBe(50_000);
   });
 });

@@ -8,8 +8,10 @@ export function isThemePreference(value: unknown): value is ThemePreference {
 }
 
 export function readStoredTheme(): ThemePreference {
-  if (typeof localStorage === 'undefined') return 'system';
   try {
+    // Accessing localStorage itself can throw (sandboxed iframe / blocked
+    // storage), so the availability probe must live inside the try as well.
+    if (typeof localStorage === 'undefined') return 'system';
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     return isThemePreference(stored) ? stored : 'system';
   } catch {
@@ -18,8 +20,8 @@ export function readStoredTheme(): ThemePreference {
 }
 
 export function persistTheme(preference: ThemePreference): void {
-  if (typeof localStorage === 'undefined') return;
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(THEME_STORAGE_KEY, preference);
   } catch {
     // Storage can be unavailable (private mode/quota); the in-memory store wins.
