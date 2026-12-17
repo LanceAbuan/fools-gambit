@@ -186,6 +186,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Error 'backup dry-run ended with non-zero status'; exit 1 }
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -RunId '..\escape' -Destination $dest -DryRun
           if ($LASTEXITCODE -eq 0) { Write-Error 'invalid RunId was not rejected'; exit 1 }
+          # The expected rejection above left $LASTEXITCODE=1; reset it so the
+          # runner's trailing native-command exit check sees success.
+          $global:LASTEXITCODE = 0
           Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 
       - uses: astral-sh/setup-uv@v5

@@ -133,11 +133,11 @@ def main() -> int:
         if not isinstance(checkpoint_payload, dict) or not isinstance(
             checkpoint_payload.get("config"), dict
         ):
-            raise ValueError("checkpoint must carry a config dict")
+            raise TypeError("checkpoint must carry a config dict")
         cfg = ModelConfig.from_dict(checkpoint_payload["config"])
         champion_payload = torch.load(champion, map_location="cpu", weights_only=True)
         if not isinstance(champion_payload, dict):
-            raise ValueError("champion checkpoint is not a dict")
+            raise TypeError("champion checkpoint is not a dict")
     except Exception as exc:  # noqa: BLE001 - report bad evidence cleanly
         print(f"checkpoint evidence invalid: {exc}", file=sys.stderr)
         return 1
