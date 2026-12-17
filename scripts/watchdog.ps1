@@ -177,11 +177,12 @@ function Read-JsonFile([string]$Path) {
     }
 }
 
-function Save-WatchdogState([string]$RunId, [int]$StaleObservations, [int]$Iteration = 0) {
+function Save-WatchdogState([string]$RunId, [int]$StaleObservations, [int]$Iteration = 0, [bool]$IdentityReset = $false) {
     $payload = @{
         run_id = $RunId
         stale_observations = $StaleObservations
         iteration = $Iteration
+        identity_reset = $IdentityReset
         updated_at = (Get-Date).ToString('o')
     } | ConvertTo-Json
     Write-TextAtomic $WatchdogStatePath $payload
@@ -266,6 +267,22 @@ $feederCmd  = Join-Path $Root 'scripts\launch_feeder.cmd'
 # worker fleet or its spool feeder; do not restart them for that run.
 $activeHeartbeat = Read-JsonFile $HeartbeatPath
 $activeRunId = if ($activeHeartbeat -and $activeHeartbeat.run_id) { [string]$activeHeartbeat.run_id } else { '' }
+# A missing/corrupt heartbeat must not erase the run identity: fall back to
+# the newest run.json / persisted watchdog state so per-run restart resets and
+# fleet/feeder scoping still work.
+if (-not $activeRunId) {
+    $runMetaCandidates = @(Get-ChildItem -Path (Join-Path $Root 'runs\scratch\*\run.json') -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+    if ($runMetaCandidates.Count -gt 0) {
+        $activeRunId = Split-Path -Leaf (Split-Path -Parent $runMetaCandidates[0].FullName)
+    }
+}
+if (-not $activeRunId) {
+    $storedStateForRun = Read-JsonFile $WatchdogStatePath
+    if ($storedStateForRun -and $storedStateForRun.run_id) {
+        $activeRunId = [string]$storedStateForRun.run_id
+    }
+}
 $selfplayBackend = ''
 if ($activeRunId) {
     $activeRunMeta = Read-JsonFile (Join-Path $Root ("runs\scratch\{0}\run.json" -f $activeRunId))
@@ -327,12 +344,13 @@ if ($trainer.Count -eq 0) {
         # heartbeat iteration below), never by log-file mtime: a crashing
         # process writes logs too, and treating that as progress made the guard
         # ineffective.
+        $priorState = Read-JsonFile $WatchdogStatePath
+        $priorStateRunId = if ($priorState -and $priorState.run_id) { [string]$priorState.run_id } else { '' }
         $missingRunId = if ($lastHeartbeat -and $lastHeartbeat.run_id) {
             [string]$lastHeartbeat.run_id
         }
-        else { $activeRunId }
-        $priorState = Read-JsonFile $WatchdogStatePath
-        $priorStateRunId = if ($priorState -and $priorState.run_id) { [string]$priorState.run_id } else { '' }
+        elseif ($activeRunId) { $activeRunId }
+        else { $priorStateRunId }
         if ($missingRunId -and (-not $priorState -or -not $priorStateRunId -or ($priorStateRunId -ne $missingRunId))) {
             $resetReason = if ($priorStateRunId) {
                 "run changed {0} -> {1}" -f $priorStateRunId, $missingRunId
@@ -342,6 +360,19 @@ if ($trainer.Count -eq 0) {
             }
             Clear-TrainerRunState $resetReason
             Save-WatchdogState $missingRunId 0 0
+        }
+        elseif (-not $missingRunId) {
+            # No run identity anywhere: clear a previous run's stale shared
+            # restart budget/alert once (persist a marker so repeated ticks
+            # still enforce the crash-loop counter), never wedge forever.
+            $identityResetDone = $false
+            if ($priorState -and ($priorState.PSObject.Properties.Name -contains 'identity_reset')) {
+                $identityResetDone = [bool]$priorState.identity_reset
+            }
+            if (-not $identityResetDone) {
+                Clear-TrainerRunState 'trainer run identity missing/corrupt'
+                Save-WatchdogState '' 0 0 $true
+            }
         }
         $counterPath = Join-Path $Root 'data\watchdog.restarts'
         $count = 0
@@ -374,7 +405,7 @@ else {
     }
     else { 0 }
     $savedIteration = if ($state -and $state.iteration) { [int]$state.iteration } else { 0 }
-    $runId = if ($heartbeat -and $heartbeat.run_id) { [string]$heartbeat.run_id } else { '' }
+    $runId = if ($heartbeat -and $heartbeat.run_id) { [string]$heartbeat.run_id } else { $activeRunId }
     if ($runId -and (-not $state -or -not $stateRunId -or ($stateRunId -ne $runId))) {
         $staleObservations = 0
         $savedIteration = 0

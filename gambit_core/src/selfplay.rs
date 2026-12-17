@@ -468,9 +468,17 @@ pub fn play_game(
 
         // Temperature schedule + visit-count sampling (python
         // `select_move_from_visits`; tau <= 1e-6 degenerates to argmax).
+        // Forced-playout pruning applies to the POLICY TARGET only: action
+        // sampling must use the raw root visit counts (python
+        // `sampling_basis = result.raw_visit_counts`).
         let temperature = if ply < params.temperature_plies { params.temperature } else { 0.0 };
         let indices: Vec<usize> = legal_pairs.iter().map(|(idx, _)| *idx).collect();
-        let chosen = select_by_temperature(&indices, &result.visit_counts, temperature, &mut rng);
+        let chosen = select_by_temperature(
+            &indices,
+            &result.visit_counts_raw,
+            temperature,
+            &mut rng,
+        );
         let mv = legal_pairs
             .iter()
             .find(|(idx, _)| *idx == chosen)

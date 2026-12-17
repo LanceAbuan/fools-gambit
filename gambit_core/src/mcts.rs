@@ -640,8 +640,14 @@ fn search_impl(
 
 /// PUCT child selection (python `_select_child`), over effective (virtual
 /// loss inclusive) statistics.
-fn select_child(tree: &Tree, node: u32, cfg: &SearchConfig) -> u32 {    let n = tree.node(node);
-    let sqrt_parent = (n.effective_visits().max(1) as f64).sqrt();
+///
+/// The parent exploration factor uses COMMITTED visits (`visit_count`), not
+/// `effective_visits()`: under batch_size=1 the current simulation's virtual
+/// loss on this node would otherwise score the parent as sqrt(V+1) while
+/// python-chess scores sqrt(V), breaking sequential parity.
+fn select_child(tree: &Tree, node: u32, cfg: &SearchConfig) -> u32 {
+    let n = tree.node(node);
+    let sqrt_parent = (n.visit_count.max(1) as f64).sqrt();
     let mut best = None;
     let mut best_score = f64::NEG_INFINITY;
     for &c in &n.children {
@@ -786,14 +792,43 @@ pub fn select_by_temperature(
         .iter()
         .map(|&idx| visit_counts[idx].max(0.0) as f64)
         .collect();
-    let powered: Vec<f64> = counts.iter().map(|c| c.powf(1.0 / temperature)).collect();
-    let total: f64 = powered.iter().sum();
-    if total <= 0.0 {
+    let max_count = counts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max_count.is_finite() || max_count <= 0.0 {
         return legal_indices[0];
+    }
+    // Compute in log space with a max shift exactly like python
+    // `select_move_from_visits`: counts ** (1 / temperature) overflows to inf
+    // for small temperatures (and inf/inf becomes nan), while the shifted log
+    // form turns tiny temperatures into a stable argmax.
+    let mut logits: Vec<f64> = counts
+        .iter()
+        .map(|&c| {
+            if c > 0.0 {
+                c.ln() / temperature
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
+    let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for logit in &mut logits {
+        *logit -= max_logit;
+    }
+    let probs: Vec<f64> = logits.iter().map(|l| l.exp()).collect();
+    let total: f64 = probs.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        // Python fallback: max(indices, key=visit_counts), first index on ties.
+        let mut best = legal_indices[0];
+        for &idx in &legal_indices[1..] {
+            if visit_counts[idx] > visit_counts[best] {
+                best = idx;
+            }
+        }
+        return best;
     }
     let draw = rand::Rng::gen::<f64>(rng) * total;
     let mut acc = 0.0;
-    for (i, p) in powered.iter().enumerate() {
+    for (i, p) in probs.iter().enumerate() {
         acc += p;
         if draw < acc {
             return legal_indices[i];
@@ -1147,5 +1182,169 @@ mod tests {
         counts[10] = 4.0;
         counts[30] = 4.0;
         assert_eq!(select_by_temperature(&legal, &counts, 0.0, &mut rng), 10);
+    }
+
+    #[test]
+    fn temperature_selection_uses_log_space_at_tiny_temperature() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let legal = vec![10usize, 20, 30];
+        let mut counts = vec![0.0f32; POLICY_MOVES];
+        counts[10] = 1.0;
+        counts[20] = 4.0;
+        counts[30] = 2.0;
+        // Direct powf overflowed to inf for all positive counts at small tau;
+        // the log-space max shift must instead concentrate on the argmax.
+        for _ in 0..64 {
+            assert_eq!(select_by_temperature(&legal, &counts, 1e-4, &mut rng), 20);
+        }
+        // All-zero counts keep the python fallback to the first legal index.
+        let zeros = vec![0.0f32; POLICY_MOVES];
+        assert_eq!(select_by_temperature(&legal, &zeros, 1.0, &mut rng), 10);
+        // Temperature 1 samples proportionally but never outside legal_indices.
+        for _ in 0..64 {
+            assert!(legal.contains(&select_by_temperature(&legal, &counts, 1.0, &mut rng)));
+        }
+    }
+
+    #[test]
+    fn select_child_uses_committed_parent_visits_not_pending() {
+        let mut tree = Tree::new();
+        let root = tree.root();
+        let a = tree.push_child(root, None, 0.5);
+        let x = tree.push_child(a, None, 0.5);
+        tree.push_child(a, None, 0.5); // y (the losing sibling)
+        {
+            let na = tree.node_mut(a);
+            na.expanded = true;
+            na.visit_count = 1;
+            na.pending = 1; // current batch=1 simulation already descended into a
+            let nx = tree.node_mut(x);
+            nx.visit_count = 1;
+            nx.value_sum = -0.45;
+        }
+        let cfg = SearchConfig { cpuct: 1.5, ..SearchConfig::default() };
+        // sqrt(parent) must use committed visit_count=1: x scores
+        // 0.45 + 0.375 = 0.825 > y's 0.75. Including pending (sqrt(2)) would
+        // make y win (1.061 > 0.980) and break sequential parity.
+        assert_eq!(select_child(&tree, a, &cfg), x);
+    }
+
+    struct VariedValueEvaluator;
+
+    impl Evaluator for VariedValueEvaluator {
+        fn evaluate(&mut self, batch: &[Position]) -> (Vec<f32>, Vec<f32>) {
+            let values = batch
+                .iter()
+                .map(|p| {
+                    let hash = p
+                        .to_fen()
+                        .bytes()
+                        .fold(0u64, |acc, b| acc.wrapping_mul(131).wrapping_add(b as u64));
+                    (((hash % 1801) as f64 / 1000.0) - 0.9) as f32
+                })
+                .collect();
+            (vec![0.0f32; batch.len() * POLICY_MOVES], values)
+        }
+    }
+
+    /// Reference sequential search for batch_size=1 parity: committed stats, no
+    /// virtual loss, same expansion/priors as `expand` and the same negamax
+    /// backup. Mirrors python `MCTSSearch` for this deterministic position.
+    fn reference_sequential_search(
+        root: &Position,
+        cfg: &SearchConfig,
+        evaluator: &mut dyn Evaluator,
+    ) -> Vec<f32> {
+        let legal = root.legal_moves_python_order();
+        let mut tree = Tree::new();
+        let (logits, _values) = evaluator.evaluate(std::slice::from_ref(root));
+        let root_node = tree.root();
+        expand(&mut tree, root_node, &legal, &logits[..POLICY_MOVES], None, cfg);
+        for _ in 0..cfg.num_simulations {
+            let mut pos = *root;
+            let mut node = tree.root();
+            let mut path = vec![node];
+            loop {
+                let n = tree.node(node);
+                if !(n.expanded && !n.children.is_empty() && !n.terminal) {
+                    break;
+                }
+                let sqrt_parent = (n.visit_count.max(1) as f64).sqrt();
+                let mut best = None;
+                let mut best_score = f64::NEG_INFINITY;
+                for &c in &n.children {
+                    let child = tree.node(c);
+                    let exploit = -child.value_mean();
+                    let explore =
+                        cfg.cpuct * child.prior * sqrt_parent / (1.0 + child.visit_count as f64);
+                    let score = exploit + explore;
+                    if score.is_finite() && score > best_score {
+                        best_score = score;
+                        best = Some(c);
+                    }
+                }
+                let child = best.unwrap_or(n.children[0]);
+                let mv = tree.node(child).mv.expect("child has move");
+                pos = pos.make(mv);
+                path.push(child);
+                node = child;
+            }
+            let n = tree.node(node);
+            let value = if n.terminal {
+                n.terminal_value
+            } else if is_game_over_claim_draw(&pos, &GameHistory::empty()) {
+                let tv = terminal_value(&pos);
+                let nm = tree.node_mut(node);
+                nm.terminal = true;
+                nm.terminal_value = tv;
+                nm.expanded = true;
+                tv
+            } else {
+                let (leaf_logits, leaf_values) = evaluator.evaluate(std::slice::from_ref(&pos));
+                let legal = pos.legal_moves_python_order();
+                expand(
+                    &mut tree,
+                    node,
+                    &legal,
+                    &leaf_logits[..POLICY_MOVES],
+                    None,
+                    cfg,
+                );
+                leaf_values[0] as f64
+            };
+            let mut back = value;
+            for &idx in path.iter().rev() {
+                let nm = tree.node_mut(idx);
+                nm.visit_count += 1;
+                nm.value_sum += back;
+                back = -back;
+            }
+        }
+        let mut counts = vec![0f32; POLICY_MOVES];
+        for &c in &tree.node(tree.root()).children {
+            let child = tree.node(c);
+            let mv = child.mv.expect("root child has move");
+            counts[policy_index(root, &mv)] = child.visit_count as f32;
+        }
+        counts
+    }
+
+    #[test]
+    fn batch_one_varied_values_match_sequential_reference() {
+        let root = Position::from_fen(crate::position::START_FEN).expect("startpos");
+        let cfg = SearchConfig {
+            num_simulations: 32,
+            batch_size: 1,
+            root_noise: false,
+            forced_playouts: false,
+            cpuct: 1.5,
+            ..SearchConfig::default()
+        };
+        let mut rust_ev = VariedValueEvaluator;
+        let result = search(&root, &GameHistory::empty(), &cfg, &mut rust_ev);
+        let mut ref_ev = VariedValueEvaluator;
+        let expected = reference_sequential_search(&root, &cfg, &mut ref_ev);
+        assert_eq!(result.visit_counts, expected);
+        assert_eq!(result.visit_counts_raw, expected);
     }
 }

@@ -27,6 +27,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 _STATE_NAME_RE = re.compile(r"^state-(\d+)(?:_(\d+))?(-nobuf)?$")
+# Legacy state pickles can be ~1 GB when numpy buffers are pickled inline; cap
+# the fallback metadata read so the script never materializes one in memory.
+_MAX_LEGACY_PICKLE_BYTES = 16 * 1024 * 1024
 
 
 def _state_sort_key(path: pathlib.Path) -> tuple[int, int, int, str]:
@@ -99,7 +102,14 @@ def _restricted_pickle_load(data: bytes) -> object:
 
 
 def _load_state_metadata(state_path: pathlib.Path) -> dict[str, object] | None:
-    """Read plain rating metadata via the sidecar, else safely from the zip."""
+    """Read plain rating metadata via the sidecar, else bounded zip fallback.
+
+    States written before the round-9 .meta.json sidecar lack one; reading
+    their data.pkl with archive.read() can allocate ~1 GB. Only small legacy
+    pickles are parsed (with a hard decompressed-byte cap); oversized legacy
+    states are skipped cleanly so provenance must come from the ledger or
+    explicit rating flags.
+    """
     meta_path = _state_meta_path(state_path)
     try:
         sidecar = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -119,7 +129,26 @@ def _load_state_metadata(state_path: pathlib.Path) -> dict[str, object] | None:
             )
             if pickle_name is None:
                 return None
-            payload = _restricted_pickle_load(archive.read(pickle_name))
+            info = archive.getinfo(pickle_name)
+            if info.file_size > _MAX_LEGACY_PICKLE_BYTES:
+                print(
+                    f"warning: state sidecar missing and legacy pickle "
+                    f"{pickle_name} in {state_path.name} is too large "
+                    f"({info.file_size} bytes > {_MAX_LEGACY_PICKLE_BYTES}); "
+                    "skipping legacy metadata extraction",
+                    file=sys.stderr,
+                )
+                return None
+            with archive.open(info) as handle:
+                data = handle.read(_MAX_LEGACY_PICKLE_BYTES + 1)
+            if len(data) > _MAX_LEGACY_PICKLE_BYTES:
+                print(
+                    f"warning: legacy pickle {pickle_name} in {state_path.name} "
+                    f"exceeds {_MAX_LEGACY_PICKLE_BYTES} bytes; skipping",
+                    file=sys.stderr,
+                )
+                return None
+            payload = _restricted_pickle_load(data)
     except Exception:  # noqa: BLE001 - unreadable state is skipped with warning below
         return None
     return payload if isinstance(payload, dict) else None

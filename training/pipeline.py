@@ -680,8 +680,9 @@ def _journal_max_game_slot(journal: TrainingJournal, run_id: str) -> int:
                     if not isinstance(event, dict) or event.get("run_id") != run_id:
                         continue
                     # Feeder-replayed games use their own source namespace and
-                    # must not advance the trainer's slot cursor.
-                    if event.get("source") == "feeder":
+                    # must not advance the trainer's slot cursor (missing source
+                    # on legacy lines means trainer).
+                    if (event.get("source") or "trainer") != "trainer":
                         continue
                     game = event.get("game")
                     if isinstance(game, int) and not isinstance(game, bool) and game > best:

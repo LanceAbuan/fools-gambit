@@ -26,6 +26,29 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
+def _same_ledger_match(row: dict, entry) -> bool:
+    """True when `row` already records this match's W/D/L identity.
+
+    Ignore rating/promotion bookkeeping so a re-run of the same promotion
+    does not append a second projected row (which would double-count the
+    match in recompute_elos/recompute_glickos) while ledger.append() dedupes
+    it away.
+    """
+    return (
+        row.get("run_id") == entry.run_id
+        and row.get("checkpoint") == entry.checkpoint
+        and row.get("opponent") == entry.opponent
+        and row.get("games") == entry.games
+        and row.get("wins") == entry.wins
+        and row.get("draws") == entry.draws
+        and row.get("losses", 0) == entry.losses
+        and int(row.get("confirm_games", 0) or 0) == entry.confirm_games
+        and int(row.get("confirm_wins", 0) or 0) == entry.confirm_wins
+        and int(row.get("confirm_draws", 0) or 0) == entry.confirm_draws
+        and int(row.get("confirm_losses", 0) or 0) == entry.confirm_losses
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True)
@@ -174,7 +197,9 @@ def main() -> int:
         kind="gate-manual",
         promoted=False,
     )
-    projected = [*existing, entry.to_dict()]
+    projected = [*existing]
+    if not any(_same_ledger_match(row, entry) for row in existing):
+        projected.append(entry.to_dict())
     pre_elos = recompute_elos(existing, base, k_factor)
     champ_elo = pre_elos.get(champion.stem, base)
     elos = recompute_elos(projected, base, k_factor)

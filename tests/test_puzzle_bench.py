@@ -57,3 +57,20 @@ def test_parse_puzzle_row_rejects_malformed_rows():
     ):
         with pytest.raises(ValueError):
             parse_puzzle_row(bad)
+
+
+def test_illegal_engine_answer_is_unsolved_not_a_crash():
+    moves = ["e7e5", "g1f3"]
+    board = chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+
+    def choose(b):
+        return chess.Move.from_uci("a1a8")  # illegal in this position
+
+    assert play_puzzle(board, moves, choose) is False
+
+
+def test_parse_puzzle_row_rejects_illegal_solution_line():
+    import pytest
+
+    with pytest.raises(ValueError):
+        parse_puzzle_row({"fen": chess.STARTING_FEN, "moves": ["e2e5"]})

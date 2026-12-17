@@ -3,6 +3,7 @@ import type { GameEndPayload, LivePayload } from './schemas';
 export interface LiveSlot {
   key: string;
   runId: string | null;
+  source: string;
   game: number;
   ply: number;
   fen: string | null;
@@ -45,6 +46,12 @@ export function slotUpdatedAtMs(slot: LiveSlot): number | null {
 // while keeping the empty-string slot key for backward-compatible legacy slots.
 function normalizeRunId(runId: string | null | undefined): string | null {
   return typeof runId === 'string' && runId.trim().length > 0 ? runId : null;
+}
+
+// Missing legacy source values belong to the trainer stream; feeder frames
+// carry source="feeder", keeping their slot numbers in a separate namespace.
+function normalizeSource(source: string | null | undefined): string {
+  return typeof source === 'string' && source.trim().length > 0 ? source.trim() : 'trainer';
 }
 
 const TIMESTAMP_RUN_ID = /^\d{8}-\d{6}$/;
@@ -90,8 +97,8 @@ export const initialLiveRunState: LiveRunState = {
   supersededRunIds: [],
 };
 
-export function liveSlotKey(runId: string, game: number): string {
-  return `${runId}:${game}`;
+export function liveSlotKey(runId: string, game: number, source = 'trainer'): string {
+  return `${runId}:${source}:${game}`;
 }
 
 function slotRecency(slot: LiveSlot): number {
@@ -155,6 +162,7 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
   }
 
   const payloadRunId = normalizeRunId(event.payload.run_id);
+  const payloadSource = normalizeSource(event.payload.source);
   const currentRunId = normalizeRunId(state.runId);
   const runId = payloadRunId ?? currentRunId ?? '';
   const eventTsMs = timestampMs(event.payload.ts);
@@ -165,7 +173,7 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     return state;
   }
 
-  const key = liveSlotKey(runId, event.payload.game);
+  const key = liveSlotKey(runId, event.payload.game, payloadSource);
 
   if (event.type === 'live') {
     const payload = event.payload;
@@ -188,6 +196,7 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
     const slot: LiveSlot = {
       key,
       runId: runId || null,
+      source: payloadSource,
       game: payload.game,
       ply: payload.ply,
       fen: payload.fen,
@@ -226,6 +235,7 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
   const slot: LiveSlot = {
     key,
     runId: runId || null,
+    source: payloadSource,
     game: payload.game,
     ply: existing?.ply ?? payload.plies,
     fen: existing?.fen ?? null,
@@ -244,8 +254,11 @@ export function liveRunReducer(state: LiveRunState, event: LiveRunEvent): LiveRu
 }
 
 export function selectLiveSlots(state: LiveRunState): LiveSlot[] {
-  // Stable game-number order: incoming moves must not reshuffle the grid.
-  return Object.values(state.slots).sort((a, b) => a.game - b.game);
+  // Stable game-number order (source breaks ties across namespaces):
+  // incoming moves must not reshuffle the grid.
+  return Object.values(state.slots).sort(
+    (a, b) => a.game - b.game || a.key.localeCompare(b.key),
+  );
 }
 
 export function selectActiveSlots(state: LiveRunState): LiveSlot[] {

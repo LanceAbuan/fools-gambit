@@ -72,7 +72,7 @@ def _normalize_skill(skill: int | None) -> int:
     """UCI skill with None/full-strength normalized to 20."""
     if skill is None:
         return FULL_SKILL
-    return min(FULL_SKILL, int(skill))
+    return max(0, min(FULL_SKILL, int(skill)))
 
 
 def _strength(skill: int | None) -> int:

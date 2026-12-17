@@ -25,11 +25,11 @@ workers code against THIS docstring; every frame also carries the standard
   lines (subscribe time only, see :mod:`server.ws`) additionally carry
   ``replayed: true``.
 - ``live``: ``{"game": <int>, "ply": <int>, "move": <uci str>, "fen": <str>,
-  "run_id": <str>, "ts": <num>}`` — one frame per flushed training-game
-  position event. NOT replayed on subscribe.
+  "run_id": <str>, "source": <str>, "ts": <num>}`` — one frame per
+  flushed training-game position event. NOT replayed on subscribe.
 - ``game_end``: ``{"game": <int>, "result": <str>, "plies": <int>,
-  "run_id": <str>, "ts": <num>}`` — terminal event for a game slot. NOT
-  replayed on subscribe.
+  "run_id": <str>, "source": <str>, "ts": <num>}`` — terminal event for
+  a game slot. NOT replayed on subscribe.
 
 Subscribe-time delivery: metrics snapshot first, then the aggregate-log
 backlog (last ≤50 journal lines, live/game_end excluded), then live frames
@@ -160,12 +160,19 @@ def throttle_frames(
     last (after their game's final position) and are NEVER dropped.
     """
     budget = max(1, int(LIVE_FRAME_CAP_PER_SECOND * max(interval, 0.001)))
-    newest_by_game: dict[int, tuple[str, dict[str, Any]]] = {}
+    newest_by_game: dict[tuple[str, str, int], tuple[str, dict[str, Any]]] = {}
     ends: list[tuple[str, dict[str, Any]]] = []
     logs: list[tuple[str, dict[str, Any]]] = []
     for frame_type, payload in events:
         if frame_type == journal.LIVE_FRAME:
-            newest_by_game[int(payload["game"])] = (frame_type, payload)  # newest wins
+            # Slot identity is (run_id, source, game): trainer and feeder slot
+            # numbers are independent namespaces and must not coalesce.
+            slot_key = (
+                str(payload.get("run_id", "") or ""),
+                str(payload.get("source") or "trainer"),
+                int(payload["game"]),
+            )
+            newest_by_game[slot_key] = (frame_type, payload)  # newest wins
         elif frame_type == journal.GAME_END_FRAME:
             ends.append((frame_type, payload))
         else:

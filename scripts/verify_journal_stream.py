@@ -15,6 +15,7 @@ Defaults to ``data/train_log.jsonl``. Exit code 1 on any contract violation.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -23,6 +24,60 @@ import chess
 LIVE_KEYS = {"kind", "run_id", "regime", "game", "ply", "move", "fen", "ts"}
 END_KEYS = {"kind", "run_id", "regime", "game", "result", "plies", "ts"}
 VALID_RESULTS = {"1-0", "0-1", "1/2-1/2"}
+
+
+def _is_int(value: object) -> bool:
+    """True for JSON integers; rejects bool (a subclass of int)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _live_contract_errors(event: dict) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(event.get("run_id"), str):
+        errors.append("run_id must be a string")
+    if not isinstance(event.get("regime"), str):
+        errors.append("regime must be a string")
+    if not _is_int(event.get("game")):
+        errors.append("game must be an int (not bool)")
+    ply = event.get("ply")
+    if not _is_int(ply) or ply < 1:
+        errors.append("ply must be a positive int (not bool)")
+    move = event.get("move")
+    if not isinstance(move, str) or not move:
+        errors.append("move must be a non-empty string")
+    fen = event.get("fen")
+    if not isinstance(fen, str) or not fen:
+        errors.append("fen must be a non-empty string")
+    if not _is_number(event.get("ts")):
+        errors.append("ts must be a finite number")
+    return errors
+
+
+def _end_contract_errors(event: dict) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(event.get("run_id"), str):
+        errors.append("run_id must be a string")
+    if not isinstance(event.get("regime"), str):
+        errors.append("regime must be a string")
+    if not _is_int(event.get("game")):
+        errors.append("game must be an int (not bool)")
+    if not isinstance(event.get("result"), str):
+        errors.append("result must be a string")
+    plies = event.get("plies")
+    if not _is_int(plies) or plies < 0:
+        errors.append("plies must be a non-negative int (not bool)")
+    if not _is_number(event.get("ts")):
+        errors.append("ts must be a finite number")
+    return errors
 
 
 def _ply_sort_key(event: dict) -> tuple:
@@ -68,6 +123,10 @@ def verify(path: Path) -> int:
         if missing:
             failures.append(f"live event missing keys {sorted(missing)}")
             continue
+        problems = _live_contract_errors(event)
+        if problems:
+            failures.extend(f"live event invalid field: {problem}" for problem in problems)
+            continue
         live.append(event)
     ends: list[dict] = []
     for event in raw_ends:
@@ -75,8 +134,14 @@ def verify(path: Path) -> int:
         if missing:
             failures.append(f"game_end event missing keys {sorted(missing)}")
             continue
-        result = event.get("result")
-        plies = event.get("plies")
+        problems = _end_contract_errors(event)
+        if problems:
+            failures.extend(
+                f"game_end event invalid field: {problem}" for problem in problems
+            )
+            continue
+        result = event["result"]
+        plies = event["plies"]
         if result == "*":
             # Failed games close their UI slot with GameStream.end("*", 0).
             # Accept that sentinel only when it really is an aborted slot.
@@ -135,26 +200,39 @@ def verify(path: Path) -> int:
         else:
             try:
                 board = chess.Board(opening_fen) if opening_fen else chess.Board()
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, KeyError, AssertionError):
                 failures.append(f"{label}: invalid opening_fen {opening_fen!r}")
                 continue
 
-        for expected_ply, event in enumerate(game_events, start=1):
-            if event.get("ply") != expected_ply:
-                failures.append(f"{label}: ply {event.get('ply')} out of sequence")
-                break
-            if chain_from_fen:
-                try:
-                    event_board = chess.Board(event.get("fen"))
-                except (ValueError, TypeError):
-                    failures.append(f"{label} ply {event.get('ply')}: invalid FEN")
+        try:
+            for expected_ply, event in enumerate(game_events, start=1):
+                if event.get("ply") != expected_ply:
+                    failures.append(f"{label}: ply {event.get('ply')} out of sequence")
                     break
-                if board is None:
-                    board = event_board
+                if chain_from_fen:
+                    try:
+                        event_board = chess.Board(event.get("fen"))
+                    except (ValueError, TypeError, KeyError, AssertionError):
+                        failures.append(f"{label} ply {event.get('ply')}: invalid FEN")
+                        break
+                    if board is None:
+                        board = event_board
+                    else:
+                        try:
+                            board.push_uci(event.get("move"))
+                        except (ValueError, TypeError, KeyError, AssertionError):
+                            failures.append(
+                                f"{label} ply {event.get('ply')}: illegal uci {event.get('move')!r}"
+                            )
+                            break
+                        if board.fen() != event.get("fen"):
+                            failures.append(f"{label} ply {event.get('ply')}: FEN mismatch")
+                            break
                 else:
+                    assert board is not None
                     try:
                         board.push_uci(event.get("move"))
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, KeyError, AssertionError):
                         failures.append(
                             f"{label} ply {event.get('ply')}: illegal uci {event.get('move')!r}"
                         )
@@ -163,22 +241,12 @@ def verify(path: Path) -> int:
                         failures.append(f"{label} ply {event.get('ply')}: FEN mismatch")
                         break
             else:
-                assert board is not None
-                try:
-                    board.push_uci(event.get("move"))
-                except (ValueError, TypeError):
+                if end is not None and len(game_events) != end.get("plies"):
                     failures.append(
-                        f"{label} ply {event.get('ply')}: illegal uci {event.get('move')!r}"
+                        f"{label}: {len(game_events)} live events != plies {end.get('plies')}"
                     )
-                    break
-                if board.fen() != event.get("fen"):
-                    failures.append(f"{label} ply {event.get('ply')}: FEN mismatch")
-                    break
-        else:
-            if end is not None and len(game_events) != end.get("plies"):
-                failures.append(
-                    f"{label}: {len(game_events)} live events != plies {end.get('plies')}"
-                )
+        except (KeyError, TypeError, ValueError, AssertionError) as exc:
+            failures.append(f"{label}: malformed field ({exc})")
 
     numeric_ts = [
         e["ts"]
