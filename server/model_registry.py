@@ -378,7 +378,7 @@ def _locate_legacy_checkpoint(runs_dir: Path, model_id: str) -> ModelRef | None:
     parsed = _parse_legacy_model_id(model_id)
     if parsed is None:
         return None
-    regime, tag, digest = parsed
+    regime, tag, _digest = parsed
     try:
         runs_root = runs_dir.resolve()
         regime_root = (runs_dir / regime).resolve()

@@ -951,7 +951,6 @@ async def shutdown_opponent_executor(timeout: float | None = None) -> bool:
     seconds for running worker threads to exit. Returns True when an executor
     existed.
     """
-    global _opponents_closing
     if timeout is None:
         timeout = OPPONENT_SHUTDOWN_TIMEOUT_S
     _opponents_closing.set()

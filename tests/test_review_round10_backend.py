@@ -16,10 +16,11 @@ import chess
 import pytest
 from fastapi.testclient import TestClient
 
-from server import arena, config, db, engine, main as main_mod, model_registry, model_server
+import server.ws as ws_mod
+from server import arena, config, db, engine, model_registry, model_server
+from server import main as main_mod
 from server.api import analyze, train
 from server.ws import Hub
-import server.ws as ws_mod
 
 
 def _ref(model_id: str, source: str, tag: str) -> model_registry.ModelRef:
