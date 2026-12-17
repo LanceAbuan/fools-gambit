@@ -37,7 +37,7 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from training.encoder import encode_move, encode_v2
+from training.encoder import encode_move, encode_v2, v2_history_from_stack
 from training.rust_workers import (
     SPOOL_ENCODING,
     SPOOL_SCHEMA_ID,
@@ -131,7 +131,10 @@ def build_record(
     # duplicated the position into the prev-plane channels and shifted the deep
     # history planes for every Stockfish row (2026-11-28 review, confirmed by
     # decoding the generated records: planes[0:12] == planes[12:24]).
-    history: list[chess.Board] = []
+    # Seed the newest-first history from the opening moves already on the
+    # board's stack: the first recorded rows must carry the true t-1..t-7
+    # history and repetition channels instead of zeroed planes.
+    history: list[chess.Board] = v2_history_from_stack(board)
     records: list[dict] = []
     ucis: list[str] = []
     sans: list[str] = []
@@ -214,6 +217,7 @@ def build_record(
         "opening_fen": opening_fen,
         "result": result,
         "termination": termination,
+        "opponent": "stockfish",
         "ucis": ucis,
         "moves": sans,
         "fens": fens,

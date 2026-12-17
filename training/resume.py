@@ -37,7 +37,7 @@ import time
 import zipfile
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -48,6 +48,16 @@ from .durability import fsync_directory
 from .regimes import REGIME_NAMES, RunPaths
 
 log = logging.getLogger(__name__)
+
+
+class ResumeIdentityError(ValueError):
+    """A persisted state belongs to an incompatible profile or replay backend.
+
+    Distinct from structural/semantic load failures: these must abort resume
+    immediately instead of falling back to an older state with different run
+    semantics.
+    """
+
 
 STATE_PREFIX = "state-"
 STATE_METADATA_SUFFIX = ".meta.json"
@@ -105,6 +115,16 @@ class RunState:
     # reports games/hour over the whole iteration.
     iteration_games: int = 0
     iteration_collect_seconds: float = 0.0
+    # Explicit marker for the OOM-fallback state written WITHOUT the replay
+    # buffer. Restoring one must reset current-iteration counters and reconcile
+    # requeued claims instead of double-counting their games/archive rows.
+    buffer_omitted: bool = False
+    # Claims counted in this state's games_played whose rows were withheld by
+    # the buffer-less save (they will be requeued by startup recovery).
+    requeued_claims: list[str] | None = None
+    # Per-claim distance-from-buffer-end recorded for the committed claims in
+    # the state, used to keep failed-ack carry claims accounted for.
+    spool_claim_distances: dict[str, int] = field(default_factory=dict)
 
 
 def profile_signature(profile: object, regime: object | None = None) -> dict[str, object]:
@@ -132,7 +152,11 @@ def profile_signature(profile: object, regime: object | None = None) -> dict[str
         "min_examples": profile.min_examples,
         "buffer_size": profile.buffer_size,
         "parallel_games": profile.parallel_games,
+        "stream_games": profile.stream_games,
         "use_fastpath": profile.use_fastpath,
+        "snapshot_every_iteration": profile.snapshot_every_iteration,
+        "checkpoint_every_iterations": profile.checkpoint_every_iterations,
+        "gate_every_iterations": profile.gate_every_iterations,
         # Measurement / search settings (additive non-strict keys: old state
         # files without them still resume; a mid-run change warns).
         "search_backend": profile.search_backend,
@@ -256,7 +280,7 @@ def validate_profile_signature(
         ):
             continue
         if saved_value != current_value:
-            raise ValueError(
+            raise ResumeIdentityError(
                 f"cannot resume run: profile '{key}' changed "
                 f"({saved_value!r} -> {current_value!r})"
             )
@@ -264,7 +288,7 @@ def validate_profile_signature(
         if key not in saved:
             continue
         if saved.get(key) != current.get(key):
-            raise ValueError(
+            raise ResumeIdentityError(
                 f"cannot resume run: profile '{key}' changed "
                 f"({saved.get(key)!r} -> {current.get(key)!r})"
             )
@@ -285,6 +309,9 @@ def validate_profile_signature(
         "min_examples": 4,
         "buffer_size": 40_000,
         "parallel_games": None,
+        "stream_games": None,
+        "snapshot_every_iteration": False,
+        "checkpoint_every_iterations": 0,
         "use_fastpath": False,
         "search_backend": "python",
         "selfplay_backend": "python",
@@ -575,6 +602,7 @@ def save_run_state(
         raise ValueError(f"refusing to save non-finite champion_elo {champion_elo!r}")
     raw_claims = list(spool_claims or ())
     persisted_claim_names: list[str] = []
+    persisted_claim_distances: dict[str, int] = {}
     if not buffer_omitted and raw_claims:
         if spool_claim_distances_from_end is not None:
             missing_distances = [
@@ -594,6 +622,7 @@ def save_run_state(
                     )
                 if distance <= persisted_count:
                     persisted_claim_names.append(claim)
+                    persisted_claim_distances[claim] = distance
         elif spool_claim_example_counts is None:
             persisted_claim_names = raw_claims
         else:
@@ -647,6 +676,11 @@ def save_run_state(
         # a claim's rows fell outside the persisted window, no claim is
         # committed so those files requeue instead of vanishing.
         "spool_claims": persisted_claim_names,
+        "spool_claim_distances": persisted_claim_distances,
+        # Explicit buffer-omission marker + the claim names whose games were
+        # already counted in games_played but left uncommitted/requeued.
+        "buffer_omitted": bool(buffer_omitted),
+        "spool_claims_requeued": list(raw_claims) if buffer_omitted else [],
         "profile_signature": profile_signature(profile, regime),
         # Which replay stream replay_rng_state belongs to. Resume refuses
         # to silently drop an engine stream by restoring into the legacy
@@ -856,6 +890,27 @@ def restore_run_state(
     restored_elo = float(state.get("champion_elo", 800.0))  # type: ignore[arg-type]
     if not math.isfinite(restored_elo):
         raise ValueError(f"run state has non-finite champion_elo {restored_elo!r}")
+    has_buffer = bool(state.get("buffer_npz")) or bool(state.get("buffer_examples"))
+    if "buffer_omitted" in state:
+        buffer_omitted = bool(state.get("buffer_omitted"))
+    else:
+        # Legacy buffer-less states (pre-flag OOM fallbacks) carry no blob.
+        buffer_omitted = not has_buffer
+    raw_requeued = state.get("spool_claims_requeued")
+    requeued_claims = (
+        [str(name) for name in raw_requeued]
+        if isinstance(raw_requeued, (list, tuple))
+        else None
+    )
+    raw_distances = state.get("spool_claim_distances")
+    spool_claim_distances: dict[str, int] = {}
+    if isinstance(raw_distances, dict):
+        for key, value in raw_distances.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            distance = int(value)
+            if distance >= 0:
+                spool_claim_distances[str(key)] = distance
     run_state = RunState(
         iterations_completed=int(state["iterations_completed"]),  # type: ignore[arg-type]
         steps=int(state["steps"]),  # type: ignore[arg-type]
@@ -869,8 +924,13 @@ def restore_run_state(
         last_snapshot_minute=float(state.get("last_snapshot_minute", 0.0) or 0.0),
         elapsed_minutes=float(state.get("elapsed_minutes", 0.0) or 0.0),
         journal_slots=int(state.get("journal_slots", 0) or 0),
-        iteration_games=int(state.get("iteration_games", 0) or 0),
-        iteration_collect_seconds=float(state.get("iteration_collect_seconds", 0.0) or 0.0),
+        iteration_games=0 if buffer_omitted else int(state.get("iteration_games", 0) or 0),
+        iteration_collect_seconds=(
+            0.0 if buffer_omitted else float(state.get("iteration_collect_seconds", 0.0) or 0.0)
+        ),
+        buffer_omitted=buffer_omitted,
+        requeued_claims=requeued_claims,
+        spool_claim_distances=spool_claim_distances,
     )
     log.info(
         "[RESUME] restored: iterations=%d steps=%d games=%d buffer=%d champion=%s",

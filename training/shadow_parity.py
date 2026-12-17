@@ -74,7 +74,18 @@ def fixture_from_journal(
     )
     if not iteration_rows:
         raise OrchestratorError("journal has no iteration events")
-    game_ends = [row for row in rows if row.get("kind") == "game_end"]
+    # Failed parallel-game slots emit game_end with result="*" and plies=0;
+    # the iteration's `games` count only includes successes, so those failed
+    # sentinels must not advance the batch cursor or enter the games digest.
+    game_ends = [
+        row
+        for row in rows
+        if row.get("kind") == "game_end"
+        and row.get("result") != "*"
+        and not (
+            row.get("plies") is not None and int(row.get("plies") or 0) <= 0
+        )
+    ]
     metrics = {
         int(row["iteration"]): row for row in rows if row.get("kind") == "metrics"
     }

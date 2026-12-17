@@ -74,6 +74,7 @@ from .regimes import (
 )
 from .replay_backend import EngineReplayBackend
 from .resume import (
+    ResumeIdentityError,
     iter_run_state_candidates,
     profile_signature,
     resolve_warmstart,
@@ -118,6 +119,9 @@ CHAMPION_FILENAME = "champion.json"
 GATE_PENDING_FILENAME = "gate_pending.json"
 # OPS-001: background heartbeat cadence while a stage is in progress.
 HEARTBEAT_INTERVAL_SECONDS = 60.0
+# Conservative claim distance for a carry claim whose buffer position is
+# unknown: far outside any persisted window, so it is withheld not acked.
+_UNKNOWN_CLAIM_DISTANCE = 1 << 62
 
 
 @dataclass(frozen=True)
@@ -1124,6 +1128,9 @@ def run_training(
     resumed_steps = 0
     resumed_games_played = 0
     resumed_spool_claims: object = None
+    resumed_spool_claim_distances: dict[str, int] = {}
+    resumed_requeued_claims: list[str] | None = None
+    restored_buffer_omitted = False
     if is_resume:
         expected_signature = profile_signature(profile, regime)
         had_candidates = False
@@ -1147,7 +1154,7 @@ def run_training(
                         else "legacy"
                     )
                 if saved_backend is not None and saved_backend != replay_backend:
-                    raise ValueError(
+                    raise ResumeIdentityError(
                         f"cannot resume run {resolved_run_id!r}: replay_backend "
                         f"{saved_backend!r} wrote the state, but resume requested "
                         f"{replay_backend!r}; the replay stream would change"
@@ -1163,6 +1170,17 @@ def run_training(
                     play_rng=candidate_rng,
                 )
                 saved_spool_claims = candidate_state.get("spool_claims")
+            except ResumeIdentityError:
+                # Profile/backend mismatch is a run-identity failure, never a
+                # corrupt-state fallback: an older state with missing keys
+                # could otherwise silently restore different semantics.
+                candidate_state = None
+                candidate_model = None
+                candidate_optimizer = None
+                candidate_buffer = None
+                candidate_rng = None
+                saved_spool_claims = None
+                raise
             except Exception as exc:  # noqa: BLE001 - try the older state
                 last_error_type = type(exc)
                 last_error_message = str(exc)
@@ -1191,6 +1209,13 @@ def run_training(
             resumed_shadow_ema = candidate_restored.ema_state
             resumed_steps = candidate_restored.steps
             resumed_games_played = candidate_restored.games_played
+            resumed_spool_claim_distances = dict(candidate_restored.spool_claim_distances)
+            resumed_requeued_claims = (
+                list(candidate_restored.requeued_claims)
+                if candidate_restored.requeued_claims is not None
+                else None
+            )
+            restored_buffer_omitted = candidate_restored.buffer_omitted
             for heavy_key in (
                 "buffer_npz",
                 "buffer_examples",
@@ -1233,6 +1258,9 @@ def run_training(
         restored_journal_slots = restored.journal_slots
         restored_iteration_games = restored.iteration_games
         restored_iteration_collect_seconds = restored.iteration_collect_seconds
+        restored_buffer_omitted = restored.buffer_omitted
+        resumed_spool_claim_distances = dict(restored.spool_claim_distances)
+        resumed_requeued_claims = restored.requeued_claims
     else:
         iteration_start = 0
         restored_journal_slots = 0
@@ -1278,6 +1306,9 @@ def run_training(
                 "[EMA] resumed state has no paired EMA payload; "
                 "rebuilding the shadow from restored weights"
             )
+        # Drop the state payload reference now that it has been copied into
+        # the live shadow; otherwise the tensors stay resident all run.
+        saved_ema = None
     resumed_shadow_ema = None
     if restored is not None:
         restored.ema_state = None
@@ -1525,6 +1556,7 @@ def run_training(
     pending_claims: list[str] = []
     pending_claim_starts: dict[str, int] = {}
     carry_claims: list[str] = []
+    carry_claim_distances: dict[str, int] = {}
     total_buffer_examples = len(buffer)
     committed_claims = resumed_spool_claims
     if not isinstance(committed_claims, (list, tuple)):
@@ -1541,6 +1573,29 @@ def run_training(
         # Committed claims whose move to processed/ failed remain in claimed/;
         # keep carrying them in future states until acknowledgement succeeds.
         carry_claims = list(dict.fromkeys(failed_committed))
+        for claim in carry_claims:
+            known_distance = resumed_spool_claim_distances.get(claim)
+            carry_claim_distances[claim] = (
+                int(known_distance)
+                if known_distance is not None
+                else _UNKNOWN_CLAIM_DISTANCE
+            )
+        if restored_buffer_omitted and _requeued:
+            # The restored state had no replay buffer, so its uncommitted
+            # claims were requeued for re-collection. They were already
+            # counted in games_played (and archived) before the buffer-less
+            # save; subtract them now so re-collection restores the same
+            # count/archive offsets instead of double-counting.
+            accounted = _requeued
+            if resumed_requeued_claims is not None:
+                accounted = min(accounted, len(set(resumed_requeued_claims)))
+            if accounted > 0:
+                summary.games_played = max(0, summary.games_played - accounted)
+                log.info(
+                    "[RESUME] reconciled %d requeued claimed game(s) from "
+                    "buffer-omitted state",
+                    accounted,
+                )
 
     def _spool_claim_state_for_save() -> tuple[list[str], dict[str, int]]:
         missing = [claim for claim in pending_claims if claim not in pending_claim_starts]
@@ -1555,10 +1610,19 @@ def run_training(
             start = pending_claim_starts.get(claim)
             # Missing position => conservative huge distance (withhold).
             distances[claim] = (
-                total_buffer_examples - start if start is not None else 2**62
+                total_buffer_examples - start
+                if start is not None
+                else _UNKNOWN_CLAIM_DISTANCE
             )
         for claim in carry_claims:
-            distances.setdefault(claim, 0)
+            if claim in distances:
+                continue
+            # Carry claims track their own distance from the buffer end;
+            # unknown positions are withheld conservatively rather than
+            # passed through the persisted-window check with distance 0.
+            distances[claim] = carry_claim_distances.get(
+                claim, _UNKNOWN_CLAIM_DISTANCE
+            )
         return claims, distances
 
     def _handle_claim_commit(
@@ -1567,7 +1631,7 @@ def run_training(
         *,
         context: str,
     ) -> None:
-        nonlocal pending_claims, pending_claim_starts, carry_claims
+        nonlocal pending_claims, pending_claim_starts, carry_claims, carry_claim_distances
         if buffer_omitted:
             log.warning(
                 "[RUST-SPOOL] %s state saved without replay buffer; "
@@ -1603,10 +1667,16 @@ def run_training(
                 if name in failed_set
             }
             carry_claims = [claim for claim in carry_claims if claim in failed_set]
+            carry_claim_distances = {
+                name: distance
+                for name, distance in carry_claim_distances.items()
+                if name in failed_set
+            }
         else:
             pending_claims.clear()
             pending_claim_starts.clear()
             carry_claims.clear()
+            carry_claim_distances.clear()
     current_weight_version = -1  # last exported worker model version
     version_stride = max(profile.train_steps, 1)  # one iteration's version stride
     if rust_backend:
@@ -1913,7 +1983,14 @@ def run_training(
                     }
                     for ex in result.examples
                 )
-                total_buffer_examples += len(result.examples)
+                added_examples = len(result.examples)
+                total_buffer_examples += added_examples
+                for carry_name in list(carry_claim_distances):
+                    existing_distance = carry_claim_distances[carry_name]
+                    if existing_distance < _UNKNOWN_CLAIM_DISTANCE:
+                        carry_claim_distances[carry_name] = (
+                            existing_distance + added_examples
+                        )
                 if game_claim is not None:
                     pending_claim_starts[game_claim] = claim_start
                 summary.games_played += 1
@@ -2116,6 +2193,8 @@ def run_training(
                             {
                                 "kind": "eval",
                                 "iteration": iteration,
+                                "regime": regime.name,
+                                "run_id": resolved_run_id,
                                 "eval_set_path": str(evalset_path),
                                 "eval_set_sha256": (
                                     manifest.get("sha256")

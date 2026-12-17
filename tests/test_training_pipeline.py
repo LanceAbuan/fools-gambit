@@ -267,6 +267,8 @@ def test_trainer_bootstraps_missing_frozen_eval_set(tmp_path):
     evals = [event for event in events if event["kind"] == "eval"]
     assert evals, "eval cadence must journal frozen eval-set scores"
     assert evals[0]["eval_set_sha256"] == manifest["sha256"]
+    assert evals[0]["run_id"] == "eval-bootstrap"
+    assert evals[0]["regime"] == "scratch"
 
 
 class TestWPAThroughputKnobs:

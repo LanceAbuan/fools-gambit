@@ -13,7 +13,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .eval_set import EVAL_SET_FILENAME, load_eval_set, verify_eval_set_file
+from .eval_set import (
+    EVAL_SET_FILENAME,
+    eval_set_manifest_path,
+    load_eval_set,
+    verify_eval_set_file,
+)
 
 __all__ = ["load_cached_eval_set", "resolve_eval_set_path"]
 
@@ -39,8 +44,23 @@ def load_cached_eval_set(path: Path, cache: dict[str, Any]) -> Any:
             fingerprint = (stat.st_mtime_ns, stat.st_size)
         except OSError:
             fingerprint = None
+    manifest_fingerprint: tuple[int, int] | None = None
+    manifest_path = eval_set_manifest_path(path)
+    if manifest_path.is_file():
+        try:
+            manifest_stat = manifest_path.stat()
+            manifest_fingerprint = (manifest_stat.st_mtime_ns, manifest_stat.st_size)
+        except OSError:
+            manifest_fingerprint = None
     reload = cache.get("path") != str(path)
     if not reload and fingerprint is not None and cache.get("fingerprint") not in (None, fingerprint):
+        reload = True
+    if not reload and (
+        manifest_fingerprint is not None
+        or cache.get("manifest_fingerprint") is not None
+    ) and cache.get("manifest_fingerprint") != manifest_fingerprint:
+        # A sidecar appearing/changing must trigger a fresh manifest
+        # verification instead of silently reusing cached tensors.
         reload = True
     if reload:
         if path.is_file():
@@ -51,4 +71,8 @@ def load_cached_eval_set(path: Path, cache: dict[str, Any]) -> Any:
             cache["fingerprint"] = fingerprint
         else:
             cache.pop("fingerprint", None)
+        if manifest_fingerprint is not None:
+            cache["manifest_fingerprint"] = manifest_fingerprint
+        else:
+            cache.pop("manifest_fingerprint", None)
     return cache["data"]
