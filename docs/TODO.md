@@ -3,6 +3,19 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Review round 10 — status (2026-12-17 static review)
+
+Fixed and tracked through PRs #389-#392 (on top of round 9 through #388):
+- Web (#389): run ordering by server event timestamps/superseded-run watermark, legacy run-id normalization, mutation-failure resync/locked state, body-read timeout/abort mapping + timeout fallback timer, localStorage guards, PGN/Replay dialog state resets; tests added.
+- Backend (#390): claimable-draw/checkmate opponent-turn guard with preserved repetition history; cross-run legacy pin relocation + explicit pin failure; generation-safe resolve/fallback registration; bounded WS unsubscribe/revoke transport teardown; analyze input/body bounds + generic FEN errors; retained champion signature refresh; metadata UTF-8/RecursionError/finite guards; cancellation-isolated shutdown with opponent executor drain/reset.
+- Training (#392): resume identity mismatches abort instead of falling back; per-side resignation streaks; eval manifest present-invalid rejection; spool transient OSError retry + RecursionError handling; persisted carry-claim distances; buffer-omitted restore reconciliation; legacy side-game eval snapshot/lifecycle locks; shadow fixture failed-end filtering + eval run_id; Rust search raw-count bridge; EMA release; profile signature missing fields; spool opponent mapping/filename sanitize; glicko overflow; malformed JSON/bool validation; sequential map-games parity.
+- Rust/ops (#391): Rust selfplay raw count sampling + log-space temperature + committed parent visit selection + ep validation + numeric ORT dylib sorting/POSIX venv probing + POSIX CUDA preload; backup destination overlap rejection + meta sidecar copy/prune; bounded legacy metadata restore; watchdog heartbeatless run identity reset; source-scoped live slot identity; accurate smoke/gate backend reporting; promotion ledger dedupe; stable benchmark seeds/brackets/puzzle validation; skill clamp; journal field type validation; CI backup meta sidecar smoke.
+
+Still open (accepted/deferred):
+- [ ] **Checkpoint/Elo identity scope** — checkpoint tags are global across runs; ledger replay can merge same tags across runs/regimes (gate opening FENs are now durable in ledger rows).
+- [ ] **ORT provider reporting** — `used_cuda`/`providers` report registration intent; verify actual provider assignment when an ort runtime API is available.
+- [ ] **Current-run artifacts on owner "go"** — stamp effective profile into `run.json` (automatic on resume) and freeze `eval_set.npz` + manifest for `night-v2-2026-12-09d` (automatic on resume); restart web/trainer/tunnel and verify.
+
 ## Review round 9 — status (2026-12-17 static review)
 
 Fixed and tracked through PRs #384-#387 (on top of round 8 through #383):
