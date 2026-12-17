@@ -75,10 +75,13 @@ pub fn resolve_dylib() -> Option<PathBuf> {
         "libonnxruntime.dylib",
     ];
     for profile in profiles {
-        // The copied-dylib layout (WP-H H2): target/<profile>/onnxruntime.dll
-        let flat = root.join("target").join(profile.as_str()).join(names[0]);
-        if flat.is_file() {
-            return Some(flat);
+        // The copied-dylib layout (WP-H H2): target/<profile>/<dylib-name>;
+        // probe every platform spelling, not only the Windows DLL name.
+        for name in names {
+            let flat = root.join("target").join(profile.as_str()).join(name);
+            if flat.is_file() {
+                return Some(flat);
+            }
         }
         let build_dir = root.join("target").join(profile).join("build");
         let Ok(entries) = std::fs::read_dir(&build_dir) else {

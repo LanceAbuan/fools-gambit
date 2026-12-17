@@ -71,6 +71,10 @@ def test_heartbeat_payload_separates_progress_from_wall_clock(tmp_path, monkeypa
     ]
     assert background
     assert all("progress_ts" in p and "progress_seq" in p for p in seen)
+    assert all("stage_ts" in p for p in seen)
+    collect = [p for p in seen if p.get("stage") == "collect"]
+    assert collect
+    assert all("collect_timeout_s" in p for p in collect)
     # Progress timestamp never moves backwards and training steps advance it.
     seqs = [int(p["progress_seq"]) for p in seen]
     assert seqs == sorted(seqs)

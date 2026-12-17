@@ -31,6 +31,7 @@ import contextlib
 import io
 import json
 import logging
+import math
 import os
 import time
 import zipfile
@@ -421,6 +422,7 @@ def save_run_state(
     elapsed_minutes: float = 0.0,
     journal_slots: int = 0,
     regime: object | None = None,
+    buffer_omitted_out: list[bool] | None = None,
 ) -> Path:
     """Persist everything needed to rebuild the run exactly (FS-5).
 
@@ -437,6 +439,7 @@ def save_run_state(
     stays resume-exact.
     """
     examples = list(buffer.buffer)
+    buffer_omitted = False
     try:
         buffer_blob = _buffer_npz_bytes(examples)
     except (MemoryError, ValueError, OSError):
@@ -453,6 +456,10 @@ def save_run_state(
             len(examples),
         )
         buffer_blob = b""
+        buffer_omitted = True
+    champion_elo_value = float(champion_elo)
+    if not math.isfinite(champion_elo_value):
+        raise ValueError(f"refusing to save non-finite champion_elo {champion_elo!r}")
     payload = {
         "iterations_completed": iterations_completed,
         "steps": steps,
@@ -469,13 +476,14 @@ def save_run_state(
         # legacy runs; old state files lack the key and restore as before.
         "replay_rng_state": replay_rng_state,
         "champion_tag": champion_tag,
-        "champion_elo": champion_elo,
+        "champion_elo": champion_elo_value,
         "champion_glicko": champion_glicko,
         "ema_state": ema_state,
         # TRN-005: claims whose games are in this state's replay buffer. On
         # resume, claimed/ files named here are committed to processed/;
-        # all other claims are re-queued.
-        "spool_claims": list(spool_claims or ()),
+        # all other claims are re-queued. If the buffer blob was omitted, no
+        # claims are committed so those files requeue instead of vanishing.
+        "spool_claims": [] if buffer_omitted else list(spool_claims or ()),
         "profile_signature": profile_signature(profile, regime),
         # Which replay stream replay_rng_state belongs to. Resume refuses
         # to silently drop an engine stream by restoring into the legacy
@@ -518,12 +526,15 @@ def save_run_state(
     # Prune only after the new state is durable and structurally valid. Keep
     # two, so even a semantic load failure leaves the previous resume point.
     _prune_state_files(paths)
+    if buffer_omitted_out is not None:
+        buffer_omitted_out.append(buffer_omitted)
     log.info(
-        "[RESUME] state saved: %s (iter %d, steps %d, buffer %d)",
+        "[RESUME] state saved: %s (iter %d, steps %d, buffer %d%s)",
         target,
         iterations_completed,
         steps,
         len(examples),
+        " [buffer omitted]" if buffer_omitted else "",
     )
     return target
 
@@ -599,12 +610,15 @@ def restore_run_state(
     torch.set_rng_state(state["torch_rng_state"])  # type: ignore[arg-type]
     np.random.set_state(state["numpy_rng_state"])  # type: ignore[call-overload]
     play_rng.bit_generator.state = state["play_rng_state"]  # type: ignore[assignment]
+    restored_elo = float(state.get("champion_elo", 800.0))  # type: ignore[arg-type]
+    if not math.isfinite(restored_elo):
+        raise ValueError(f"run state has non-finite champion_elo {restored_elo!r}")
     run_state = RunState(
         iterations_completed=int(state["iterations_completed"]),  # type: ignore[arg-type]
         steps=int(state["steps"]),  # type: ignore[arg-type]
         games_played=int(state["games_played"]),  # type: ignore[arg-type]
         champion_tag=state.get("champion_tag"),  # type: ignore[arg-type]
-        champion_elo=float(state.get("champion_elo", 800.0)),  # type: ignore[arg-type]
+        champion_elo=restored_elo,
         profile_signature=dict(state.get("profile_signature", {})),  # type: ignore[arg-type]
         champion_glicko=state.get("champion_glicko") if isinstance(state.get("champion_glicko"), dict) else None,
         ema_state=state.get("ema_state") if isinstance(state.get("ema_state"), dict) else None,

@@ -842,6 +842,61 @@ def test_apply_gate_pending_is_idempotent(tmp_path):
     journal.close()
 
 
+def test_apply_gate_pending_rejects_non_finite_elo_before_side_effects(tmp_path):
+    import torch
+
+    from training.journal import TrainingJournal
+    from training.ledger import ArenaLedger, LedgerEntry, MetricsWriter
+    from training.model import GambitNet
+    from training.pipeline import _apply_gate_pending, _save_checkpoint
+
+    checkpoint = tmp_path / "ckpt-1.pt"
+    _save_checkpoint(GambitNet(MODEL_TINY), checkpoint, "ckpt-1", "scratch", "run", 1, 1)
+    ledger = ArenaLedger(tmp_path / "arena.jsonl")
+    metrics = MetricsWriter(tmp_path / "metrics.json")
+    journal = TrainingJournal(tmp_path / "journal.jsonl")
+    champion_file = tmp_path / "champion.json"
+    entry = LedgerEntry(
+        run_id="run",
+        regime="scratch",
+        checkpoint="ckpt-1",
+        opponent="none",
+        games=0,
+        wins=0,
+        draws=0,
+        elo=800.0,
+        kind="baseline",
+        promoted=True,
+    )
+    pending = {
+        "iteration": 0,
+        "run_id": "run",
+        "ledger_entry": entry.to_dict(),
+        "journal_event": None,
+        "champion": {
+            "tag": "ckpt-1",
+            "checkpoint_path": str(checkpoint),
+            "elo": float("nan"),
+            "glicko": None,
+            "run_id": "run",
+        },
+        "metrics": {"elo": 800.0},
+    }
+    with pytest.raises(ValueError, match="non-finite champion elo"):
+        _apply_gate_pending(
+            pending,
+            ledger=ledger,
+            metrics=metrics,
+            journal=journal,
+            champion_file=champion_file,
+            device=torch.device("cpu"),
+        )
+    assert ledger.read() == []
+    assert not champion_file.exists()
+    assert not metrics.path.exists()
+    journal.close()
+
+
 def test_unique_checkpoint_tag_never_overwrites_existing(tmp_path):
     from training.pipeline import _unique_checkpoint_tag
 

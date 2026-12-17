@@ -165,6 +165,10 @@ class StockfishPlayer:
                 return res
             except Exception as e:
                 print(f'[SF] ERROR in _safe_call: {e}', flush=True)
+                # The process may have died mid-position: drop the cache so the
+                # next successful call always re-syncs the engine to its FEN.
+                self._cached_fen = None
+                self._cached_board = None
                 if attempt < _MAX_RESTART:
                     self._restart()
                 else:
@@ -210,6 +214,27 @@ class StockfishPlayer:
             return None
         move = chess.Move.from_uci(uci)
         return board.san(move)
+
+    def get_evaluation_from_mover(self, board):
+        """Side-to-move POV centipawns, crash-safe; None when unavailable.
+
+        The raw engine reply is already from the side-to-move's perspective;
+        unlike `get_evaluation` this does NOT flip to White's perspective.
+        Routes through `_safe_call` so a dead process restarts once and the
+        cached FEN is reset on retry.
+        """
+        def _inner():
+            self._sync_engine_to_fen(board.fen())
+            info = self._engine.get_evaluation()
+            if info['type'] == 'cp':
+                return float(info['value'])
+            if info['type'] == 'mate':
+                return float(info['value'] * 10000)
+            return 0.0
+        try:
+            return self._safe_call(_inner)
+        except Exception:
+            return None
 
     def get_evaluation(self, board):
         """Get Stockfish's evaluation in centipawns (positive = white advantage)."""

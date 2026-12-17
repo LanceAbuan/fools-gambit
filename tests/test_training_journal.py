@@ -342,6 +342,34 @@ class TestLiveStreaming:
         finally:
             journal.close()
 
+    def test_journal_max_game_slot_ignores_feeder_source(self, tmp_path):
+        from training.pipeline import _journal_max_game_slot
+
+        journal = TrainingJournal(tmp_path / "slots-feeder.jsonl")
+        try:
+            journal.append({"kind": "live", "run_id": "run-a", "game": 3, "ply": 1})
+            journal.append(
+                {
+                    "kind": "live",
+                    "run_id": "run-a",
+                    "game": 1000,
+                    "ply": 1,
+                    "source": "feeder",
+                }
+            )
+            journal.append(
+                {
+                    "kind": "game_end",
+                    "run_id": "run-a",
+                    "game": 1001,
+                    "plies": 4,
+                    "source": "feeder",
+                }
+            )
+            assert _journal_max_game_slot(journal, "run-a") == 3
+        finally:
+            journal.close()
+
     def test_streaming_disabled_emits_nothing(self, tmp_path):
         journal = TrainingJournal(tmp_path / "quiet.jsonl")
         stream = StreamContext(journal=journal, run_id="r", regime="scratch", enabled=False)

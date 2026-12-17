@@ -93,6 +93,85 @@ def test_spool_claims_are_persisted_with_state(tmp_path):
     assert loaded["spool_claims"] == ["game-a.jsonl", "game-b.jsonl"]
 
 
+def test_non_finite_champion_elo_is_rejected_on_save_and_restore(tmp_path):
+    paths = create_run(get_regime("scratch"), "elo-finite", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=10)
+    with pytest.raises(ValueError, match="non-finite champion_elo"):
+        save_run_state(
+            paths,
+            iterations_completed=1,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+            steps=1,
+            games_played=1,
+            champion_tag=None,
+            champion_elo=float("nan"),
+            profile=tiny_profile(),
+        )
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=1,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+    )
+    state = load_latest_run_state(paths)
+    assert state is not None
+    state["champion_elo"] = float("nan")
+    with pytest.raises(ValueError, match="non-finite champion_elo"):
+        restore_run_state(
+            state,
+            model=model,
+            optimizer=optimizer,
+            buffer=buffer,
+            play_rng=np.random.default_rng(0),
+        )
+
+
+def test_buffer_omission_withholds_spool_claims(tmp_path, monkeypatch):
+    from training import resume as resume_mod
+
+    paths = create_run(get_regime("scratch"), "claims-oom", base_dir=tmp_path)
+    model = GambitNet(MODEL_TINY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    buffer = TrainingBuffer(max_size=10)
+
+    def fail_npz(examples):
+        raise MemoryError("cannot allocate buffer blob")
+
+    monkeypatch.setattr(resume_mod, "_buffer_npz_bytes", fail_npz)
+    omitted: list[bool] = []
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=optimizer,
+        buffer=buffer,
+        play_rng=np.random.default_rng(0),
+        steps=1,
+        games_played=1,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=tiny_profile(),
+        spool_claims=["game-a.jsonl", "game-b.jsonl"],
+        buffer_omitted_out=omitted,
+    )
+    assert omitted == [True]
+    loaded = load_latest_run_state(paths)
+    assert loaded is not None
+    assert loaded["spool_claims"] == []
+
+
 class TestRunStateRoundtrip:
     def test_save_then_restore_rebuilds_everything(self, tmp_path):
         torch.manual_seed(0)
