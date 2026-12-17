@@ -83,9 +83,15 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
   const lastMove = activeUci
     ? { from: activeUci.slice(0, 2), to: activeUci.slice(2, 4) }
     : null;
-  const checkSquare = currentFen
-    ? (readPosition(currentFen).checkedKingSquare ?? null)
-    : null;
+  const position = currentFen ? readPosition(currentFen) : null;
+  const checkSquare = position?.checkedKingSquare ?? null;
+  const turnLabel = position ? `${position.turn} to move` : 'side unknown';
+  const announcement =
+    ply === 0
+      ? `Initial position. ${turnLabel}.`
+      : `Ply ${ply} of ${maxPly}${activeSan ? `: ${activeSan}` : ''}. ${turnLabel}${
+          checkSquare ? `, ${checkSquare} in check` : ''
+        }.`;
 
   return (
     <Dialog open={gameId !== null} onOpenChange={onOpenChange}>
@@ -111,6 +117,9 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                 />
               </div>
               <div className="archive-replay__side">
+                <p className="sr-only" role="status" aria-atomic="true">
+                  {announcement}
+                </p>
                 <p className="feature-note">
                   <strong>{result}</strong>
                   {replay.termination ? ` · ${replay.termination}` : ''}
@@ -126,7 +135,7 @@ export function ReplayDialog({ gameId, onOpenChange }: ReplayDialogProps) {
                   <Button size="sm" variant="ghost" onClick={() => setPly((value) => Math.max(0, value - 1))} disabled={ply === 0} aria-label="Previous move">
                     ◀
                   </Button>
-                  <span className="mono" aria-live="polite">{ply} / {maxPly}</span>
+                  <span className="mono">{ply} / {maxPly}</span>
                   <Button size="sm" variant="ghost" onClick={() => setPly((value) => Math.min(maxPly, value + 1))} disabled={ply >= maxPly} aria-label="Next move">
                     ▶
                   </Button>

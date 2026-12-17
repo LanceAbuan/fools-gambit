@@ -128,7 +128,7 @@ export function usePlayController() {
     retryHealth: availability.checkHealth,
     socketState: live.socketState,
     error: mode === 'live' ? live.error : null,
-    errorSeq: mode === 'live' ? live.errorSeq : 0,
+    errorSeq: live.errorSeq,
     isSubmitting,
     isLoading,
     isBusy,
