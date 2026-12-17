@@ -108,6 +108,13 @@ export function PgnDialog({ target, onOpenChange }: PgnDialogProps) {
           {status === 'error' && error ? (
             <div className="feature-error" role="alert">{error.message}</div>
           ) : null}
+          {status === 'error' && error && !error.capability ? (
+            <div className="cluster">
+              <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>
+                Retry
+              </Button>
+            </div>
+          ) : null}
           {status === 'error' && error?.capability ? (
             <div className="archive-capability">
               <label className="label" htmlFor="archive-pgn-token">Play capability</label>

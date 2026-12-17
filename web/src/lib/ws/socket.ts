@@ -166,7 +166,11 @@ export class GambitSocket {
   private handleMessage(data: string): void {
     const message = parseServerMessage(data);
     if (!message) return;
-    if (this.registry.has(message.topic)) {
+    // Control frames (error/unsubscribed) use seq 0 and are not evidence that
+    // the server is feeding the topic; never reset lastSeq or the heartbeat.
+    const dataBearing =
+      message.seq > 0 && message.type !== 'error' && message.type !== 'unsubscribed';
+    if (dataBearing && this.registry.has(message.topic)) {
       this.registry.setLastSeq(message.topic, message.seq);
       this.heartbeat.markSeen(message.topic);
     }
