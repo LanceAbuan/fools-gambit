@@ -65,6 +65,32 @@ def _random_opening(rng: random.Random, plies: int = 6) -> chess.Board:
     raise ValueError("could not sample a non-terminal opening position")
 
 
+FULL_SKILL = 20
+
+
+def _normalize_skill(skill: int | None) -> int:
+    """UCI skill with None/full-strength normalized to 20."""
+    if skill is None:
+        return FULL_SKILL
+    return min(FULL_SKILL, int(skill))
+
+
+def _strength(skill: int | None) -> int:
+    """Back-compat alias: full strength (None/20) normalizes to 20."""
+    return _normalize_skill(skill)
+
+
+def _resolve_strong_side(skill_white: int | None, skill_black: int | None) -> chess.Color | None:
+    """Which side gets teachable policy targets; None when strengths match."""
+    if skill_black is None:
+        return None
+    white = _normalize_skill(skill_white)
+    black = _normalize_skill(skill_black)
+    if white == black:
+        return None
+    return chess.WHITE if white > black else chess.BLACK
+
+
 def _coerce_move(board: chess.Board, move) -> chess.Move | None:
     """Accept a chess.Move, a UCI string or a SAN string; None if unplayable."""
     if isinstance(move, chess.Move):
@@ -217,20 +243,11 @@ def main() -> int:
     written = 0
     skipped = 0
     black_engine = None
-    # Which side is the teacher? None = full strength (strongest), else the
-    # UCI skill value. Equal strength -> record both sides.
-    def _strength(skill: int | None) -> int:
-        return 100 if skill is None else int(skill)
-
-    strong_side: chess.Color | None = None
-    if args.skill_black is not None and args.skill_black != args.skill:
-        strong_side = (
-            chess.WHITE
-            if _strength(args.skill) >= _strength(args.skill_black)
-            else chess.BLACK
-        )
+    # Which side is the teacher? None = full strength (normalized to skill 20),
+    # else the UCI skill value. Equal strength -> record both sides.
+    strong_side = _resolve_strong_side(args.skill, args.skill_black)
     with StockfishPlayer(depth=args.depth, skill=args.skill) as engine:
-        if args.skill_black is not None and args.skill_black != args.skill:
+        if strong_side is not None:
             black_engine = StockfishPlayer(depth=args.depth, skill=args.skill_black)
             black_engine.__enter__()
         try:

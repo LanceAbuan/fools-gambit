@@ -76,6 +76,40 @@ def parse_args() -> argparse.Namespace:
 
 
 _DLL_DIRECTORY_HANDLES: list[object] = []
+_DYLIB_NAMES = ("onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib")
+
+
+def _cuda_lib_dirs() -> list[pathlib.Path]:
+    candidates: list[pathlib.Path] = []
+    torch_lib = _torch_lib_dir()
+    if torch_lib:
+        candidates.append(pathlib.Path(torch_lib))
+    site_roots = [ROOT / ".venv", pathlib.Path(sys.prefix)]
+    for base in site_roots:
+        windows_nvidia = base / "Lib" / "site-packages" / "nvidia"
+        if windows_nvidia.is_dir():
+            candidates.extend(sorted(windows_nvidia.glob("*/bin")))
+        lib_root = base / "lib"
+        if lib_root.is_dir():
+            nvidia_roots = sorted(lib_root.glob("python*/site-packages/nvidia"))
+            nvidia_roots.append(lib_root / "site-packages" / "nvidia")
+            for nvidia_root in nvidia_roots:
+                if nvidia_root.is_dir():
+                    candidates.extend(sorted(nvidia_root.glob("*/lib")))
+    unique: list[pathlib.Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            is_dir = path.is_dir()
+        except OSError:
+            is_dir = False
+        if not is_dir:
+            continue
+        key = str(path).lower() if os.name == "nt" else str(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
 
 
 def register_cuda_dlls() -> str:
@@ -83,25 +117,32 @@ def register_cuda_dlls() -> str:
 
     torch already ships every DLL the ORT 1.32 CUDA build links against
     (cublasLt64_13, cudart64_13, cudnn*64_9, cufft64_12, curand64_10), so
-    registering torch's lib dir avoids a system CUDA install entirely. Returns
-    a short description for the log line.
+    registering torch's lib dir avoids a system CUDA install entirely. On
+    POSIX `os.add_dll_directory` does not exist; the PATH/LD_LIBRARY_PATH
+    prepends still apply and the attribute is guarded. Returns a short
+    description for the log line.
     """
-    candidates = [
-        pathlib.Path(torch_lib) if (torch_lib := _torch_lib_dir()) else None,
-        *sorted((ROOT / ".venv" / "Lib" / "site-packages" / "nvidia").glob("*/bin")),
-    ]
+    add_dll_directory = getattr(os, "add_dll_directory", None)
     added: list[str] = []
-    for path in candidates:
-        if path is not None and path.is_dir():
+    for path in _cuda_lib_dirs():
+        if add_dll_directory is not None:
             try:
                 # CPython removes the DLL directory when the returned handle is
                 # garbage-collected; retain handles for process lifetime.
-                handle = os.add_dll_directory(str(path))
+                handle = add_dll_directory(str(path))
                 _DLL_DIRECTORY_HANDLES.append(handle)
-                os.environ["PATH"] = f"{path}{os.pathsep}" + os.environ.get("PATH", "")
-                added.append(path.parent.name if path.name == "bin" else "torch/lib")
-            except OSError:  # pragma: no cover - platform dependent
+            except (OSError, AttributeError):  # pragma: no cover - platform dependent
                 pass
+        os.environ["PATH"] = f"{path}{os.pathsep}" + os.environ.get("PATH", "")
+        if os.name != "nt":
+            for env_name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+                os.environ[env_name] = f"{path}{os.pathsep}" + os.environ.get(env_name, "")
+        if path.name in ("bin", "lib") and path.parent.name == "torch":
+            added.append(f"torch/{path.name}")
+        elif path.name in ("bin", "lib"):
+            added.append(path.parent.name)
+        else:
+            added.append(path.name)
     return ",".join(added) if added else "none"
 
 
@@ -114,17 +155,75 @@ def _torch_lib_dir() -> str | None:
     return str(lib) if lib.is_dir() else None
 
 
+def _find_dylib_in_dir(directory: pathlib.Path) -> pathlib.Path | None:
+    if not directory.is_dir():
+        return None
+    for name in _DYLIB_NAMES:
+        hit = directory / name
+        if hit.is_file():
+            return hit
+    for pattern in ("libonnxruntime.so.*", "libonnxruntime.dylib.*"):
+        for hit in sorted(directory.glob(pattern)):
+            if hit.is_file():
+                return hit
+    return None
+
+
 def find_dylib() -> str | None:
-    """ORT_DYLIB_PATH wins; else the ort-sys build cache under target/."""
+    """ORT_DYLIB_PATH wins; else gambit_core / onnxruntime / target lookup."""
     env = os.environ.get("ORT_DYLIB_PATH")
     if env and pathlib.Path(env).is_file():
         return env
-    for profile in ("release", "debug"):
-        hit = ROOT / "target" / profile / "onnxruntime.dll"
-        if hit.is_file():
+    try:
+        import gambit_core
+
+        resolver = getattr(gambit_core, "ort_dylib_path", None)
+        if callable(resolver):
+            resolved = resolver()
+            if resolved and pathlib.Path(resolved).is_file():
+                return str(resolved)
+    except Exception:  # noqa: BLE001 - optional/native lookup  # pragma: no cover
+        pass
+    try:
+        import onnxruntime
+
+        capi = pathlib.Path(onnxruntime.__file__).resolve().parent / "capi"
+        hit = _find_dylib_in_dir(capi)
+        if hit is not None:
             return str(hit)
-    for hit in sorted(ROOT.glob("target/**/onnxruntime.dll")):
-        return str(hit)
+    except Exception:  # noqa: BLE001 - onnxruntime python package optional
+        pass
+    candidate_dirs = [
+        ROOT / "target" / profile for profile in ("release", "debug")
+    ]
+    candidate_dirs.extend(
+        [
+            pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "onnxruntime" / "capi",
+            pathlib.Path(sys.prefix)
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+            / "onnxruntime"
+            / "capi",
+            pathlib.Path(sys.prefix) / "lib" / "site-packages" / "onnxruntime" / "capi",
+        ]
+    )
+    for directory in candidate_dirs:
+        hit = _find_dylib_in_dir(directory)
+        if hit is not None:
+            return str(hit)
+    target_dir = ROOT / "target"
+    if target_dir.is_dir():
+        for pattern in (
+            "**/onnxruntime.dll",
+            "**/libonnxruntime.so",
+            "**/libonnxruntime.so.*",
+            "**/libonnxruntime.dylib",
+            "**/libonnxruntime.dylib.*",
+        ):
+            for hit in sorted(target_dir.glob(pattern)):
+                if hit.is_file():
+                    return str(hit)
     return None
 
 

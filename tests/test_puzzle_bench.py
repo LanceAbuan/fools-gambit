@@ -1,7 +1,7 @@
 """WP9: puzzle scoring semantics (move-by-move, mate accepted)."""
 import chess
 
-from scripts.bench_puzzles import gives_mate, play_puzzle
+from scripts.bench_puzzles import gives_mate, parse_puzzle_row, play_puzzle
 
 SCHOLAR_MATE = [
     "e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7",
@@ -36,3 +36,24 @@ def test_gives_mate_helper():
     assert gives_mate(board, chess.Move.from_uci("d1d8"))
     # Board is restored after the probe.
     assert not board.is_checkmate()
+
+
+def test_parse_puzzle_row_rejects_malformed_rows():
+    import pytest
+
+    board, moves = parse_puzzle_row(
+        {"fen": chess.STARTING_FEN, "moves": ["e2e4", "e7e5"]}
+    )
+    assert board.fen() == chess.STARTING_FEN
+    assert moves == ["e2e4", "e7e5"]
+    for bad in (
+        None,
+        [],
+        {},
+        {"fen": "not a fen", "moves": ["e2e4"]},
+        {"fen": chess.STARTING_FEN, "moves": []},
+        {"fen": chess.STARTING_FEN, "moves": "e2e4"},
+        {"fen": chess.STARTING_FEN, "moves": [1]},
+    ):
+        with pytest.raises(ValueError):
+            parse_puzzle_row(bad)

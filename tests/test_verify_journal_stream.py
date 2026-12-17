@@ -1,0 +1,72 @@
+"""Contract tests for scripts/verify_journal_stream.py (FS-6b)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _load_module():
+    script = ROOT / "scripts" / "verify_journal_stream.py"
+    spec = importlib.util.spec_from_file_location("verify_journal_stream_under_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_aborted_game_end_star_with_zero_plies_is_accepted(tmp_path):
+    module = _load_module()
+    journal = tmp_path / "train_log.jsonl"
+    journal.write_text(
+        json.dumps(
+            {
+                "kind": "game_end",
+                "run_id": "run-x",
+                "regime": "scratch",
+                "game": 0,
+                "result": "*",
+                "plies": 0,
+                "ts": 1.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert module.verify(journal) == 0
+
+
+def test_malformed_lines_and_bad_results_are_contract_failures(tmp_path):
+    module = _load_module()
+    journal = tmp_path / "train_log.jsonl"
+    lines = [
+        "{not json",
+        "[]",
+        "42",
+        json.dumps(
+            {
+                "kind": "game_end",
+                "run_id": "run-x",
+                "regime": "scratch",
+                "game": 1,
+                "result": "*",
+                "plies": 3,
+                "ts": 1.0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "game_end",
+                "run_id": "run-x",
+                "regime": "scratch",
+                "game": 2,
+                "result": "bogus",
+                "plies": 0,
+                "ts": 1.0,
+            }
+        ),
+    ]
+    journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert module.verify(journal) == 1

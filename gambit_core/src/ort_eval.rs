@@ -48,14 +48,100 @@ pub const VALUE_NAME: &str = "value";
 /// the LAST 7 prior positions, not the full move stack.
 const V2_ENCODE_HISTORY_STEPS: usize = 7;
 
+/// Candidate runtime library spellings across Windows / Linux / macOS.
+const DYLIB_NAMES: [&str; 3] = [
+    "onnxruntime.dll",
+    "libonnxruntime.so",
+    "libonnxruntime.dylib",
+];
+
+/// Probe one directory for a platform runtime library, including Linux/macOS
+/// versioned names such as `libonnxruntime.so.1.22.0`.
+fn probe_dylib_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let names = DYLIB_NAMES;
+    for name in names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut versioned: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| {
+                        n.starts_with("libonnxruntime.so.")
+                            || n.starts_with("libonnxruntime.dylib.")
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    versioned.sort();
+    versioned.into_iter().next()
+}
+
+/// Probe the common Python package layout under a venv/sys.prefix:
+/// `<prefix>/Lib/site-packages/onnxruntime/capi` (Windows) or
+/// `<prefix>/lib/pythonX.Y/site-packages/onnxruntime/capi` (POSIX).
+fn probe_onnxruntime_package(prefix: &Path) -> Option<PathBuf> {
+    if let Some(hit) = probe_dylib_dir(
+        &prefix
+            .join("Lib")
+            .join("site-packages")
+            .join("onnxruntime")
+            .join("capi"),
+    ) {
+        return Some(hit);
+    }
+    if let Ok(entries) = std::fs::read_dir(prefix.join("lib")) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("python"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        dirs.sort();
+        for dir in dirs.into_iter().rev() {
+            if let Some(hit) = probe_dylib_dir(
+                &dir.join("site-packages")
+                    .join("onnxruntime")
+                    .join("capi"),
+            ) {
+                return Some(hit);
+            }
+        }
+    }
+    probe_dylib_dir(
+        &prefix
+            .join("lib")
+            .join("site-packages")
+            .join("onnxruntime")
+            .join("capi"),
+    )
+}
+
 /// Locate the ONNX Runtime shared library for `load-dynamic` builds.
 ///
 /// Resolution order: `ORT_DYLIB_PATH` (respected untouched) -> the compiled
 /// extension's matching profile first (release wheels probe `target/release`,
 /// debug/test builds probe `target/debug`) under `<crate>/../target/<profile>/`
-/// and its ort-sys build cache, then the other profile -> `None` (ort then
-/// falls back to its default loader search; adjacent-to-.pyd wheel installs
-/// should set `ORT_DYLIB_PATH` from python, see `gambit_core.ort_dylib_path`).
+/// and its ort-sys build cache, then the other profile -> adjacent to the
+/// current executable / virtualenv `site-packages/onnxruntime/capi` -> `None`.
+/// `shared_environment` turns `None` into a normal error before any `ort` API
+/// call because the default dynamic initializer would panic inside `setup_api` under
+/// `load-dynamic` when no dylib was loaded.
 pub fn resolve_dylib() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
         if !p.is_empty() {
@@ -71,19 +157,11 @@ pub fn resolve_dylib() -> Option<PathBuf> {
     } else {
         ["release", "debug"]
     };
-    let names = [
-        "onnxruntime.dll",
-        "libonnxruntime.so",
-        "libonnxruntime.dylib",
-    ];
     for profile in profiles {
         // The copied-dylib layout (WP-H H2): target/<profile>/<dylib-name>;
         // probe every platform spelling, not only the Windows DLL name.
-        for name in names {
-            let flat = root.join("target").join(profile).join(name);
-            if flat.is_file() {
-                return Some(flat);
-            }
+        if let Some(hit) = probe_dylib_dir(&root.join("target").join(profile)) {
+            return Some(hit);
         }
         let build_dir = root.join("target").join(profile).join("build");
         let Ok(entries) = std::fs::read_dir(&build_dir) else {
@@ -101,11 +179,32 @@ pub fn resolve_dylib() -> Option<PathBuf> {
             .collect();
         dirs.sort();
         for dir in dirs.into_iter().rev() {
-            for name in names {
-                let candidate = dir.join("out").join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
+            if let Some(hit) = probe_dylib_dir(&dir.join("out")) {
+                return Some(hit);
+            }
+        }
+    }
+    // Fallback: next to the interpreter/executable or the active virtualenv
+    // (covers wheel/venv installs where onnxruntime ships its own capi dir).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(hit) = probe_dylib_dir(exe_dir) {
+                return Some(hit);
+            }
+            if let Some(hit) = probe_onnxruntime_package(exe_dir) {
+                return Some(hit);
+            }
+            if let Some(prefix) = exe_dir.parent() {
+                if let Some(hit) = probe_onnxruntime_package(prefix) {
+                    return Some(hit);
                 }
+            }
+        }
+    }
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        if !venv.is_empty() {
+            if let Some(hit) = probe_onnxruntime_package(Path::new(&venv)) {
+                return Some(hit);
             }
         }
     }
@@ -152,10 +251,15 @@ fn shared_environment() -> Result<Environment, String> {
     if let Some(environment) = ORT_ENVIRONMENT.get() {
         return Ok(environment.clone());
     }
-    let env_builder = match resolve_dylib() {
-        Some(path) => ort::init_from(&path).map_err(|e| ort_err("dylib load", e))?,
-        None => ort::init(),
-    };
+    // load-dynamic: never call the default initializer with no resolved dylib - its
+    // setup_api panics on load failure. Probe first and return a normal error.
+    let dylib = resolve_dylib().ok_or_else(|| {
+        ort_err(
+            "dylib load",
+            "ONNX Runtime shared library not found (set ORT_DYLIB_PATH to onnxruntime.dll / libonnxruntime.so / libonnxruntime.dylib)",
+        )
+    })?;
+    let env_builder = ort::init_from(&dylib).map_err(|e| ort_err("dylib load", e))?;
     let environment = env_builder
         .with_name("gambit-core")
         .build()

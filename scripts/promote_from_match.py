@@ -254,6 +254,37 @@ def main() -> int:
         source="manual-promotion",
         elo_estimator="per-game-v1",
     )
+    # 4) Publish the same immutable manifest/channel advance as pipeline
+    #    _save_champion. The server resolves channels/<champion> first; without
+    #    this a previous manifest model would keep serving after a manual
+    #    promotion. Best-effort matches the trainer's failure isolation.
+    try:
+        from training.engine.publishing import (
+            default_artifacts_root,
+            default_channel,
+            publish_champion_manifest_best_effort,
+        )
+
+        published = publish_champion_manifest_best_effort(
+            default_artifacts_root(),
+            candidate,
+            tag=candidate.stem,
+            elo=payload["elo"],
+            regime=target.parent.name,
+            run_id=args.run_id,
+            model_config=cfg.to_dict(),
+            glicko=payload["glicko"],
+            generation=None,
+            channel=default_channel(),
+        )
+        if published:
+            print(f"[promote] published manifest {published[:12]} to channel "
+                  f"{default_channel()}")
+        else:
+            print("[promote] warning: manifest channel publication skipped; "
+                  "legacy champion.json written", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - manifest publication is additive
+        print(f"[promote] warning: manifest publication skipped: {exc}", file=sys.stderr)
 
     elos = recompute_elos(ledger.read(), base, k_factor)
     print(f"[promote] champion.json -> {candidate.stem} (elo {payload['elo']}); "
