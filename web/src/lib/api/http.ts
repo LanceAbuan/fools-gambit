@@ -33,26 +33,55 @@ export interface HttpClient {
 // half-open connection cannot leave Play/Archive/Training actions pending
 // forever. Callers can override (health uses 6s) or disable with <= 0.
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+// Play actions can wait on a 30s Stockfish search or a cold NN model load on
+// the server; keep the client budget above the server's worst-case action.
+export const PLAY_ACTION_TIMEOUT_MS = 45_000;
+
+interface CombinedSignal {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+}
 
 function combineSignals(
   signal: AbortSignal | null | undefined,
   timeoutSignal: AbortSignal | undefined,
-): AbortSignal | undefined {
-  if (!signal) return timeoutSignal;
-  if (!timeoutSignal) return signal;
+): CombinedSignal {
+  if (!signal) return { signal: timeoutSignal, cleanup: () => {} };
+  if (!timeoutSignal) return { signal, cleanup: () => {} };
   if (typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([signal, timeoutSignal]);
+    return { signal: AbortSignal.any([signal, timeoutSignal]), cleanup: () => {} };
   }
+
   const controller = new AbortController();
-  const abort = () => controller.abort();
-  for (const candidate of [signal, timeoutSignal]) {
+  const candidates = [signal, timeoutSignal];
+  const removers: Array<() => void> = [];
+  const cleanup = () => {
+    for (const remove of removers.splice(0)) remove();
+  };
+  const abortFrom = (source: AbortSignal) => {
+    cleanup();
+    if (!controller.signal.aborted) controller.abort(source.reason);
+  };
+
+  for (const candidate of candidates) {
     if (candidate.aborted) {
-      controller.abort();
-      break;
+      abortFrom(candidate);
+      return { signal: controller.signal, cleanup };
     }
-    candidate.addEventListener('abort', abort, { once: true });
+    const listener = () => abortFrom(candidate);
+    candidate.addEventListener('abort', listener, { once: true });
+    removers.push(() => candidate.removeEventListener('abort', listener));
   }
-  return controller.signal;
+  return { signal: controller.signal, cleanup };
+}
+
+function isNamedError(error: unknown, name: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === name
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -92,11 +121,18 @@ function validationIssues(error: z.ZodError): ValidationIssue[] {
   }));
 }
 
+interface SentResponse {
+  response: Response;
+  timeoutSignal: AbortSignal | undefined;
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+}
+
 export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
   const baseUrl = (options.baseUrl ?? API_BASE).replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
-  async function send(path: string, requestOptions: RequestOptions): Promise<Response> {
+  async function send(path: string, requestOptions: RequestOptions): Promise<SentResponse> {
     const { token, timeoutMs, headers: initHeaders, signal, ...init } = requestOptions;
     const headers = new Headers(initHeaders);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
@@ -110,7 +146,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       effectiveTimeout > 0 && typeof AbortSignal.timeout === 'function'
         ? AbortSignal.timeout(effectiveTimeout)
         : undefined;
-    const combinedSignal = combineSignals(signal, timeoutSignal);
+    const { signal: combinedSignal, cleanup } = combineSignals(signal, timeoutSignal);
 
     let response: Response;
     try {
@@ -121,41 +157,70 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
         signal: combinedSignal,
       });
     } catch (error) {
+      cleanup();
       if (timeoutSignal?.aborted) throw new TimeoutError();
-      if (error instanceof Error && error.name === 'AbortError') throw error;
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new TimeoutError();
-      }
+      if (combinedSignal?.aborted) throw combinedSignal.reason ?? error;
+      if (isNamedError(error, 'TimeoutError')) throw new TimeoutError();
+      if (isNamedError(error, 'AbortError')) throw error;
       if (error instanceof NetworkError) throw error;
       throw new NetworkError(`${baseUrl || 'same-origin backend'} unreachable`);
     }
 
-    if (!response.ok) throw await toApiError(response);
-    return response;
+    if (!response.ok) {
+      try {
+        throw await toApiError(response);
+      } finally {
+        cleanup();
+      }
+    }
+    return { response, timeoutSignal, signal: combinedSignal, cleanup };
   }
 
   return {
     baseUrl,
     async request(path, schema, requestOptions = {}) {
-      const response = await send(path, requestOptions);
-      if (response.status === 204) return undefined as z.infer<typeof schema>;
-      let body: unknown;
+      const sent = await send(path, requestOptions);
       try {
-        body = await response.json();
-      } catch {
-        throw new ResponseValidationError(path, [
-          { path: '', code: 'invalid_json', message: 'Response body is not valid JSON' },
-        ]);
+        const { response, timeoutSignal, signal } = sent;
+        if (response.status === 204) return undefined as z.infer<typeof schema>;
+        let body: unknown;
+        try {
+          body = await response.json();
+        } catch (error) {
+          if (timeoutSignal?.aborted || isNamedError(error, 'TimeoutError')) {
+            throw new TimeoutError();
+          }
+          if (signal && signal.aborted) throw signal.reason ?? error;
+          if (isNamedError(error, 'AbortError')) throw error;
+          throw new ResponseValidationError(path, [
+            { path: '', code: 'invalid_json', message: 'Response body is not valid JSON' },
+          ]);
+        }
+        const parsed = schema.safeParse(body);
+        if (!parsed.success) {
+          throw new ResponseValidationError(path, validationIssues(parsed.error));
+        }
+        return parsed.data;
+      } finally {
+        sent.cleanup();
       }
-      const parsed = schema.safeParse(body);
-      if (!parsed.success) {
-        throw new ResponseValidationError(path, validationIssues(parsed.error));
-      }
-      return parsed.data;
     },
     async text(path, requestOptions = {}) {
-      const response = await send(path, requestOptions);
-      return response.text();
+      const sent = await send(path, requestOptions);
+      try {
+        return await sent.response.text();
+      } catch (error) {
+        if (sent.timeoutSignal?.aborted || isNamedError(error, 'TimeoutError')) {
+          throw new TimeoutError();
+        }
+        const signal = sent.signal;
+        if (signal && signal.aborted) {
+          throw signal.reason ?? error;
+        }
+        throw error;
+      } finally {
+        sent.cleanup();
+      }
     },
   };
 }

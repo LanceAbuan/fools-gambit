@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type Health, type Opponent } from '../../lib/api';
+import { TimeoutError, api, type Health, type Opponent } from '../../lib/api';
 
 export type BackendStatus = 'checking' | 'online' | 'degraded' | 'offline';
 export type UnavailableOpponents = Partial<Record<Opponent, string>>;
 
-const NETWORK_PATTERN = /unreachable|timed out|failed to fetch|network/i;
+// Action-level timeouts (long opponent search, cold NN load) surface as play
+// errors but do not prove the backend is unreachable; health checks own
+// offline detection. "timed out" therefore stays out of this pattern.
+const NETWORK_PATTERN = /unreachable|failed to fetch|network/i;
 const STOCKFISH_PATTERN = /stockfish/i;
 const MODEL_PATTERN = /no trained model|champion/i;
 
@@ -61,6 +64,7 @@ export function useBackendAvailability() {
   }, [checkHealth]);
 
   const noteError = useCallback((error: unknown) => {
+    if (error instanceof TimeoutError) return;
     const message = errorMessage(error);
     if (NETWORK_PATTERN.test(message)) setBackend('offline');
     if (STOCKFISH_PATTERN.test(message) && /not found|unavailable|503/i.test(message)) {
