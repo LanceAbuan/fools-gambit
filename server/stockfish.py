@@ -278,7 +278,7 @@ async def stop(session: Session) -> bool:
         def _late_cleanup(done: asyncio.Future[chess.engine.SimpleEngine | None]) -> None:
             try:
                 popped = done.result()
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - late cleanup must not leak worker errors
                 return
             if popped is not None:
                 try:

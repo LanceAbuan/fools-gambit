@@ -173,14 +173,14 @@ def _load_ref(ref: ModelRef) -> Champion:
     # metadata still takes precedence for config/tag when present.
     payload = torch.load(ref.checkpoint_path, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
-        raise ValueError(f"checkpoint {ref.checkpoint_path} is not a dict payload")
+        raise TypeError(f"checkpoint {ref.checkpoint_path} is not a dict payload")
     config_data = (
         ref.model_config
         if ref.source == "manifest" and ref.model_config is not None
         else payload.get("config")
     )
     if not isinstance(config_data, dict):
-        raise ValueError(f"checkpoint {ref.checkpoint_path} carries no model config")
+        raise TypeError(f"checkpoint {ref.checkpoint_path} carries no model config")
     model_config = ModelConfig.from_dict(config_data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = GambitNet(model_config).to(device)

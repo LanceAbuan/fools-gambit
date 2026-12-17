@@ -1033,10 +1033,9 @@ def reset_for_tests() -> None:
     """Test isolation: drop the warm engine + cached payloads (not for production)."""
     global _sf_engine, _sf_spawning, _analyze_semaphore
     _closing.clear()
-    with _SF_LOCK:
-        with _SF_STATE_LOCK:
-            proc, _sf_engine = _sf_engine, None
-            spawning, _sf_spawning = _sf_spawning, None
+    with _SF_LOCK, _SF_STATE_LOCK:
+        proc, _sf_engine = _sf_engine, None
+        spawning, _sf_spawning = _sf_spawning, None
     for item in (proc, spawning):
         if item is not None:
             try:
