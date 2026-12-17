@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import secrets
 import sqlite3
 import threading
@@ -745,6 +746,36 @@ def reset_for_tests() -> None:
 # Arena ledger (FS-2): SQLite mirror of data/arena.jsonl + per-regime Elo.
 # ---------------------------------------------------------------------------
 
+_SQLITE_INT_MIN = -(2**63)
+_SQLITE_INT_MAX = 2**63 - 1
+
+
+def _arena_int(value: Any, default: int = 0) -> int:
+    """Coerce a ledger integer, rejecting values outside SQLite's 64-bit range."""
+    if value is None or value == "":
+        return default
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("non-integer ledger field") from exc
+    if result < _SQLITE_INT_MIN or result > _SQLITE_INT_MAX:
+        raise ValueError("out-of-range ledger integer")
+    return result
+
+
+def _arena_float(value: Any, default: float | None) -> float | None:
+    """Coerce a ledger float, rejecting overflow and non-finite values."""
+    if value is None:
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("non-numeric ledger field") from exc
+    if not math.isfinite(result):
+        raise ValueError("non-finite ledger field")
+    return result
+
+
 def backfill_arena(path: Path | None = None) -> int:
     """Idempotent import of the training JSONL ledger into ``arena_games``.
 
@@ -794,45 +825,54 @@ def backfill_arena(path: Path | None = None) -> int:
             # Honest parse (audit F-5): missing or null `elo` stays None — the
             # trainer claims no rating for non-promoted candidates. The old
             # `float(entry.get("elo", 800.0) or 800.0)` coerced both to base.
-            raw_elo = entry.get("elo")
-            raw_r = entry.get("glicko_r")
-            raw_rd = entry.get("glicko_rd")
             rows.append(
                 (
                     str(entry.get("run_id", "")),
                     str(entry.get("regime", "")),
                     str(entry.get("checkpoint", "")),
                     str(entry.get("opponent", "")),
-                    int(entry.get("games", 0) or 0),
-                    int(entry.get("wins", 0) or 0),
-                    int(entry.get("draws", 0) or 0),
-                    None if raw_elo is None else float(raw_elo),
-                    None if raw_r is None else float(raw_r),
-                    None if raw_rd is None else float(raw_rd),
-                    float(entry.get("ts", 0.0) or 0.0),
+                    _arena_int(entry.get("games", 0)),
+                    _arena_int(entry.get("wins", 0)),
+                    _arena_int(entry.get("draws", 0)),
+                    _arena_float(entry.get("elo"), None),
+                    _arena_float(entry.get("glicko_r"), None),
+                    _arena_float(entry.get("glicko_rd"), None),
+                    _arena_float(entry.get("ts", 0.0), 0.0) or 0.0,
                 )
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             log.warning("arena backfill: skipping non-numeric field in %s", source)
             continue
 
     def _op(conn: sqlite3.Connection) -> int:
-        inserted = conn.executemany(
-            "INSERT OR IGNORE INTO arena_games"
-            " (run_id, regime, ckpt, opponent, games, wins, draws, elo, glicko_r, glicko_rd, ts)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            rows,
-        )
-        added = max(inserted.rowcount, 0)
+        # Per-row execution isolates a malformed/out-of-range row so one bad
+        # ledger line can never abort the whole startup/periodic backfill.
+        added = 0
+        for row in rows:
+            try:
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO arena_games"
+                    " (run_id, regime, ckpt, opponent, games, wins, draws, elo, glicko_r, glicko_rd, ts)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    row,
+                )
+                added += max(inserted.rowcount, 0)
+            except (sqlite3.Error, OverflowError, ValueError) as exc:
+                log.warning("arena backfill: skipping unstoreable row in %s (%s)", source, exc)
         # Rating reconcile: re-stamp drifted rating fields from the file
         # (tuple indices: ckpt=2, elo=7, glicko_r=8, glicko_rd=9, ts=10).
-        reconciled = conn.executemany(
-            "UPDATE arena_games SET elo = ?, glicko_r = ?, glicko_rd = ?"
-            " WHERE ckpt = ? AND ts = ?"
-            " AND (elo IS NOT ? OR glicko_r IS NOT ? OR glicko_rd IS NOT ?)",
-            [(row[7], row[8], row[9], row[2], row[10], row[7], row[8], row[9]) for row in rows],
-        )
-        drifted = max(reconciled.rowcount, 0)
+        drifted = 0
+        for row in rows:
+            try:
+                reconciled = conn.execute(
+                    "UPDATE arena_games SET elo = ?, glicko_r = ?, glicko_rd = ?"
+                    " WHERE ckpt = ? AND ts = ?"
+                    " AND (elo IS NOT ? OR glicko_r IS NOT ? OR glicko_rd IS NOT ?)",
+                    (row[7], row[8], row[9], row[2], row[10], row[7], row[8], row[9]),
+                )
+                drifted += max(reconciled.rowcount, 0)
+            except (sqlite3.Error, OverflowError, ValueError) as exc:
+                log.warning("arena backfill: skipping unverifiable row in %s (%s)", source, exc)
         if drifted:
             log.info("arena backfill: reconciled %d drifted rating row(s) from %s", drifted, source)
         return added

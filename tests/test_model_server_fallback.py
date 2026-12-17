@@ -7,11 +7,12 @@ and pinned lookups for that failed manifest id must reuse the same fallback.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
-from server import model_server
+from server import config, model_server
 from server.model_registry import ModelRef
 
 
@@ -275,6 +276,71 @@ def test_transient_runtime_errors_are_not_permanent():
     assert model_server.ModelServer._permanent_load_error(
         RuntimeError("PytorchStreamReader failed reading zip archive")
     )
+
+
+def test_pinned_for_model_does_not_mask_current_channel_token(monkeypatch, tmp_path):
+    """A pinned lookup must not replace the current-channel cache identity."""
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path / "artifacts")
+    manifest_a = _ref("a" * 64, "manifest", "A")
+    manifest_b = _ref("b" * 64, "manifest", "B")
+    monkeypatch.setattr(model_server, "_load_ref", lambda ref: _champion(ref))
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest_a)
+    monkeypatch.setattr(
+        model_server,
+        "registry_resolve_model_by_id",
+        lambda model_id, *a, **k: manifest_b if model_id == manifest_b.model_id else None,
+    )
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [])
+
+    server = model_server.ModelServer()
+    assert server.current() is not None
+    assert server.cached_champion_token() == f"fool={manifest_a.model_id}"
+    assert server.for_model(manifest_b.model_id) is not None
+    # loaded() tracks the last served pinned model, but the cache token still
+    # identifies the current channel champion.
+    assert server.loaded is not None and server.loaded.tag == "B"
+    assert server.cached_champion_token() == f"fool={manifest_a.model_id}"
+
+    # A channel pointer change invalidates the token.
+    channel = tmp_path / "artifacts" / "channels" / config.ARTIFACT_CHANNEL
+    channel.parent.mkdir(parents=True, exist_ok=True)
+    channel.write_text(manifest_b.model_id + "\n", encoding="utf-8")
+    assert server.cached_champion_token() is None
+
+
+def test_shutdown_generation_discards_in_flight_load(monkeypatch):
+    """A load finishing after shutdown must not reinstall a champion."""
+    manifest = _ref("c" * 64, "manifest", "slow")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_load(ref: ModelRef) -> model_server.Champion:
+        started.set()
+        assert release.wait(5.0)
+        return _champion(ref)
+
+    monkeypatch.setattr(model_server, "_load_ref", slow_load)
+    monkeypatch.setattr(model_server, "registry_resolve_model", lambda *a, **k: manifest)
+    monkeypatch.setattr(model_server, "resolve_legacy_models", lambda *a, **k: [])
+
+    server = model_server.ModelServer()
+    result: dict[str, model_server.Champion | None] = {}
+
+    def run() -> None:
+        result["champion"] = server.current()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(5.0)
+    server.shutdown()
+    release.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    assert result["champion"] is None
+    assert server.loaded is None
+    with server._mutex:
+        assert not server._champions
+        assert not server._refs
 
 
 def test_broken_manifest_fallback_refreshes_on_newer_legacy(monkeypatch):
