@@ -622,22 +622,39 @@ def ack_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
     return ack_spool_claims_status(spool_dir, names)[0]
 
 
-def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
-    """Move poison claims ``claimed/ -> rejected/`` after a conversion failure."""
+def reject_spool_claims_status(
+    spool_dir: Path | str, names: list[str]
+) -> tuple[int, list[str]]:
+    """Move poison claims ``claimed/ -> rejected/``; report failed names."""
     claimed = Path(spool_dir) / INBOX_DIRNAME / CLAIMED_DIRNAME
     rejected = Path(spool_dir) / INBOX_DIRNAME / REJECTED_DIRNAME
     rejected.mkdir(parents=True, exist_ok=True)
     moved = 0
+    failed: list[str] = []
     for name in names:
         src = claimed / name
         if not src.is_file():
             continue
-        with contextlib.suppress(OSError):
+        try:
             os.replace(src, rejected / name)
-            moved += 1
+        except OSError as exc:
+            log.warning("[RUST-SPOOL] could not quarantine %s: %s", name, exc)
+            failed.append(name)
+            continue
+        moved += 1
     if moved:
         log.warning("[RUST-SPOOL] quarantined %d unconvertible claim(s)", moved)
-    return moved
+    if failed:
+        log.error(
+            "[RUST-SPOOL] %d claim(s) left in claimed/ after quarantine failure",
+            len(failed),
+        )
+    return moved, failed
+
+
+def reject_spool_claims(spool_dir: Path | str, names: list[str]) -> int:
+    """Compatibility wrapper returning only the quarantined count."""
+    return reject_spool_claims_status(spool_dir, names)[0]
 
 
 def recover_spool_claims(
@@ -658,19 +675,29 @@ def recover_spool_claims(
     committed = set(committed_names)
     requeued = 0
     committed_moved = 0
+    failed: list[str] = []
     for path in claimed.glob("game-*.jsonl"):
         target_dir = processed if path.name in committed else inbox
-        with contextlib.suppress(OSError):
+        try:
             os.replace(path, target_dir / path.name)
-            if target_dir is inbox:
-                requeued += 1
-            else:
-                committed_moved += 1
+        except OSError as exc:
+            log.warning("[RUST-SPOOL] claim recovery could not move %s: %s", path.name, exc)
+            failed.append(path.name)
+            continue
+        if target_dir is inbox:
+            requeued += 1
+        else:
+            committed_moved += 1
     if requeued or committed_moved:
         log.info(
             "[RUST-SPOOL] claim recovery: %d re-queued, %d committed",
             requeued,
             committed_moved,
+        )
+    if failed:
+        log.error(
+            "[RUST-SPOOL] %d claim(s) stayed in claimed/ for retry on next startup",
+            len(failed),
         )
     return requeued, committed_moved
 
@@ -753,9 +780,16 @@ def collect_from_spool(
                 continue
             except (RecordError, OSError) as exc:
                 log.error("[RUST-SPOOL] rejecting %s: %s", path.name, exc)
-                with contextlib.suppress(OSError):
+                try:
                     os.replace(path, rejected / path.name)
-                progressed = True
+                except OSError as reject_exc:
+                    log.warning(
+                        "[RUST-SPOOL] could not move rejected %s out of inbox: %s",
+                        path.name,
+                        reject_exc,
+                    )
+                else:
+                    progressed = True
                 continue
             try:
                 os.replace(path, claimed / path.name)
