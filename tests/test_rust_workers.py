@@ -113,6 +113,37 @@ def test_profile_rejects_unknown_backend():
     assert accepted.selfplay_backend == "rust_workers"
 
 
+def test_profile_rejects_rust_workers_incompatible_heads():
+    from training.model import ModelConfig
+
+    base = {
+        "in_channels": 104,
+        "num_blocks": 1,
+        "filters": 8,
+        "value_channels": 4,
+        "value_fc": 16,
+    }
+    with pytest.raises(ValueError, match="rust_workers"):
+        TrainingProfile(
+            name="t",
+            model=ModelConfig(**base, value_head="scalar"),
+            selfplay_backend="rust_workers",
+        )
+    with pytest.raises(ValueError, match="rust_workers"):
+        TrainingProfile(
+            name="t",
+            model=ModelConfig(**base, value_head="wdl", policy_planes=64),
+            selfplay_backend="rust_workers",
+        )
+    with pytest.raises(ValueError, match="rust_workers"):
+        TrainingProfile(
+            name="t",
+            model=ModelConfig(**base, value_head="wdl"),
+            selfplay_backend="rust_workers",
+            censored_value_policy="draw",
+        )
+
+
 # --- spool record schema (versioned) -----------------------------------------
 
 
@@ -458,6 +489,104 @@ def test_fresh_rust_backend_publishes_initial_model_before_collect(tmp_path, mon
             replay_backend="legacy",
         )
     assert seen["pointer_exists"] is True
+
+
+def _rust_smoke_profile(**overrides):
+    from dataclasses import replace
+
+    from training import pipeline
+    from training.model import ModelConfig
+
+    return replace(
+        pipeline.SMOKE_PROFILE,
+        model=ModelConfig(
+            in_channels=104,
+            num_blocks=1,
+            filters=8,
+            value_channels=4,
+            value_fc=16,
+            value_head="wdl",
+        ),
+        selfplay_backend="rust_workers",
+        iterations=1,
+        spool_timeout_s=0.1,
+        **overrides,
+    )
+
+
+def test_rust_startup_rejects_missing_or_corrupt_pointer_model(tmp_path, monkeypatch):
+    from training import pipeline
+
+    for mode in ("missing", "corrupt", "stale-version"):
+        run_id = f"rust-pointer-{mode}"
+        onnx_dir = tmp_path / "runs" / "scratch" / run_id / "onnx"
+        onnx_dir.mkdir(parents=True, exist_ok=True)
+        stale = onnx_dir / "model-0.onnx"
+        stale.write_bytes(b"original-model-bytes")
+        stale_sha = write_model_pointer(onnx_dir, stale, weight_version=0).sha256
+        if mode == "missing":
+            stale.unlink()
+        elif mode == "corrupt":
+            stale.write_bytes(b"tampered-model-bytes")
+        else:
+            old = onnx_dir / "model-99.onnx"
+            old.write_bytes(b"other-version")
+            write_model_pointer(onnx_dir, old, weight_version=99)
+
+        seen: dict[str, object] = {}
+
+        def stop_after_check(
+            spool_dir,
+            want,
+            *,
+            _onnx_dir=onnx_dir,
+            _seen=seen,
+            **kwargs,
+        ):
+            pointer = read_model_pointer(_onnx_dir)
+            assert pointer is not None
+            assert pointer.weight_version == 0
+            assert pointer.path.is_file()
+            watcher = ModelWatcher(_onnx_dir)
+            _seen["pointer"] = watcher.current()
+            raise RuntimeError("stop-after-pointer-check")
+
+        monkeypatch.setattr(pipeline, "collect_from_spool", stop_after_check)
+        with pytest.raises(RuntimeError, match="stop-after-pointer-check"):
+            pipeline.run_training(
+                _rust_smoke_profile(),
+                run_id=run_id,
+                base_dir=tmp_path / "runs",
+                data_dir=tmp_path / "data",
+                replay_backend="legacy",
+            )
+        pointer = seen["pointer"]
+        assert pointer is not None and pointer.weight_version == 0
+        if mode == "corrupt":
+            assert pointer.sha256 != stale_sha
+        if mode == "stale-version":
+            assert pointer.path.name == "model-0.onnx"
+
+
+def test_rust_initial_export_failure_aborts_before_collect(tmp_path, monkeypatch):
+    from training import pipeline
+
+    def boom(model, out_dir, weight_version):
+        raise RuntimeError("export boom")
+
+    def must_not_collect(*args, **kwargs):
+        raise AssertionError("collect must not run after a failed initial export")
+
+    monkeypatch.setattr(pipeline, "export_model_to_onnx", boom)
+    monkeypatch.setattr(pipeline, "collect_from_spool", must_not_collect)
+    with pytest.raises(RuntimeError, match="export boom"):
+        pipeline.run_training(
+            _rust_smoke_profile(),
+            run_id="rust-export-fail",
+            base_dir=tmp_path / "runs",
+            data_dir=tmp_path / "data",
+            replay_backend="legacy",
+        )
 
 
 def test_collect_timeout_returns_shortfall(tmp_path):

@@ -93,6 +93,63 @@ def test_spool_claims_are_persisted_with_state(tmp_path):
     assert loaded["spool_claims"] == ["game-a.jsonl", "game-b.jsonl"]
 
 
+def test_python_resume_reconciles_rust_spool_claims(tmp_path, caplog):
+    from training.model import ModelConfig
+    from training.trainer import TrainingBuffer
+
+    rust_model = ModelConfig(
+        in_channels=104,
+        num_blocks=1,
+        filters=8,
+        value_channels=4,
+        value_fc=16,
+        value_head="wdl",
+    )
+    saved_profile = tiny_profile(
+        model=rust_model, selfplay_backend="rust_workers", iterations=1
+    )
+    resume_profile = tiny_profile(
+        model=rust_model, selfplay_backend="python", iterations=1
+    )
+    runs = tmp_path / "runs"
+    data = tmp_path / "data"
+    paths = create_run(get_regime("scratch"), "claims-crossover", base_dir=runs)
+    model = GambitNet(rust_model)
+    save_run_state(
+        paths,
+        iterations_completed=1,
+        model=model,
+        optimizer=torch.optim.Adam(model.parameters(), lr=1e-3),
+        buffer=TrainingBuffer(max_size=10),
+        play_rng=np.random.default_rng(0),
+        steps=0,
+        games_played=2,
+        champion_tag=None,
+        champion_elo=800.0,
+        profile=saved_profile,
+        spool_claims=["game-committed.jsonl"],
+    )
+    claimed = paths.root / "spool" / "inbox" / "claimed"
+    claimed.mkdir(parents=True)
+    (claimed / "game-committed.jsonl").write_text("{}", encoding="utf-8")
+    (claimed / "game-uncommitted.jsonl").write_text("{}", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        run_training(
+            resume_profile,
+            run_id="claims-crossover",
+            base_dir=runs,
+            data_dir=data,
+            resume=True,
+        )
+    processed = paths.root / "spool" / "inbox" / "processed" / "game-committed.jsonl"
+    requeued = paths.root / "spool" / "inbox" / "game-uncommitted.jsonl"
+    assert processed.is_file()
+    assert requeued.is_file()
+    assert not (claimed / "game-committed.jsonl").exists()
+    assert not (claimed / "game-uncommitted.jsonl").exists()
+
+
 def test_non_finite_champion_elo_is_rejected_on_save_and_restore(tmp_path):
     paths = create_run(get_regime("scratch"), "elo-finite", base_dir=tmp_path)
     model = GambitNet(MODEL_TINY)

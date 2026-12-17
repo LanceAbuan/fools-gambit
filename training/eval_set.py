@@ -101,8 +101,12 @@ def _example_to_arrays(
     if policy.shape != (POLICY_SIZE,):
         raise ValueError(f"policy shape {policy.shape} != ({POLICY_SIZE},)")
     # PCR fast rows carry an all-zero policy and mask 0.0: they must not
-    # contribute to policy CE/top-1 denominators.
-    mask = float(example.get("policy_mask", 1.0))
+    # contribute to policy CE/top-1 denominators. Spool records name the flag
+    # `policy_masked` (bool) rather than the buffer's numeric `policy_mask`.
+    raw_mask = example.get("policy_mask")
+    if raw_mask is None and "policy_masked" in example:
+        raw_mask = 0.0 if example.get("policy_masked") else 1.0
+    mask = float(1.0 if raw_mask is None else raw_mask)
     return planes, policy, float(example["value"]), mask
 
 
@@ -368,7 +372,18 @@ def build_from_spool(
             record = read_game_record(path)
         except RecordError:
             continue
-        examples.extend(record["examples"])
+        for ex in record["examples"]:
+            raw_mask = ex.get("policy_mask")
+            if raw_mask is None:
+                raw_mask = 0.0 if ex.get("policy_masked") else 1.0
+            examples.append(
+                {
+                    "board_tensor": ex["board_tensor"],
+                    "policy": ex["policy"],
+                    "value": ex["value"],
+                    "policy_mask": float(raw_mask),
+                }
+            )
         if len(examples) >= count * 4:
             break
     out = pathlib.Path(out_path) if out_path else inbox.parent / EVAL_SET_FILENAME
