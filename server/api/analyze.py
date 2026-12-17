@@ -179,7 +179,12 @@ async def _run_admitted_analysis(
 
 # One UCI round-trip at a time on the shared warm analysis engine.
 _SF_LOCK = threading.Lock()
+# Short metadata lock for the engine/spawn slots so shutdown/force-drop can
+# observe and take over an in-progress spawn even while _SF_LOCK is held
+# across popen_uci/configure.
+_SF_STATE_LOCK = threading.Lock()
 _sf_engine: chess.engine.SimpleEngine | None = None
+_sf_spawning: chess.engine.SimpleEngine | None = None
 
 CacheKey = tuple[str, tuple[str, ...], int, int, int, str]
 
@@ -668,29 +673,65 @@ async def _fool_entry(
 
 def _analysis_engine_locked() -> chess.engine.SimpleEngine:
     """Return the warm analysis engine, spawning it on first use (lock held)."""
-    global _sf_engine
+    global _sf_engine, _sf_spawning
     if _closing.is_set():
         raise _StockfishUnavailableError("analysis engine is shutting down")
-    if _sf_engine is not None:
-        return _sf_engine
+    with _SF_STATE_LOCK:
+        if _sf_engine is not None:
+            return _sf_engine
     path = stockfish.resolve_binary()
     if path is None:
         raise _StockfishUnavailableError(NO_BINARY_ERROR)
     proc = chess.engine.SimpleEngine.popen_uci(path, timeout=stockfish.PROCESS_TIMEOUT_S)
+    with _SF_STATE_LOCK:
+        if _closing.is_set():
+            registered = False
+        else:
+            _sf_spawning = proc
+            registered = True
+    if not registered:
+        _close_hard(proc)
+        raise _StockfishUnavailableError("analysis engine is shutting down")
     try:
         proc.configure(ANALYSIS_ENGINE_OPTIONS)
-    except Exception:
-        _close_hard(proc)
+        with _SF_STATE_LOCK:
+            if _closing.is_set():
+                close_here = _sf_spawning is proc
+                if close_here:
+                    _sf_spawning = None
+                published = False
+            elif _sf_spawning is proc:
+                _sf_engine = proc
+                _sf_spawning = None
+                published = True
+                close_here = False
+            else:
+                # shutdown/force-drop already took ownership of the spawn.
+                published = False
+                close_here = False
+        if not published:
+            if close_here:
+                _close_hard(proc)
+            raise _StockfishUnavailableError("analysis engine is shutting down")
+        log.info("analysis stockfish started")
+        return proc
+    except _StockfishUnavailableError:
         raise
-    _sf_engine = proc
-    log.info("analysis stockfish started")
-    return proc
+    except BaseException:
+        with _SF_STATE_LOCK:
+            close_here = _sf_spawning is proc
+            if close_here:
+                _sf_spawning = None
+        if close_here:
+            _close_hard(proc)
+        raise
 
 
 def _drop_engine_locked() -> None:
     """Close + hard-kill the warm engine after a crash (lock held)."""
     global _sf_engine
-    proc, _sf_engine = _sf_engine, None
+    with _SF_STATE_LOCK:
+        proc, _sf_engine = _sf_engine, None
     if proc is None:
         return
     log.warning("dropping crashed analysis stockfish")
@@ -896,29 +937,47 @@ def _pop_engine(timeout: float = SHUTDOWN_LOCK_TIMEOUT_S) -> chess.engine.Simple
         log.warning("analysis stockfish busy; leaving engine for process teardown")
         return None
     try:
-        proc, _sf_engine = _sf_engine, None
+        with _SF_STATE_LOCK:
+            proc, _sf_engine = _sf_engine, None
         return proc
     finally:
         _SF_LOCK.release()
 
 
 def _force_drop_engine() -> bool:
-    """Best-effort force-drop when the warm engine lock cannot be acquired."""
-    global _sf_engine
-    proc: chess.engine.SimpleEngine | None = None
+    """Best-effort force-drop when the warm engine lock cannot be acquired.
+
+    Also takes an in-progress spawn (popen/configure) so shutdown cannot miss
+    a process that has not been published to ``_sf_engine`` yet; the spawner
+    re-checks ``_closing`` before publishing and closes its own process if it
+    still owns it (or shutdown closes the owned spawn here).
+    """
+    global _sf_engine, _sf_spawning
+    procs: list[chess.engine.SimpleEngine] = []
     if _SF_LOCK.acquire(blocking=False):
         try:
-            proc, _sf_engine = _sf_engine, None
+            with _SF_STATE_LOCK:
+                for proc in (_sf_engine, _sf_spawning):
+                    if proc is not None:
+                        procs.append(proc)
+                _sf_engine = None
+                _sf_spawning = None
         finally:
             _SF_LOCK.release()
     else:
-        # A worker is wedged holding the command lock; kill the process so it
-        # unblocks, then clear the registry slot.
-        proc, _sf_engine = _sf_engine, None
-    if proc is None:
+        # A worker is wedged holding the command lock; kill the process(es) so
+        # it unblocks, then clear the registry/spawn slots.
+        with _SF_STATE_LOCK:
+            for proc in (_sf_engine, _sf_spawning):
+                if proc is not None:
+                    procs.append(proc)
+            _sf_engine = None
+            _sf_spawning = None
+    if not procs:
         return False
     log.warning("force-dropping busy analysis stockfish")
-    _close_hard(proc)
+    for proc in procs:
+        _close_hard(proc)
     return True
 
 
@@ -972,16 +1031,19 @@ async def shutdown() -> bool:
 
 def reset_for_tests() -> None:
     """Test isolation: drop the warm engine + cached payloads (not for production)."""
-    global _sf_engine, _analyze_semaphore
+    global _sf_engine, _sf_spawning, _analyze_semaphore
     _closing.clear()
     with _SF_LOCK:
-        proc, _sf_engine = _sf_engine, None
-    if proc is not None:
-        try:
-            proc.close()
-            stockfish._kill_hard(proc)
-        except Exception:
-            log.warning("analysis stockfish cleanup failed", exc_info=True)
+        with _SF_STATE_LOCK:
+            proc, _sf_engine = _sf_engine, None
+            spawning, _sf_spawning = _sf_spawning, None
+    for item in (proc, spawning):
+        if item is not None:
+            try:
+                item.close()
+                stockfish._kill_hard(item)
+            except Exception:
+                log.warning("analysis stockfish cleanup failed", exc_info=True)
     _CACHE.clear()
     _analyze_semaphore = None
     _inflight.clear()

@@ -336,14 +336,22 @@ def test_throttle_bounds_logs_and_game_ends_under_queue_cap():
         for i in range(500)
     ]
     out = telemetry.throttle_frames(events, interval=0.05)
-    assert len(out) <= (
-        telemetry.MAX_LOG_FRAMES_PER_FLUSH
-        + telemetry.MAX_LIVE_FRAMES_PER_FLUSH
-        + telemetry.MAX_GAME_END_FRAMES_PER_FLUSH
-    )
+    # Logs stay bounded per flush; terminal game_end frames are exempt and
+    # must never be dropped even in a burst.
     assert sum(1 for t, _ in out if t == "log") == telemetry.MAX_LOG_FRAMES_PER_FLUSH
-    assert sum(1 for t, _ in out if t == "game_end") == telemetry.MAX_GAME_END_FRAMES_PER_FLUSH
+    assert sum(1 for t, _ in out if t == "game_end") == 500
     assert out[0][1]["message"] == f"l-{500 - telemetry.MAX_LOG_FRAMES_PER_FLUSH}"
+
+
+def test_flush_buffer_trim_preserves_terminal_frames():
+    """Intermediate-buffer trimming drops old non-terminal events, never ends."""
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("log", {"level": "info", "message": f"l-{i}"}) for i in range(10)
+    ] + [("game_end", {"game": 0, "result": "1-0", "plies": 10, "ts": 0.0})]
+    trimmed = telemetry._trim_journal_buffer(events, 5)
+    assert len(trimmed) == 5
+    assert any(t == "game_end" for t, _ in trimmed)
+    assert all(t == "game_end" or p["message"].startswith("l-") for t, p in trimmed)
 
 
 def test_read_delta_skips_oversized_line_without_stalling(tmp_path: Path):
@@ -374,6 +382,16 @@ def test_throttle_never_drops_game_ends():
     ]
     out = telemetry.throttle_frames(events, interval=0.05)  # budget = max(1, 0) = 1
     assert len(out) == 30
+
+
+def test_throttle_keeps_all_game_ends_over_old_cap():
+    """game_end bursts above MAX_GAME_END_FRAMES_PER_FLUSH are never trimmed."""
+    events = [
+        ("game_end", {"game": g, "result": "1-0", "plies": 10, "ts": float(g)})
+        for g in range(telemetry.MAX_GAME_END_FRAMES_PER_FLUSH + 25)
+    ]
+    out = telemetry.throttle_frames(events, interval=0.05)
+    assert sum(1 for t, _ in out if t == "game_end") == len(events)
 
 
 def test_live_frames_forwarded_with_schema(client: TestClient, tmp_path: Path):
@@ -626,6 +644,44 @@ def test_backlog_never_reads_whole_file(tmp_path: Path, monkeypatch: pytest.Monk
     assert len(backlog) == 50
     assert backlog[0]["message"] == "line-49950"
     assert backlog[-1]["message"] == "line-49999"
+
+
+def test_backlog_ignores_partial_trailing_line_and_oversized_line(tmp_path: Path):
+    """Trailing mid-write partial lines are ignored and oversized lines skipped."""
+    path = tmp_path / "train_log.jsonl"
+    big = "x" * (journal_mod.MAX_BACKLOG_LINE_BYTES + 10)
+    path.write_bytes(
+        json.dumps({"message": "ok-1"}).encode("utf-8")
+        + b"\n"
+        + json.dumps({"message": big}).encode("utf-8")
+        + b"\n"
+        + json.dumps({"message": "ok-2"}).encode("utf-8")
+        + b"\n"
+        + b'{"message": "partial'
+    )
+    backlog = journal_mod.backlog(path=path)
+    assert [f["message"] for f in backlog] == ["ok-1", "ok-2"]
+
+
+def test_journal_nonfinite_and_overflow_timestamps_do_not_crash(tmp_path: Path):
+    path = tmp_path / "train_log.jsonl"
+    huge = "9" * 400  # float(huge int) raises OverflowError
+    path.write_text(
+        "\n".join(
+            [
+                f'{{"kind": "live", "game": 1, "ply": 1, "ts": {huge}}}',
+                '{"kind": "live", "game": 1, "ply": 2, "ts": "inf"}',
+                '{"kind": "game_end", "game": 1, "result": "1-0", "ts": "nan"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    classified = journal_mod.classify_line(path.read_text(encoding="utf-8").splitlines()[0])
+    assert classified is not None and classified[0] == "live"
+    assert classified[1]["ts"] == 0.0
+    # None of the malformed timestamps may abort the tail read.
+    assert journal_mod.latest_event_ts(path=path) is None
 
 
 def test_subscribe_backlog_on_huge_journal(client: TestClient, tmp_path: Path):

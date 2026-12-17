@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,11 @@ DELTA_MAX_LINES = 4096
 # Bound how far one tick scans past an overlong unterminated line before
 # advancing with a placeholder (keeps the cursor moving, never stalls).
 MAX_OVERSIZED_LINE_BYTES = 8 * 1024 * 1024
+# Backlog reads obey the same bounded-cardinality policy as read_delta: the
+# backward newline scan and the read span are capped, and individual lines
+# over the delta chunk budget are skipped.
+BACKLOG_MAX_BYTES = MAX_OVERSIZED_LINE_BYTES
+MAX_BACKLOG_LINE_BYTES = DELTA_MAX_BYTES
 
 LIVE_FRAME = "live"
 GAME_END_FRAME = "game_end"
@@ -107,9 +113,12 @@ def _as_int(value: Any, default: int = 0) -> int:
 
 def _as_float(value: Any, default: float = 0.0) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(result):
+        return default
+    return result
 
 
 def _as_str(value: Any, default: str = "") -> str:
@@ -217,23 +226,34 @@ def classify_line(raw: str | bytes) -> tuple[str, dict[str, Any]] | None:
     return ("log", payload) if payload is not None else None
 
 
-def _tail_start(path: Path, limit: int, size: int) -> int:
+def _tail_start(
+    path: Path, limit: int, size: int, *, max_scan: int | None = BACKLOG_MAX_BYTES
+) -> int:
     """Byte offset just after the ``limit``-th newline counting from EOF.
 
     That offset starts a tail window holding the last ``limit`` lines when the
     file does not end with a newline, and the last ``limit - 1`` lines when it
     does (the trailing newline consumes one count). :func:`backlog` therefore
     requests ``limit + 1`` and trims with ``splitlines()[-limit:]`` — exact in
-    both cases. Returns 0 when the file has fewer than ``limit`` newlines. The
-    scan walks backward in ``TAIL_CHUNK`` blocks, so the read cost is the
-    window's byte span — never the whole file.
+    both cases. Returns 0 when the file has fewer than ``limit`` newlines
+    within the scan budget. The scan walks backward in ``TAIL_CHUNK`` blocks,
+    bounded by ``max_scan`` bytes, so a single huge/huge-unterminated line can
+    never force an unbounded read.
     """
     remaining = limit
     pos = size
+    scanned = 0
     with path.open("rb") as handle:
         while pos > 0 and remaining > 0:
+            if max_scan is not None and scanned >= max_scan:
+                return pos
             step = min(TAIL_CHUNK, pos)
+            if max_scan is not None:
+                step = min(step, max_scan - scanned)
+            if step <= 0:
+                return pos
             pos -= step
+            scanned += step
             handle.seek(pos)
             block = handle.read(step)
             found = block.count(b"\n")
@@ -269,22 +289,43 @@ def backlog(
         st = target.stat()
         size = st.st_size
         current = size if end_offset is None else min(size, max(0, int(end_offset)))
-        if current == 0:
+        if current <= 0:
             return []
         start = _tail_start(target, limit + 1, current)
+        adjusted = False
         with target.open("rb") as handle:
+            if start > 0:
+                handle.seek(start - 1)
+                if handle.read(1) != b"\n":
+                    adjusted = True
             handle.seek(start)
-            chunk = handle.read(current - start)
-    except OSError:
+            read_end = min(current, start + BACKLOG_MAX_BYTES) if adjusted else current
+            chunk = handle.read(read_end - start)
+        base_offset = start
+        if adjusted:
+            idx = chunk.find(b"\n")
+            if idx < 0:
+                return []
+            chunk = chunk[idx + 1 :]
+            base_offset = start + idx + 1
+        # Ignore a trailing partial line (writer mid-write; no newline yet).
+        cut = chunk.rfind(b"\n")
+        if cut < 0:
+            return []
+        chunk = chunk[: cut + 1]
+    except (OSError, ValueError, OverflowError):
         return []
     file_key = _file_key(target, st)
-    offset = start
+    offset = base_offset
     raw_lines: list[tuple[int, bytes]] = []
     for raw in chunk.splitlines(keepends=True):
         raw_lines.append((offset, raw))
         offset += len(raw)
     frames: list[dict[str, str]] = []
     for line_offset, raw in raw_lines[-limit:]:
+        if len(raw) > MAX_BACKLOG_LINE_BYTES:
+            log.debug("backlog: skipping oversized journal line (%d bytes)", len(raw))
+            continue
         classified = classify_line(raw)
         if classified is not None and classified[0] == "log":
             payload = dict(classified[1])

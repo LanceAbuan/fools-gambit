@@ -61,8 +61,17 @@ DEFAULT_ELO = 800.0
 # FS-1 sims ladder, mirroring the Stockfish skill presets (wandering/curious/enlightened).
 NN_SIMS: dict[str, int] = {"wandering": 32, "curious": 96, "enlightened": 256}
 # One GPU evaluator; cap concurrent searches so anonymous NN games cannot
-# queue unbounded worker threads behind the model.
-_NN_SLOTS = threading.BoundedSemaphore(2)
+# queue unbounded worker threads behind the model. Live game moves wait for a
+# slot (bounded) while interactive /api/analyze probes fail fast; capacity
+# exhaustion is surfaced as a distinct retryable error, never as a silent Fool
+# substitution.
+NN_SEARCH_SLOTS = 2
+_NN_SLOTS = threading.BoundedSemaphore(NN_SEARCH_SLOTS)
+# Probe budget for a live NN game move waiting on a shared search slot. The
+# engine also caps concurrent NN sessions to NN_SEARCH_SLOTS, so capacity
+# exhaustion is rare; if it happens (e.g. analysis holds both slots) the move
+# returns a retryable 503 instead of substituting a Fool move.
+NN_MOVE_SLOT_TIMEOUT_S = 0.05
 # Bounded negative-cache lifetime: even without a stat change, a repaired
 # bundle is retried after this window.
 LOAD_FAILURE_TTL_S = 300.0
@@ -70,6 +79,10 @@ LOAD_FAILURE_TTL_S = 300.0
 # evaluator/GPU memory); evicted pinned models reload from disk on demand.
 MAX_CACHED_CHAMPIONS = 4
 MAX_CACHED_REFS = 32
+
+
+class SearchCapacityError(RuntimeError):
+    """All shared NN evaluator search slots are busy (retryable, not a model failure)."""
 
 
 def acquire_search_slot(timeout: float = 0.05) -> bool:
@@ -155,8 +168,19 @@ def _load_ref(ref: ModelRef) -> Champion:
         if ref.bundle_dir is None:
             raise ValueError(f"manifest model {ref.model_id} has no bundle directory")
         verify_bundle(ref.manifest, ref.bundle_dir)
-    payload = torch.load(ref.checkpoint_path, map_location="cpu", weights_only=False)
-    config_data = ref.model_config if ref.source == "manifest" and ref.model_config is not None else payload["config"]
+    # Checkpoints are plain dicts of tensors/primitives; weights_only=True
+    # refuses arbitrary pickle payloads from a swapped-in checkpoint. Manifest
+    # metadata still takes precedence for config/tag when present.
+    payload = torch.load(ref.checkpoint_path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        raise ValueError(f"checkpoint {ref.checkpoint_path} is not a dict payload")
+    config_data = (
+        ref.model_config
+        if ref.source == "manifest" and ref.model_config is not None
+        else payload.get("config")
+    )
+    if not isinstance(config_data, dict):
+        raise ValueError(f"checkpoint {ref.checkpoint_path} carries no model config")
     model_config = ModelConfig.from_dict(config_data)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = GambitNet(model_config).to(device)
@@ -177,12 +201,54 @@ def _load_ref(ref: ModelRef) -> Champion:
     )
 
 
+@dataclass(frozen=True)
+class _ServingSignature:
+    """Cheap stat-based snapshot of the current channel and served champion."""
+
+    channel_files: tuple[tuple[str, tuple[int, int] | None], ...]
+    legacy_pointers: tuple[tuple[str, tuple[int, int] | None], ...] | None
+    file_stats: tuple[tuple[str, tuple[int, int] | None], ...]
+    identity: tuple[object, ...]
+
+
+def _ref_identity(ref: ModelRef | None) -> tuple[object, ...] | None:
+    """Immutable identity fields of a resolved reference (non-stat part)."""
+    if ref is None:
+        return None
+    manifest = ref.manifest
+    return (
+        ref.source,
+        ref.model_id,
+        ref.tag,
+        ref.mtime,
+        ref.regime,
+        str(ref.bundle_dir) if ref.bundle_dir is not None else None,
+        manifest.created_at if manifest is not None else None,
+    )
+
+
 class ModelServer:
-    """Thread-safe model registry/loader with per-id champion caching."""
+    """Thread-safe model registry/loader with per-id champion caching.
+
+    Locking: ``_mutex`` guards only short in-memory metadata/cache mutations
+    (never filesystem resolution or torch loading); ``_load_lock`` serializes
+    the resolve/load pipelines so concurrent callers cannot race the same load.
+    ``shutdown`` bumps the generation counter without waiting for workers: an
+    in-flight load started before shutdown checks the generation before every
+    cache/current commit and discards its result instead of installing a
+    champion after shutdown.
+    """
 
     def __init__(self) -> None:
         self._mutex = threading.RLock()
+        self._load_lock = threading.RLock()
+        self._generation = 0
+        # Last served champion (loaded() compatibility for pinned lookups).
         self._champion: Champion | None = None
+        # Champion selected for the CURRENT channel only (cache token source).
+        # Pinned for_model() lookups must never replace this, or a pinned model
+        # could masquerade as the current channel after a promotion.
+        self._current_champion: Champion | None = None
         self._champions: OrderedDict[str, Champion] = OrderedDict()
         self._refs: OrderedDict[str, ModelRef] = OrderedDict()
         # Failed manifest model_id -> cached legacy fallback entry. Once a
@@ -195,13 +261,26 @@ class ModelServer:
         # are cached; transient errors retry immediately.
         self._failed_models: dict[str, _LoadFailure] = {}
         self._current_id: str | None = None
-        self._champion_signature: tuple[object, ...] | None = None
+        self._champion_signature: _ServingSignature | None = None
 
     # -- resolution ---------------------------------------------------------
+
+    def _snapshot_generation(self) -> int:
+        with self._mutex:
+            return self._generation
+
+    def _register_ref(self, ref: ModelRef, gen: int | None) -> None:
+        with self._mutex:
+            if gen is not None and gen != self._generation:
+                return
+            self._refs[ref.model_id] = ref
+            self._refs.move_to_end(ref.model_id)
+            self._prune_caches_locked()
 
     def resolve_model(self, *, verify: bool = False) -> ModelRef | None:
         """Manifest-first current model reference (legacy fallback)."""
 
+        gen = self._snapshot_generation()
         ref = registry_resolve_model(
             config.ARTIFACTS_DIR,
             config.RUNS_DIR,
@@ -210,17 +289,19 @@ class ModelServer:
             verify=verify,
         )
         if ref is not None:
-            self._refs[ref.model_id] = ref
-            self._prune_caches_locked()
+            self._register_ref(ref, gen)
         return ref
 
     def resolve_model_by_id(self, model_id: str, *, verify: bool = False) -> ModelRef | None:
         """Resolve a pinned model id, independent of the current channel."""
 
         if not verify:
-            cached = self._refs.get(model_id)
-            if cached is not None:
-                return cached
+            with self._mutex:
+                cached = self._refs.get(model_id)
+                if cached is not None:
+                    self._refs.move_to_end(model_id)
+                    return cached
+        gen = self._snapshot_generation()
         ref = registry_resolve_model_by_id(
             model_id,
             config.ARTIFACTS_DIR,
@@ -229,8 +310,7 @@ class ModelServer:
             verify=verify,
         )
         if ref is not None:
-            self._refs[ref.model_id] = ref
-            self._prune_caches_locked()
+            self._register_ref(ref, gen)
         return ref
 
     def resolve_model_ref(self, *, verify: bool = False) -> ModelRef | None:
@@ -265,8 +345,14 @@ class ModelServer:
 
         return self.resolve_model() is not None
 
+    def _legacy_models(self) -> list[ModelRef]:
+        try:
+            return resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+        except OSError:
+            return []
+
     def _legacy_top_id(self) -> str | None:
-        legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+        legacy = self._legacy_models()
         return legacy[0].model_id if legacy else None
 
     @staticmethod
@@ -340,27 +426,43 @@ class ModelServer:
             ref.manifest.created_at if ref.manifest is not None else None,
         )
 
-    def _remember_failure(self, ref: ModelRef, legacy_top_id: str | None) -> None:
+    def _remember_failure(
+        self,
+        ref: ModelRef,
+        legacy_top_id: str | None,
+        fingerprint: tuple[object, ...] | None = None,
+    ) -> None:
+        """Record a deterministic load failure. Caller holds ``_mutex``."""
+        fp = self._ref_fingerprint(ref) if fingerprint is None else fingerprint
         self._failed_models[ref.model_id] = _LoadFailure(
             legacy_top_id=legacy_top_id,
-            fingerprint=self._ref_fingerprint(ref),
+            fingerprint=fp,
             expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
         )
 
-    def _failed_cache_matches(self, ref: ModelRef) -> bool:
+    def _failed_cache_matches_locked(
+        self,
+        ref: ModelRef,
+        ref_fp: tuple[object, ...],
+        legacy_top_id: str | None,
+    ) -> bool:
+        """Caller holds ``_mutex`` and passes precomputed filesystem facts."""
         record = self._failed_models.get(ref.model_id)
         if record is None:
             return False
-        if not record.matches(self._legacy_top_id(), self._ref_fingerprint(ref)):
+        if not record.matches(legacy_top_id, ref_fp):
             self._failed_models.pop(ref.model_id, None)
             return False
         return True
 
-    def _fallback_entry_matches(self, ref: ModelRef) -> _FallbackEntry | None:
+    def _fallback_entry_matches_locked(
+        self, ref: ModelRef, ref_fp: tuple[object, ...]
+    ) -> _FallbackEntry | None:
+        """Caller holds ``_mutex``; ``ref_fp`` was computed outside the lock."""
         entry = self._fallback_ids.get(ref.model_id)
         if entry is None:
             return None
-        if not entry.matches(self._ref_fingerprint(ref)):
+        if not entry.matches(ref_fp):
             self._fallback_ids.pop(ref.model_id, None)
             return None
         return entry
@@ -372,53 +474,115 @@ class ModelServer:
             return f"fool={model_id}"
         return f"fool={getattr(champion, 'tag', '')}:{getattr(champion, 'mtime', 0.0)}"
 
-    def _channel_signature(self, champion: Champion) -> tuple[object, ...]:
-        """Cheap stat-only fingerprint used to notice channel/pointer changes.
+    @staticmethod
+    def _channel_candidate_paths() -> list[Path]:
+        """Every channel pointer file location the artifact channel may use."""
+        root = Path(config.ARTIFACTS_DIR)
+        channel = config.ARTIFACT_CHANNEL
+        names = (channel,) if channel.endswith(".json") else (channel, f"{channel}.json")
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for base in (root / "channels", root / "artifacts" / "channels"):
+            for name in names:
+                path = base / name
+                if path not in seen:
+                    seen.add(path)
+                    paths.append(path)
+        return paths
 
-        Avoids reading manifests/checkpoint payloads on cache-hit paths while
-        still invalidating the analysis cache when a promotion repoints the
-        channel or a legacy champion pointer changes.
+    def _legacy_pointer_tokens(self) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+        try:
+            pointers = sorted(Path(config.RUNS_DIR).glob(f"*/{CHAMPION_FILENAME}"))
+        except OSError:
+            pointers = []
+        return tuple((str(path), self._stat_token(path)) for path in pointers)
+
+    def _build_serving_signature(
+        self, champion: Champion, channel_ref: ModelRef | None
+    ) -> _ServingSignature:
+        """Stat-only identity of the current channel + the served champion.
+
+        Includes the artifact channel pointer files regardless of the champion
+        source (so a legacy fallback is invalidated when a fixed manifest is
+        published), legacy pointer files when the served/resolved model is
+        legacy, and the referenced manifest/checkpoint stats for both the
+        channel reference and the champion reference so a repaired or replaced
+        bundle invalidates cached analysis tokens.
         """
-        entries: list[object] = []
-        if champion.source == "manifest":
-            root = Path(config.ARTIFACTS_DIR)
-            names = (
-                (config.ARTIFACT_CHANNEL, f"{config.ARTIFACT_CHANNEL}.json")
-                if not config.ARTIFACT_CHANNEL.endswith(".json")
-                else (config.ARTIFACT_CHANNEL,)
-            )
-            for base in (root / "channels", root / "artifacts" / "channels"):
-                for name in names:
-                    path = base / name
-                    try:
-                        st = path.stat()
-                    except OSError:
-                        continue
-                    entries.append((str(path), st.st_mtime_ns, st.st_size))
-            ref = self._refs.get(champion.model_id)
-            if ref is not None:
-                entries.append(self._ref_fingerprint(ref))
-        else:
-            try:
-                pointers = sorted(
-                    Path(config.RUNS_DIR).glob(f"*/{CHAMPION_FILENAME}")
-                )
-            except OSError:
-                pointers = []
-            for path in pointers:
-                try:
-                    st = path.stat()
-                except OSError:
-                    continue
-                entries.append((str(path), st.st_mtime_ns, st.st_size))
-        return tuple(entries)
+        channel_files = tuple(
+            (str(path), self._stat_token(path)) for path in self._channel_candidate_paths()
+        )
+        legacy_pointers: tuple[tuple[str, tuple[int, int] | None], ...] | None = None
+        if champion.source != "manifest" or (
+            channel_ref is not None and channel_ref.source != "manifest"
+        ):
+            legacy_pointers = self._legacy_pointer_tokens()
+        watched_paths: list[Path] = []
+        if channel_ref is not None:
+            if channel_ref.bundle_dir is not None:
+                watched_paths.append(channel_ref.bundle_dir / "manifest.json")
+            watched_paths.append(channel_ref.checkpoint_path)
+        champion_ref = self._refs.get(champion.model_id)
+        if champion_ref is not None:
+            if champion_ref.bundle_dir is not None:
+                watched_paths.append(champion_ref.bundle_dir / "manifest.json")
+            if champion_ref.pointer_path is not None:
+                watched_paths.append(champion_ref.pointer_path)
+            watched_paths.append(champion_ref.checkpoint_path)
+        file_stats = tuple(
+            (str(path), self._stat_token(path)) for path in dict.fromkeys(watched_paths)
+        )
+        identity = (
+            champion.model_id,
+            champion.source,
+            champion.tag,
+            champion.mtime,
+            _ref_identity(channel_ref),
+            _ref_identity(champion_ref),
+        )
+        return _ServingSignature(channel_files, legacy_pointers, file_stats, identity)
 
-    def _remember_current_locked(self, champion: Champion) -> Champion:
+    def _signature_unchanged(self, signature: _ServingSignature) -> bool:
+        for path_str, token in signature.channel_files:
+            if self._stat_token(Path(path_str)) != token:
+                return False
+        if (
+            signature.legacy_pointers is not None
+            and self._legacy_pointer_tokens() != signature.legacy_pointers
+        ):
+            return False
+        for path_str, token in signature.file_stats:
+            if self._stat_token(Path(path_str)) != token:
+                return False
+        return True
+
+    def _remember_current_locked(
+        self, champion: Champion, channel_ref: ModelRef | None
+    ) -> Champion:
+        """Commit a current-channel champion. Caller holds ``_mutex``."""
         self._champion = champion
+        self._current_champion = champion
         self._current_id = champion.model_id
         if champion.model_id in self._champions:
             self._champions.move_to_end(champion.model_id)
-        self._champion_signature = self._channel_signature(champion)
+        self._champion_signature = self._build_serving_signature(champion, channel_ref)
+        self._prune_caches_locked()
+        return champion
+
+    def _remember_served_locked(self, champion: Champion) -> Champion:
+        """Track the last served champion without changing current-channel state."""
+        self._champion = champion
+        if champion.model_id in self._champions:
+            self._champions.move_to_end(champion.model_id)
+        self._prune_caches_locked()
+        return champion
+
+    def _refresh_current_locked(self, channel_ref: ModelRef) -> Champion:
+        """Refresh the stale-current signature after current() re-resolved it."""
+        champion = self._current_champion
+        assert champion is not None
+        self._champion = champion
+        self._champion_signature = self._build_serving_signature(champion, channel_ref)
         self._prune_caches_locked()
         return champion
 
@@ -462,23 +626,28 @@ class ModelServer:
         """Cheap identity token for the loaded current champion, when still fresh.
 
         Returns None when nothing is loaded (caller should resolve on the
-        admitted analysis path) or when the channel/pointer changed since the
-        champion was loaded (promotion must invalidate cached analyses).
+        admitted analysis path), when the metadata lock is contended (non-
+        blocking try-acquire: the caller falls back to resolution), or when the
+        channel/pointer or referenced checkpoint/manifest changed since the
+        current champion was loaded (promotion must invalidate cached
+        analyses).
         """
-        with self._mutex:
-            champion = self._champion
+        if not self._mutex.acquire(blocking=False):
+            return None
+        try:
+            champion = self._current_champion
             if champion is None:
                 return None
-            if (
-                self._champion_signature is None
-                or self._channel_signature(champion) != self._champion_signature
-            ):
+            signature = self._champion_signature
+            if signature is None or not self._signature_unchanged(signature):
                 return None
             return self._champion_token(champion)
+        finally:
+            self._mutex.release()
 
     @property
     def loaded(self) -> Champion | None:
-        """The in-memory current champion (None before first use / shutdown)."""
+        """The most recently served champion (None before first use / shutdown)."""
 
         return self._champion
 
@@ -493,101 +662,223 @@ class ModelServer:
 
         if model_id is not None:
             return self.for_model(model_id)
-        with self._mutex:
-            self._prune_caches_locked()
+        with self._load_lock:
+            with self._mutex:
+                self._prune_caches_locked()
+                gen = self._generation
             ref = self.resolve_model()
             if ref is None:
-                return self._champion  # pointer/channel removed: keep serving memory
-            self._refs[ref.model_id] = ref
-            self._refs.move_to_end(ref.model_id)
-            fallback_entry = self._fallback_entry_matches(ref)
-            if fallback_entry is not None:
-                fallback_id = fallback_entry.fallback_id
-                legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
-                if legacy and legacy[0].model_id != fallback_id:
-                    # A newer legacy champion was published while the manifest
-                    # stayed broken; refresh instead of serving the stale one.
-                    refreshed = self._legacy_fallback(ref)
-                    if refreshed is not None:
-                        return self._remember_current_locked(refreshed)
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    return self._current_champion  # channel removed: keep memory
+            legacy = self._legacy_models()
+            legacy_top_id = legacy[0].model_id if legacy else None
+            ref_fp = self._ref_fingerprint(ref)
+            refresh_fallback = False
+            with self._mutex:
+                if gen != self._generation:
+                    return None
+                self._refs[ref.model_id] = ref
+                self._refs.move_to_end(ref.model_id)
+                self._prune_caches_locked()
+                fallback_entry = self._fallback_entry_matches_locked(ref, ref_fp)
+                if fallback_entry is not None:
+                    fallback_id = fallback_entry.fallback_id
+                    if legacy and legacy[0].model_id != fallback_id:
+                        # A newer legacy champion was published while the
+                        # manifest stayed broken; refresh instead of serving
+                        # the stale one.
+                        refresh_fallback = True
+                    else:
+                        fallback = self._champions.get(fallback_id)
+                        if fallback is not None:
+                            self._champions.move_to_end(fallback_id)
+                            return self._remember_current_locked(fallback, ref)
+                        self._fallback_ids.pop(ref.model_id, None)
+                if not refresh_fallback:
+                    if self._failed_cache_matches_locked(ref, ref_fp, legacy_top_id):
+                        return (
+                            self._current_champion
+                            if self._current_champion is not None
+                            else self._champion
+                        )
+                    if self._current_champion is not None and self._current_id == ref.model_id:
+                        return self._refresh_current_locked(ref)
+                    cached = self._champions.get(ref.model_id)
+                    if cached is not None:
+                        self._champions.move_to_end(ref.model_id)
+                        return self._remember_current_locked(cached, ref)
+
+            if refresh_fallback:
+                refreshed = self._legacy_fallback(
+                    ref,
+                    gen=gen,
+                    legacy=legacy,
+                    legacy_top_id=legacy_top_id,
+                    ref_fp=ref_fp,
+                )
+                if refreshed is not None:
+                    with self._mutex:
+                        if gen != self._generation:
+                            return None
+                        return self._remember_current_locked(refreshed, ref)
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
                     self._fallback_ids.pop(ref.model_id, None)
-                    fallback_id = None
-                else:
-                    fallback = self._champions.get(fallback_id)
-                    if fallback is not None:
-                        return self._remember_current_locked(fallback)
-                    self._fallback_ids.pop(ref.model_id, None)
-            if self._failed_cache_matches(ref):
-                return self._champion
-            if self._champion is not None and self._current_id == ref.model_id:
-                return self._champion
-            cached = self._champions.get(ref.model_id)
-            if cached is not None:
-                self._champions.move_to_end(ref.model_id)
-                return self._remember_current_locked(cached)
-            champion = self._load_with_fallback(ref)
-            if champion is None:
-                return self._champion
-            return self._remember_current_locked(champion)
+                    if self._failed_cache_matches_locked(ref, ref_fp, legacy_top_id):
+                        return (
+                            self._current_champion
+                            if self._current_champion is not None
+                            else self._champion
+                        )
+                    if self._current_champion is not None and self._current_id == ref.model_id:
+                        return self._refresh_current_locked(ref)
+                    cached = self._champions.get(ref.model_id)
+                    if cached is not None:
+                        self._champions.move_to_end(ref.model_id)
+                        return self._remember_current_locked(cached, ref)
+
+            champion = self._load_with_fallback(
+                ref,
+                gen=gen,
+                legacy=legacy,
+                legacy_top_id=legacy_top_id,
+                ref_fp=ref_fp,
+            )
+            with self._mutex:
+                if gen != self._generation:
+                    return None
+                if champion is None:
+                    return (
+                        self._current_champion
+                        if self._current_champion is not None
+                        else self._champion
+                    )
+                return self._remember_current_locked(champion, ref)
 
     def for_model(self, model_id: str) -> Champion | None:
         """Load/cache one pinned model id; never follows the current channel."""
 
-        with self._mutex:
-            self._prune_caches_locked()
-            cached = self._champions.get(model_id)
-            if cached is not None:
-                # Compatibility: loaded() tracks the most recently used model;
-                # current() still re-resolves the channel on the next call.
-                self._champions.move_to_end(model_id)
-                return self._remember_current_locked(cached)
-            ref = self._refs.get(model_id)
-            if ref is not None:
-                self._refs.move_to_end(model_id)
-            fallback_entry = self._fallback_ids.get(model_id)
-            if fallback_entry is not None:
-                if ref is None:
-                    ref = self.resolve_model_by_id(model_id)
-                if ref is None or not fallback_entry.matches(self._ref_fingerprint(ref)):
-                    self._fallback_ids.pop(model_id, None)
-                else:
-                    fallback_id = fallback_entry.fallback_id
-                    legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
-                    if legacy and legacy[0].model_id != fallback_id:
-                        if ref.source == "manifest":
-                            refreshed = self._legacy_fallback(ref)
-                            if refreshed is not None:
-                                return self._remember_current_locked(refreshed)
-                        self._fallback_ids.pop(model_id, None)
-                    else:
-                        fallback = self._champions.get(fallback_id)
-                        if fallback is not None:
-                            return self._remember_current_locked(fallback)
-                        self._fallback_ids.pop(model_id, None)
+        with self._load_lock:
+            with self._mutex:
+                self._prune_caches_locked()
+                gen = self._generation
+                cached = self._champions.get(model_id)
+                if cached is not None:
+                    # Compatibility: loaded() tracks the most recently served
+                    # model; current-channel state/token is untouched.
+                    self._champions.move_to_end(model_id)
+                    return self._remember_served_locked(cached)
+                ref = self._refs.get(model_id)
+                if ref is not None:
+                    self._refs.move_to_end(model_id)
+                fallback_entry = self._fallback_ids.get(model_id)
             if ref is None:
                 ref = self.resolve_model_by_id(model_id)
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    fallback_entry = self._fallback_ids.get(model_id)
+            ref_fp = self._ref_fingerprint(ref) if ref is not None else None
+            legacy: list[ModelRef] | None = None
+            if fallback_entry is not None:
+                legacy = self._legacy_models()
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    fallback_entry = self._fallback_ids.get(model_id)
+                    if fallback_entry is not None and (
+                        ref is None or ref_fp is None or not fallback_entry.matches(ref_fp)
+                    ):
+                        self._fallback_ids.pop(model_id, None)
+                        fallback_entry = None
+                if fallback_entry is not None:
+                    fallback_id = fallback_entry.fallback_id
+                    if legacy and legacy[0].model_id != fallback_id:
+                        if ref is not None and ref.source == "manifest":
+                            refreshed = self._legacy_fallback(
+                                ref, gen=gen, legacy=legacy, ref_fp=ref_fp
+                            )
+                            if refreshed is not None:
+                                with self._mutex:
+                                    if gen != self._generation:
+                                        return None
+                                    return self._remember_served_locked(refreshed)
+                        with self._mutex:
+                            if gen != self._generation:
+                                return None
+                            self._fallback_ids.pop(model_id, None)
+                    else:
+                        with self._mutex:
+                            if gen != self._generation:
+                                return None
+                            fallback = self._champions.get(fallback_id)
+                            if fallback is not None:
+                                self._champions.move_to_end(fallback_id)
+                                return self._remember_served_locked(fallback)
+                            self._fallback_ids.pop(model_id, None)
             if ref is None:
-                return None
-            if self._failed_cache_matches(ref):
-                return None
+                ref = self.resolve_model_by_id(model_id)
+                if ref is not None:
+                    with self._mutex:
+                        if gen != self._generation:
+                            return None
+                        self._refs[ref.model_id] = ref
+                        self._refs.move_to_end(ref.model_id)
+                        self._prune_caches_locked()
+                if ref is None:
+                    return None
+                ref_fp = self._ref_fingerprint(ref)
+            if ref_fp is None:
+                ref_fp = self._ref_fingerprint(ref)
+            legacy_top_id: str | None = None
+            with self._mutex:
+                has_failure = ref.model_id in self._failed_models
+            if has_failure:
+                legacy_list = legacy if legacy is not None else self._legacy_models()
+                legacy_top_id = legacy_list[0].model_id if legacy_list else None
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    if self._failed_cache_matches_locked(ref, ref_fp, legacy_top_id):
+                        return None
             try:
-                champion = self._load_ref(ref)
+                champion = _load_ref(ref)
             except Exception as exc:
                 log.exception("failed to load pinned model %s", model_id)
                 if ref.source != "manifest":
                     if self._permanent_load_error(exc):
-                        self._remember_failure(ref, self._legacy_top_id())
+                        if legacy_top_id is None:
+                            legacy_list = self._legacy_models()
+                            legacy_top_id = legacy_list[0].model_id if legacy_list else None
+                        with self._mutex:
+                            if gen == self._generation:
+                                self._remember_failure(ref, legacy_top_id, ref_fp)
                     return None
-                champion = self._legacy_fallback(ref, cause=exc)
+                champion = self._legacy_fallback(
+                    ref,
+                    cause=exc,
+                    gen=gen,
+                    legacy=legacy,
+                    legacy_top_id=legacy_top_id,
+                    ref_fp=ref_fp,
+                )
                 if champion is None:
                     return None
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    return self._remember_served_locked(champion)
             else:
-                self._failed_models.pop(model_id, None)
-                self._fallback_ids.pop(model_id, None)
-                self._cache_champion_locked(model_id, champion)
-                self._remember_current_locked(champion)
-                return champion
-            return self._remember_current_locked(champion)
+                with self._mutex:
+                    if gen != self._generation:
+                        return None
+                    self._failed_models.pop(model_id, None)
+                    self._fallback_ids.pop(model_id, None)
+                    self._cache_champion_locked(model_id, champion)
+                    return self._remember_served_locked(champion)
 
     def champion_for_session(self, session: Session) -> Champion:
         """The model this session must use, honoring its pin when present."""
@@ -607,74 +898,127 @@ class ModelServer:
         return champion
 
     def _legacy_fallback(
-        self, ref: ModelRef, *, cause: BaseException | None = None
+        self,
+        ref: ModelRef,
+        *,
+        cause: BaseException | None = None,
+        gen: int | None = None,
+        legacy: list[ModelRef] | None = None,
+        legacy_top_id: str | None = None,
+        ref_fp: tuple[object, ...] | None = None,
     ) -> Champion | None:
         """Cached legacy fallback for a broken manifest ref."""
-        legacy = resolve_legacy_models(config.RUNS_DIR, repo_root=config.ROOT)
+        if gen is not None:
+            with self._mutex:
+                if gen != self._generation:
+                    return None
+        if legacy is None:
+            legacy = self._legacy_models()
+        if ref_fp is None:
+            ref_fp = self._ref_fingerprint(ref)
+        if legacy_top_id is None:
+            legacy_top_id = legacy[0].model_id if legacy else None
         if not legacy:
             if cause is not None and self._permanent_load_error(cause):
-                self._remember_failure(ref, None)
-            self._fallback_ids.pop(ref.model_id, None)
+                with self._mutex:
+                    if gen is None or gen == self._generation:
+                        self._remember_failure(ref, None, ref_fp)
+            with self._mutex:
+                if gen is None or gen == self._generation:
+                    self._fallback_ids.pop(ref.model_id, None)
             return None
         fallback = legacy[0]
-        self._refs[fallback.model_id] = fallback
-        champion = self._champions.get(fallback.model_id)
-        if champion is not None:
-            self._champions.move_to_end(fallback.model_id)
+        with self._mutex:
+            self._refs[fallback.model_id] = fallback
+            self._refs.move_to_end(fallback.model_id)
+            champion = self._champions.get(fallback.model_id)
+            if champion is not None:
+                self._champions.move_to_end(fallback.model_id)
         if champion is None:
             try:
-                champion = self._load_ref(fallback)
+                champion = _load_ref(fallback)
             except Exception as fallback_error:
                 log.exception("legacy fallback model %s also failed", fallback.model_id)
                 cause_permanent = (
                     self._permanent_load_error(cause) if cause is not None else True
                 )
-                if cause_permanent and self._permanent_load_error(fallback_error):
-                    self._remember_failure(ref, fallback.model_id)
-                self._fallback_ids.pop(ref.model_id, None)
+                with self._mutex:
+                    if gen is None or gen == self._generation:
+                        if cause_permanent and self._permanent_load_error(fallback_error):
+                            self._remember_failure(ref, fallback.model_id, ref_fp)
+                        self._fallback_ids.pop(ref.model_id, None)
                 return None
-        self._failed_models.pop(ref.model_id, None)
-        if cause is None or self._permanent_load_error(cause):
-            self._fallback_ids[ref.model_id] = _FallbackEntry(
-                fallback_id=fallback.model_id,
-                fingerprint=self._ref_fingerprint(ref),
-                expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
-            )
-        else:
-            # Transient manifest failures (I/O contention, OOM) must be
-            # retried on the next lookup instead of pinning the fallback.
-            self._fallback_ids.pop(ref.model_id, None)
-        return champion
+            with self._mutex:
+                if gen is not None and gen != self._generation:
+                    return None
+                self._cache_champion_locked(fallback.model_id, champion)
+        with self._mutex:
+            if gen is not None and gen != self._generation:
+                return None
+            self._failed_models.pop(ref.model_id, None)
+            if cause is None or self._permanent_load_error(cause):
+                self._fallback_ids[ref.model_id] = _FallbackEntry(
+                    fallback_id=fallback.model_id,
+                    fingerprint=ref_fp,
+                    expires_at=time.monotonic() + LOAD_FAILURE_TTL_S,
+                )
+            else:
+                # Transient manifest failures (I/O contention, OOM) must be
+                # retried on the next lookup instead of pinning the fallback.
+                self._fallback_ids.pop(ref.model_id, None)
+            return champion
 
-    def _load_with_fallback(self, ref: ModelRef) -> Champion | None:
+    def _load_with_fallback(
+        self,
+        ref: ModelRef,
+        *,
+        gen: int | None = None,
+        legacy: list[ModelRef] | None = None,
+        legacy_top_id: str | None = None,
+        ref_fp: tuple[object, ...] | None = None,
+    ) -> Champion | None:
         """Load ``ref``; on manifest failure fall back to the legacy pointer."""
 
         try:
-            champion = self._load_ref(ref)
+            champion = _load_ref(ref)
         except Exception as exc:
             log.exception("failed to load %s model %s", ref.source, ref.model_id)
             if ref.source == "manifest":
-                return self._legacy_fallback(ref, cause=exc)
+                return self._legacy_fallback(
+                    ref,
+                    cause=exc,
+                    gen=gen,
+                    legacy=legacy,
+                    legacy_top_id=legacy_top_id,
+                    ref_fp=ref_fp,
+                )
             if self._permanent_load_error(exc):
-                self._remember_failure(ref, self._legacy_top_id())
+                if legacy_top_id is None:
+                    legacy_list = legacy if legacy is not None else self._legacy_models()
+                    legacy_top_id = legacy_list[0].model_id if legacy_list else None
+                with self._mutex:
+                    if gen is None or gen == self._generation:
+                        self._remember_failure(ref, legacy_top_id, ref_fp)
             return None
-        self._failed_models.pop(ref.model_id, None)
-        self._fallback_ids.pop(ref.model_id, None)
-        self._cache_champion_locked(ref.model_id, champion)
-        return champion
-
-    def _load_ref(self, ref: ModelRef) -> Champion:
-        champion = _load_ref(ref)
-        self._cache_champion_locked(ref.model_id, champion)
+        with self._mutex:
+            if gen is not None and gen != self._generation:
+                return None
+            self._failed_models.pop(ref.model_id, None)
+            self._fallback_ids.pop(ref.model_id, None)
+            self._cache_champion_locked(ref.model_id, champion)
         return champion
 
     # -- inference ----------------------------------------------------------
 
-    def best_move(self, session: Session) -> chess.Move | None:
+    def best_move(
+        self, session: Session, *, slot_timeout: float = NN_MOVE_SLOT_TIMEOUT_S
+    ) -> chess.Move | None:
         """Blocking NN reply for the session's side to move. Runs on a worker thread.
 
-        Raises ``RuntimeError`` when no champion can be loaded — the engine
-        caller degrades that move to the Fool (mirrors the Stockfish crash path).
+        Raises :class:`SearchCapacityError` when no shared NN search slot is
+        available (retryable, never a silent Fool substitution) and
+        ``RuntimeError`` when no champion can be loaded (the engine caller
+        degrades that model failure to the Fool).
         """
 
         board = session.board
@@ -683,8 +1027,8 @@ class ModelServer:
         champion = self.champion_for_session(session)
         from training.selfplay import MCTSSearch, SearchConfig
 
-        if not acquire_search_slot(timeout=0.05):
-            raise RuntimeError("nn search capacity reached; try again shortly")
+        if not acquire_search_slot(timeout=slot_timeout):
+            raise SearchCapacityError("nn search capacity reached; try again shortly")
         try:
             sims = NN_SIMS.get(session.strength, NN_SIMS[DEFAULT_STRENGTH])
             search = MCTSSearch(
@@ -696,19 +1040,24 @@ class ModelServer:
             release_search_slot()
 
     def shutdown(self) -> None:
-        """Drop loaded models and free device memory (app shutdown / tests)."""
+        """Drop loaded models and free device memory (app shutdown / tests).
+
+        Bumps the generation so any in-flight load that finishes later fails
+        its commit check instead of reinstalling a champion after shutdown.
+        """
 
         with self._mutex:
+            self._generation += 1
             champions = list(self._champions.values())
-            if self._champion is not None and all(
-                self._champion is not item for item in champions
-            ):
-                champions.append(self._champion)
+            for extra in (self._champion, self._current_champion):
+                if extra is not None and all(extra is not item for item in champions):
+                    champions.append(extra)
             self._champions.clear()
             self._refs.clear()
             self._fallback_ids.clear()
             self._failed_models.clear()
             self._champion = None
+            self._current_champion = None
             self._current_id = None
             self._champion_signature = None
         for champion in champions:
