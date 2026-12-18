@@ -471,6 +471,38 @@ NIGHT_V2_PROFILE = replace(
 )
 
 
+# NIGHT_V3_PROFILE: applied optimization pass for the next fresh run.
+# NIGHT_V2_PROFILE stays byte-identical so the currently running
+# night-v2-2026-12-09d can still resume its saved state (resume identity).
+# Changes vs night-v2:
+# * EMA checkpoint/export weights enabled once the net has warmed up, so gates
+#   and exports use the smoothed shadow instead of raw live weights.
+# * Less gate overhead: markers every 720 min (12 h) and iteration gate every
+#   20; the old 180-min marker cadence spent ~40 min per gate (about a fifth
+#   of wall-clock) while noisy 32-game gates still fired every few hours.
+# * 64 optimizer steps/iteration instead of 96: 96*512 samples over a 40k
+#   buffer was >1.2 passes/iteration, while 64 steps is ~0.8 passes and
+#   reduces replay overfit pressure (buffer stays 40k — the 100k memory
+#   experiment previously crashed the 4 GB pagefile box).
+# * Restores full 600 self-play sims (do not override to 100 in a launcher)
+#   and keeps the rust_workers backend / v2 104-plane WDL net / fastpath.
+NIGHT_V3_PROFILE = replace(
+    NIGHT_V2_PROFILE,
+    name="night-v3",
+    selfplay_backend="rust_workers",
+    sims=600,
+    train_steps=64,
+    ema_decay=0.999,
+    ema_min_iteration=20,
+    gate_every_iterations=20,
+    ladder=replace(
+        NIGHT_V2_PROFILE.ladder,
+        markers_minutes=(720.0,),
+        repeat_every_minutes=720.0,
+    ),
+)
+
+
 @dataclass
 class RunSummary:
     """What one `run_training` invocation produced."""
