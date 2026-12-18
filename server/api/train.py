@@ -13,12 +13,13 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from .. import arena, config, journal, trainer
+from .. import arena, config, journal, stockfish_elo, trainer
 from ..model_registry import (
     resolve_legacy_models,
     resolve_manifest_model,
@@ -142,6 +143,24 @@ def metrics_snapshot() -> dict[str, Any]:
     snapshot.setdefault("gate_in_progress", _gate_hint(
         time.time(), last_arena, last_journal, alive=alive,
     ))
+    # Additive Stockfish-anchored Elo feed; the module never raises, but keep
+    # metrics up even if an unexpected failure slips through.
+    try:
+        snapshot["stockfish_elo"] = stockfish_elo.summary()
+    except Exception:
+        log.warning("stockfish elo summary failed; metrics served without it", exc_info=True)
+        snapshot["stockfish_elo"] = {
+            "available": False,
+            "status": "error",
+            "elo": None,
+            "ci95": None,
+            "bound": None,
+            "games": 0,
+            "score_rate": None,
+            "checkpoint": None,
+            "updated_at": None,
+            "note": "stockfish elo summary failed",
+        }
     return snapshot
 
 
@@ -155,6 +174,48 @@ def _checkpoint_sort_ts(entry: dict[str, Any]) -> float:
     return 0.0
 
 
+_CHECKPOINTS_CACHE_TTL_S = 1800.0
+_CHECKPOINTS_CACHE_LOCK = threading.Lock()
+_CHECKPOINTS_CACHE: dict[str, Any] = {"key": None, "at": 0.0, "entries": None}
+
+
+def _checkpoint_cache_key() -> tuple[object, ...]:
+    """Cheap invalidation key: config paths + directory/pointer mtimes."""
+    parts: list[object] = [
+        str(config.ARTIFACTS_DIR),
+        str(config.RUNS_DIR),
+        str(config.ONNX_MODELS_DIR),
+        config.ARTIFACT_CHANNEL,
+    ]
+    for path in (
+        config.ARTIFACTS_DIR,
+        config.ARTIFACTS_DIR / "artifacts",
+        config.ARTIFACTS_DIR / "models",
+        config.ARTIFACTS_DIR / "channels",
+        config.ARTIFACTS_DIR / "channels" / config.ARTIFACT_CHANNEL,
+        config.RUNS_DIR,
+    ):
+        try:
+            parts.append(path.stat().st_mtime_ns)
+        except OSError:
+            parts.append(None)
+    try:
+        pointers = sorted(config.RUNS_DIR.glob("*/champion.json"))
+    except OSError:
+        pointers = []
+    for pointer in pointers:
+        try:
+            parts.append((str(pointer), pointer.stat().st_mtime_ns))
+        except OSError:
+            parts.append((str(pointer), None))
+    if config.ONNX_MODELS_DIR is not None:
+        try:
+            parts.append((config.ONNX_MODELS_DIR / "latest.json").stat().st_mtime_ns)
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
 def _checkpoints() -> list[dict[str, Any]]:
     """Registry-backed checkpoint listing (plan §9 step 3).
 
@@ -162,8 +223,21 @@ def _checkpoints() -> list[dict[str, Any]]:
     publication) content-addressed bundles — the legacy ``data/checkpoints``
     directory is structurally empty. This lists every servable model known to
     the registry: published manifest bundles plus legacy champion pointers,
-    newest first, with the channel heads flagged.
+    newest first, with the channel heads flagged. Repeated generations of the
+    same checkpoint tag are collapsed to the newest entry, and a short TTL
+    cache avoids rescanning thousands of bundles on every page visit.
     """
+    global _CHECKPOINTS_CACHE
+    key = _checkpoint_cache_key()
+    now = time.monotonic()
+    with _CHECKPOINTS_CACHE_LOCK:
+        cached = _CHECKPOINTS_CACHE
+        if (
+            cached.get("key") == key
+            and cached.get("entries") is not None
+            and now - float(cached.get("at", 0.0)) < _CHECKPOINTS_CACHE_TTL_S
+        ):
+            return list(cached["entries"])
 
     entries: dict[str, dict[str, Any]] = {}
 
@@ -231,7 +305,22 @@ def _checkpoints() -> list[dict[str, Any]]:
             },
         )
 
-    return sorted(entries.values(), key=_checkpoint_sort_ts, reverse=True)
+    ordered = sorted(entries.values(), key=_checkpoint_sort_ts, reverse=True)
+    # The artifact store keeps every published bundle, so hundreds of
+    # generations can share one checkpoint tag. Keep the newest row per tag.
+    collapsed: list[dict[str, Any]] = []
+    seen_tags: set[str] = set()
+    for entry in ordered:
+        tag = str(entry.get("tag") or entry.get("name") or entry.get("model_id") or "")
+        normalized = tag.strip().lower().removesuffix(".pt")
+        if normalized and normalized in seen_tags:
+            continue
+        if normalized:
+            seen_tags.add(normalized)
+        collapsed.append(entry)
+    with _CHECKPOINTS_CACHE_LOCK:
+        _CHECKPOINTS_CACHE = {"key": key, "at": now, "entries": collapsed}
+    return list(collapsed)
 
 
 @router.get("/metrics")

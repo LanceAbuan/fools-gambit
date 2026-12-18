@@ -67,8 +67,12 @@ SF_OPTIONS: dict[str, int] = {"Threads": 1, "Hash": 16}
 OPENING_PLIES = 6  # half-moves of seeded random play before the engines take over
 
 
-def load_champion(checkpoint: Path):
-    """Load the champion .pt the same way server/model_server does."""
+def load_champion(checkpoint: Path, device_preference: str = "auto"):
+    """Load the champion .pt the same way server/model_server does.
+
+    ``device_preference``: ``auto`` (CUDA when available, else CPU), ``cuda``
+    (explicit GPU), or ``cpu`` (keeps the GPU free for a live training run).
+    """
     import torch
 
     from training.model import GambitNet, ModelConfig
@@ -76,7 +80,14 @@ def load_champion(checkpoint: Path):
 
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model_config = ModelConfig.from_dict(payload["config"])
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_preference == "cpu":
+        device = torch.device("cpu")
+    elif device_preference == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("--device cuda requested but CUDA is unavailable")
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = GambitNet(model_config).to(device)
     model.load_state_dict(payload["model_state"])
     model.eval()
@@ -225,6 +236,8 @@ def main() -> int:
     parser.add_argument("--out", default="data/sf_bench.jsonl")
     parser.add_argument("--openings", default="random", choices=["random", "book"],
                         help="random: seeded random 6-ply positions; book: curated real openings (FB-3)")
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                        help="NN eval device; use cpu to keep the training GPU free")
     args = parser.parse_args()
 
     if str(ROOT) not in sys.path:
@@ -241,7 +254,7 @@ def run_bench(args) -> int:
     import chess.engine
 
     ckpt = Path(args.checkpoint) if args.checkpoint else champion_checkpoint()
-    evaluator, device, tag, model_config = load_champion(ckpt)
+    evaluator, device, tag, model_config = load_champion(ckpt, args.device)
     print(f"[bench] champion {tag} loaded on {device} ({ckpt.name})", flush=True)
 
     if not SF_BINARY.is_file():
