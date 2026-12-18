@@ -93,6 +93,35 @@ test('live game: move, undo, flip, and export PGN', async ({ page }) => {
   expect((await download).suggestedFilename()).toBe('fools-gambit-g1.pgn');
 });
 
+test('board keeps all eight ranks uniform when ranks are empty', async ({ page }) => {
+  await mockHealth(page);
+  await mockSocket(page);
+  await mockNewGame(page);
+  await startGame(page);
+
+  const boxes = await page.locator('.board-square').evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, top: rect.top };
+    }),
+  );
+  expect(boxes).toHaveLength(64);
+  const heights = boxes.map((box) => box.height);
+  const widths = boxes.map((box) => box.width);
+  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(1);
+  expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);
+
+  // The starting position has empty ranks 3-6: every one of the eight rows
+  // must still occupy the same square height instead of collapsing.
+  const rowTops = [...new Set(boxes.map((box) => Math.round(box.top)))];
+  expect(rowTops).toHaveLength(8);
+  for (const top of rowTops) {
+    const rowHeights = boxes.filter((box) => Math.round(box.top) === top).map((box) => box.height);
+    expect(rowHeights).toHaveLength(8);
+    expect(Math.max(...rowHeights) - Math.min(...rowHeights)).toBeLessThan(1);
+  }
+});
+
 test('black ownership uses the server orientation and opening reply', async ({ page }) => {
   await mockHealth(page);
   await mockSocket(page);
