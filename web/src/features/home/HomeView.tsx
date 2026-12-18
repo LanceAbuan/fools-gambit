@@ -23,7 +23,7 @@ export default function HomeView() {
           transition={{ duration: 0.3, ease: EASE }}
         >
           <p className="label home-hero__index">00 · Local intelligence</p>
-          <p className="label muted">Public training ledger / Swiss edition</p>
+          <p className="label muted">Public training ledger / Open telemetry</p>
         </motion.div>
         <motion.h1
           id="home-title"
@@ -86,7 +86,7 @@ export default function HomeView() {
 
       <section className="home-brief" aria-labelledby="home-brief-title">
         <div className="home-brief__heading">
-          <p className="label home-section__eyebrow">03 · Premise</p>
+          <p className="label home-section__eyebrow">02 · Premise</p>
           <h2 id="home-brief-title">A learner, not a lookup table.</h2>
         </div>
         <div className="home-brief__body">

@@ -1,18 +1,19 @@
-/* Swiss design tokens. Two first-class themes share one semantic contract. */
+/* Fool's Gambit design tokens — warm editorial light + midnight study dark. */
 :root {
-  --font-sans: 'Inter', 'Helvetica Neue', Arial, sans-serif;
+  --font-sans: 'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --font-display: 'Fraunces', 'Iowan Old Style', Georgia, 'Times New Roman', serif;
   --font-mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
 
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
   --text-md: 1rem;
-  --text-lg: 1.25rem;
-  --text-xl: 1.75rem;
-  --text-2xl: 2.5rem;
-  --text-3xl: clamp(2.5rem, 6vw, 4.75rem);
-  --leading-tight: 1.05;
-  --leading-body: 1.55;
-  --tracking-label: 0.12em;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 2rem;
+  --text-3xl: clamp(2.35rem, 5.2vw, 4.25rem);
+  --leading-tight: 1.08;
+  --leading-body: 1.6;
+  --tracking-label: 0.09em;
 
   --space-1: 0.25rem;
   --space-2: 0.5rem;
@@ -24,19 +25,22 @@
   --space-8: 4rem;
   --space-9: 6rem;
 
-  --radius-none: 0;
-  --radius-sm: 2px;
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 24px;
+  --radius-full: 999px;
   --border-hairline: 1px;
+  --border-width: 1px;
 
   --grid-columns: 12;
   --grid-gap: var(--space-4);
-  --content-max: 90rem;
+  --content-max: 82rem;
 
   --duration-instant: 80ms;
-  --duration-fast: 140ms;
-  --duration-base: 220ms;
-  --duration-slow: 360ms;
-  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 160ms;
+  --duration-base: 240ms;
+  --duration-slow: 420ms;
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
   --z-header: 20;
@@ -47,34 +51,74 @@
 :root,
 :root[data-theme='light'] {
   color-scheme: light;
-  --color-bg: #f7f7f4;
-  --color-surface: #ffffff;
-  --color-ink: #111111;
-  --color-muted: #5c5c56;
-  --color-accent: #1d4ed8;
+  --color-bg: #f6f3ec;
+  --color-surface: #fffdf8;
+  --color-surface-2: #faf7f0;
+  --color-surface-3: #f1ece1;
+  --color-ink: #1b1c22;
+  --color-ink-soft: #353844;
+  --color-muted: #6d6a63;
+  --color-accent: #4b46c9;
+  --color-accent-strong: #3934a8;
   --color-accent-ink: #ffffff;
-  --color-border: #dcdcd6;
-  --color-live: #1d4ed8;
-  --color-positive: #166534;
-  --color-warning: #92400e;
-  --color-danger: #b91c1c;
-  --color-focus: #1d4ed8;
-  --shadow-overlay: 0 18px 50px rgb(17 17 17 / 0.14);
+  --color-accent-soft: rgb(75 70 201 / 0.1);
+  --color-accent-softer: rgb(75 70 201 / 0.055);
+  --color-gold: #b97a1f;
+  --color-gold-soft: rgb(185 122 31 / 0.12);
+  --color-border: #e6dfd2;
+  --color-border-strong: #d2c8b8;
+  --color-live: #0d8a61;
+  --color-live-soft: rgb(13 138 97 / 0.12);
+  --color-positive: #0d8a61;
+  --color-warning: #a65a0b;
+  --color-warning-soft: rgb(166 90 11 / 0.12);
+  --color-danger: #c13c37;
+  --color-danger-soft: rgb(193 60 55 / 0.11);
+  --color-focus: #4b46c9;
+  --color-glow-a: rgb(99 102 241 / 0.14);
+  --color-glow-b: rgb(210 139 61 / 0.1);
+  --color-glow-c: rgb(13 138 97 / 0.07);
+  --board-light: #f2ecdd;
+  --board-dark: #7a9887;
+  --shadow-card: 0 1px 2px rgb(34 30 22 / 0.04), 0 10px 28px -18px rgb(34 30 22 / 0.22);
+  --shadow-lift: 0 2px 6px rgb(34 30 22 / 0.05), 0 22px 44px -24px rgb(34 30 22 / 0.28);
+  --shadow-overlay: 0 24px 70px rgb(24 21 16 / 0.24);
+  --header-bg: rgb(246 243 236 / 0.82);
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --color-bg: #0b0d0f;
-  --color-surface: #12151a;
-  --color-ink: #f3f4f6;
-  --color-muted: #8b939e;
-  --color-accent: #6ea8fe;
-  --color-accent-ink: #0b0d0f;
-  --color-border: #262a31;
-  --color-live: #c7f36b;
-  --color-positive: #c7f36b;
-  --color-warning: #fbbf24;
-  --color-danger: #f87171;
-  --color-focus: #6ea8fe;
-  --shadow-overlay: 0 18px 50px rgb(0 0 0 / 0.45);
+  --color-bg: #0c0f15;
+  --color-surface: #151a23;
+  --color-surface-2: #1a202b;
+  --color-surface-3: #222a38;
+  --color-ink: #f4f1e9;
+  --color-ink-soft: #d8d4c9;
+  --color-muted: #9aa2b4;
+  --color-accent: #9690ff;
+  --color-accent-strong: #b2adff;
+  --color-accent-ink: #0d0f16;
+  --color-accent-soft: rgb(150 144 255 / 0.16);
+  --color-accent-softer: rgb(150 144 255 / 0.075);
+  --color-gold: #efbf63;
+  --color-gold-soft: rgb(239 191 99 / 0.14);
+  --color-border: #293141;
+  --color-border-strong: #3b465b;
+  --color-live: #5fe3a6;
+  --color-live-soft: rgb(95 227 166 / 0.12);
+  --color-positive: #5fe3a6;
+  --color-warning: #f2b654;
+  --color-warning-soft: rgb(242 182 84 / 0.12);
+  --color-danger: #ff7d7d;
+  --color-danger-soft: rgb(255 125 125 / 0.12);
+  --color-focus: #9690ff;
+  --color-glow-a: rgb(124 119 255 / 0.18);
+  --color-glow-b: rgb(239 191 99 / 0.09);
+  --color-glow-c: rgb(95 227 166 / 0.07);
+  --board-light: #d9d2c2;
+  --board-dark: #4f6f5f;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.35), 0 14px 34px -22px rgb(0 0 0 / 0.8);
+  --shadow-lift: 0 2px 8px rgb(0 0 0 / 0.4), 0 26px 54px -28px rgb(0 0 0 / 0.9);
+  --shadow-overlay: 0 28px 80px rgb(0 0 0 / 0.6);
+  --header-bg: rgb(12 15 21 / 0.78);
 }

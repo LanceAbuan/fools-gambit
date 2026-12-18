@@ -1,5 +1,4 @@
 import { Archive, ArrowRight, Cpu, Network, Play } from 'lucide-react';
-import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 
 const STEPS = [
@@ -38,7 +37,7 @@ export function HomePipeline() {
     <section className="home-section" aria-labelledby="home-pipeline-title">
       <header className="home-section__header">
         <div>
-          <p className="label home-section__eyebrow">02 · System pipeline</p>
+          <p className="label home-section__eyebrow">03 · System pipeline</p>
           <h2 id="home-pipeline-title">From a move to a memory.</h2>
         </div>
         <p className="home-pipeline__flow label muted" aria-hidden="true">
@@ -49,18 +48,7 @@ export function HomePipeline() {
         {STEPS.map((step, index) => {
           const Icon = step.icon;
           return (
-            <motion.li
-              className="home-pipeline__step"
-              key={step.title}
-              initial={{ opacity: 0, y: 12 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true, amount: 0.2 }}
-              transition={{
-                duration: 0.35,
-                delay: index * 0.06,
-                ease: [0.2, 0, 0, 1],
-              }}
-            >
+            <li className="home-pipeline__step" key={step.title}>
               <div className="home-pipeline__step-top">
                 <span className="home-pipeline__number label">
                   {String(index + 1).padStart(2, '0')}
@@ -71,7 +59,7 @@ export function HomePipeline() {
               <h3>{step.title}</h3>
               <p className="home-pipeline__description muted">{step.description}</p>
               <ArrowRight className="home-pipeline__arrow" size={18} aria-hidden="true" />
-            </motion.li>
+            </li>
           );
         })}
       </ol>

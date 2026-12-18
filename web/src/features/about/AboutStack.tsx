@@ -3,7 +3,7 @@ const STACK = [
     name: 'React',
     role: 'Interface',
     detail:
-      'TypeScript, Vite, React Router, and Zustand drive the client. The visual layer is a token-based Swiss system with no component-framework theme.',
+      'TypeScript, Vite, React Router, and Zustand drive the client. The visual layer is a token-based editorial design system built for clarity on board and dashboard alike.',
   },
   {
     name: 'FastAPI',

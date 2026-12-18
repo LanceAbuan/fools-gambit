@@ -2,64 +2,89 @@
 @import './about-details.css';
 
 .about {
-  gap: var(--space-8);
+  gap: clamp(2rem, 4vw, 3rem);
 }
 
 .about-hero {
+  position: relative;
   display: grid;
   gap: var(--space-5);
-  padding-block: var(--space-4) var(--space-7);
-  border-bottom: var(--border-hairline) solid var(--color-border);
+  overflow: hidden;
+  padding: clamp(1.25rem, 4vw, 3rem);
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(38rem 26rem at 92% 0%, var(--color-glow-a), transparent 64%),
+    radial-gradient(30rem 22rem at 0% 100%, var(--color-glow-b), transparent 62%),
+    var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .about-hero__eyebrow,
 .about-section__eyebrow {
+  display: inline-flex;
+  width: fit-content;
+  padding: 0.35rem 0.7rem;
+  border-radius: var(--radius-full);
+  background: var(--color-accent-soft);
   color: var(--color-accent);
 }
 
 .about-hero__grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: var(--grid-gap);
-  align-items: stretch;
+  gap: clamp(1.25rem, 3vw, 2.5rem);
+  align-items: center;
 }
 
 .about-hero__zero {
   display: grid;
   grid-column: span 12;
-  align-items: center;
-  min-height: 8rem;
+  place-items: center;
+  min-height: 9rem;
+  border: var(--border-hairline) solid color-mix(in srgb, var(--color-accent) 28%, var(--color-border));
+  border-radius: var(--radius-md);
+  background:
+    radial-gradient(circle at 30% 25%, color-mix(in srgb, var(--color-gold) 25%, transparent), transparent 55%),
+    linear-gradient(145deg, var(--color-accent-soft), var(--color-surface-2));
   color: var(--color-accent);
-  font-size: clamp(8rem, 24vw, 16rem);
-  font-weight: 600;
-  letter-spacing: -0.09em;
-  line-height: 0.75;
+  font-family: var(--font-display);
+  font-size: clamp(7rem, 20vw, 13rem);
+  font-weight: 700;
+  letter-spacing: -0.08em;
+  line-height: 0.8;
+  text-shadow: 0 16px 34px color-mix(in srgb, var(--color-accent) 22%, transparent);
 }
 
 .about-hero__heading {
   display: grid;
   grid-column: span 12;
-  align-content: end;
+  align-content: center;
   gap: var(--space-4);
 }
 
 .about-hero__heading h1 {
   max-width: 11ch;
-  font-size: clamp(2.75rem, 7vw, 5.5rem);
-  letter-spacing: -0.05em;
+  font-size: clamp(2.6rem, 6vw, 4.5rem);
+  letter-spacing: -0.045em;
 }
 
 .about-hero__lede {
   max-width: 52ch;
+  color: var(--color-ink-soft);
   font-size: var(--text-lg);
+  line-height: 1.55;
 }
 
 .about-story {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: var(--space-5);
-  padding-block: var(--space-6);
-  border-bottom: var(--border-hairline) solid var(--color-border);
+  gap: clamp(1rem, 3vw, 2rem);
+  padding: clamp(1.25rem, 3.5vw, 2.5rem);
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .about-story__heading,
@@ -68,8 +93,9 @@
 }
 
 .about-story__heading h2 {
+  margin-top: var(--space-3);
   max-width: 13ch;
-  font-size: clamp(2rem, 4.4vw, 3.5rem);
+  font-size: clamp(2rem, 4vw, 2.9rem);
 }
 
 .about-story__body {
@@ -80,41 +106,43 @@
 }
 
 .about-story__lead {
-  font-size: var(--text-lg);
-  line-height: 1.5;
+  font-family: var(--font-display);
+  font-size: clamp(1.25rem, 2.2vw, 1.5rem);
+  line-height: 1.4;
+}
+
+.about-story__body p.muted {
+  line-height: 1.7;
 }
 
 .about-section {
   display: grid;
   gap: var(--space-5);
+  padding: clamp(1.25rem, 3.5vw, 2.5rem);
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .about-section__header {
   display: grid;
-  gap: var(--space-2);
-  padding-bottom: var(--space-3);
-  border-bottom: var(--border-hairline) solid var(--color-border);
+  gap: var(--space-3);
 }
 
 .about-section__header h2 {
   max-width: 24ch;
-  font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+  font-size: clamp(1.75rem, 3.4vw, 2.4rem);
 }
 
 @media (min-width: 768px) {
-  .about-hero {
-    padding-block: var(--space-6) var(--space-8);
-  }
-
   .about-hero__zero {
     grid-column: span 4;
-    min-height: 15rem;
-    border-right: var(--border-hairline) solid var(--color-border);
+    min-height: 17rem;
   }
 
   .about-hero__heading {
     grid-column: span 8;
-    padding-left: var(--space-4);
   }
 
   .about-story__heading {

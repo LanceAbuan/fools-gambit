@@ -34,7 +34,7 @@ export function ArenaPanel({ rows, status, error, onRetry }: Props) {
     <section className="feature-section" aria-labelledby="training-arena-title">
       <div className="feature-section__header">
         <div>
-          <p className="label page__eyebrow">04 · Arena</p>
+          <p className="label page__eyebrow">05 · Arena</p>
           <h2 className="feature-section__title" id="training-arena-title">Gate ledger</h2>
         </div>
         <span className="label feature-section__meta">{rows.length} rows</span>

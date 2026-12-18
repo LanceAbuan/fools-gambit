@@ -19,7 +19,12 @@ body {
   min-width: 320px;
   min-height: 100vh;
   margin: 0;
-  background: var(--color-bg);
+  background:
+    radial-gradient(70rem 46rem at 88% -8%, var(--color-glow-a), transparent 62%),
+    radial-gradient(56rem 40rem at -12% 22%, var(--color-glow-b), transparent 58%),
+    radial-gradient(48rem 36rem at 60% 110%, var(--color-glow-c), transparent 60%),
+    var(--color-bg);
+  background-attachment: fixed;
   color: var(--color-ink);
 }
 
@@ -66,6 +71,13 @@ h4 {
   line-height: var(--leading-tight);
 }
 
+h1,
+h2 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
 h1 {
   font-size: var(--text-3xl);
 }
@@ -100,8 +112,10 @@ a {
   left: var(--space-2);
   z-index: var(--z-toast);
   padding: var(--space-2) var(--space-3);
-  border: var(--border-hairline) solid var(--color-border);
+  border: var(--border-hairline) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
   background: var(--color-surface);
+  box-shadow: var(--shadow-card);
   color: var(--color-ink);
   transform: translateY(-200%);
 }
@@ -128,8 +142,10 @@ a {
 
 .label {
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
+  font-size: 0.7rem;
+  font-weight: 500;
   letter-spacing: var(--tracking-label);
+  line-height: 1.4;
   text-transform: uppercase;
 }
 

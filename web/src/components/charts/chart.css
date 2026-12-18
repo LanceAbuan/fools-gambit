@@ -15,6 +15,7 @@
 .ui-chart__grid-line {
   stroke: var(--color-border);
   stroke-width: 1;
+  stroke-dasharray: 3 5;
   vector-effect: non-scaling-stroke;
 }
 
@@ -22,27 +23,32 @@
   fill: var(--color-muted);
   font-family: var(--font-mono);
   font-size: 10px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
+}
+
+.ui-chart__area {
+  opacity: 0.9;
 }
 
 .ui-chart__series {
   fill: none;
   stroke: var(--color-accent);
-  stroke-width: 2;
-  stroke-linecap: square;
-  stroke-linejoin: miter;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
 }
 
 .ui-chart__point {
   fill: var(--color-surface);
   stroke: var(--color-accent);
-  stroke-width: 2;
+  stroke-width: 2.5;
   vector-effect: non-scaling-stroke;
 }
 
 .ui-chart__point--highlight {
   fill: var(--color-accent);
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--color-accent) 55%, transparent));
 }
 
 .ui-chart__bar {
@@ -50,7 +56,7 @@
 }
 
 .ui-chart__bar-track {
-  fill: color-mix(in srgb, var(--color-muted) 10%, transparent);
+  fill: color-mix(in srgb, var(--color-muted) 11%, transparent);
 }
 
 .ui-chart__empty {
@@ -58,12 +64,10 @@
   place-items: center;
   min-height: 10rem;
   padding: var(--space-5);
-  border: var(--border-hairline) dashed var(--color-border);
-  border-radius: var(--radius-sm);
+  border: var(--border-hairline) dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-2);
   color: var(--color-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-label);
+  font-size: var(--text-sm);
   text-align: center;
-  text-transform: uppercase;
 }

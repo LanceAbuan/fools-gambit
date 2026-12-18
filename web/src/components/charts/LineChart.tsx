@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { ChartEmpty } from './ChartEmpty';
 import './chart.css';
 
@@ -29,6 +30,7 @@ export function LineChart({
   valueFormatter = defaultFormat,
   emptyMessage = 'No numeric observations available',
 }: LineChartProps) {
+  const gradientId = useId().replace(/:/g, '');
   const valid = points.filter((point) => Number.isFinite(point.value));
   if (valid.length === 0) return <ChartEmpty message={emptyMessage} />;
 
@@ -47,6 +49,8 @@ export function LineChart({
   const path = valid
     .map((point, index) => `${index === 0 ? 'M' : 'L'} ${x(index).toFixed(2)} ${y(point.value).toFixed(2)}`)
     .join(' ');
+  const baseline = MARGIN.top + plotHeight;
+  const areaPath = `${path} L ${x(valid.length - 1).toFixed(2)} ${baseline.toFixed(2)} L ${x(0).toFixed(2)} ${baseline.toFixed(2)} Z`;
   const ticks = [max, min + range / 2, min];
   const labelIndexes = [...new Set([0, Math.floor((valid.length - 1) / 2), valid.length - 1])];
 
@@ -60,6 +64,12 @@ export function LineChart({
         preserveAspectRatio="xMidYMid meet"
       >
         <title>{title}</title>
+        <defs>
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--color-accent)" stopOpacity="0.26" />
+            <stop offset="100%" stopColor="var(--color-accent)" stopOpacity="0" />
+          </linearGradient>
+        </defs>
         {ticks.map((tick, index) => (
           <g key={`${tick}-${index}`}>
             <line
@@ -79,6 +89,7 @@ export function LineChart({
             </text>
           </g>
         ))}
+        <path className="ui-chart__area" fill={`url(#${gradientId})`} d={areaPath} />
         <path className="ui-chart__series" d={path} />
         {valid.map((point, index) => (
           <circle

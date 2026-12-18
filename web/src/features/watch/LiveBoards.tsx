@@ -1,9 +1,12 @@
+import { useState } from 'react';
 import { Button, EmptyState, StatusPill } from '../../components/ui';
 import type { MetricsSnapshot } from '../../lib/api';
 import type { LiveSlot } from '../../lib/live';
 import type { SocketState } from '../../lib/ws';
 import { CompactBoard } from './CompactBoard';
 import { MAX_LIVE_BOARDS } from './useWatchFeed';
+
+const INITIAL_BOARDS = 12;
 
 function LiveBoardCard({ slot }: { slot: LiveSlot }) {
   return (
@@ -45,6 +48,9 @@ export function LiveBoards({
   const trainerAlive = metrics?.trainer_alive;
   const gate = metrics?.gate_in_progress === true;
   const offline = connection !== 'open';
+  const [showAll, setShowAll] = useState(false);
+  const collapsible = active.length > INITIAL_BOARDS;
+  const visible = collapsible && !showAll ? active.slice(0, INITIAL_BOARDS) : active;
 
   return (
     <section className="feature-section" aria-labelledby="watch-live-title">
@@ -81,13 +87,20 @@ export function LiveBoards({
       ) : (
         <>
           <div className="watch-board-grid">
-            {active.map((slot) => <LiveBoardCard key={slot.key} slot={slot} />)}
+            {visible.map((slot) => <LiveBoardCard key={slot.key} slot={slot} />)}
           </div>
-          {activeTotal > MAX_LIVE_BOARDS || staleHidden > 0 ? (
-            <p className="feature-note mono">
-              Rendering {active.length} of {activeTotal} active boards.
-              {staleHidden > 0 ? ` ${staleHidden} stale board${staleHidden === 1 ? '' : 's'} hidden.` : ''}
-            </p>
+          {collapsible || activeTotal > MAX_LIVE_BOARDS || staleHidden > 0 ? (
+            <div className="watch-boards-toggle">
+              <p className="feature-note mono">
+                Rendering {visible.length} of {activeTotal} active boards.
+                {staleHidden > 0 ? ` ${staleHidden} stale board${staleHidden === 1 ? '' : 's'} hidden.` : ''}
+              </p>
+              {collapsible ? (
+                <Button size="sm" variant="secondary" onClick={() => setShowAll((value) => !value)}>
+                  {showAll ? 'Show fewer boards' : `Show all ${active.length} boards`}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </>
       )}

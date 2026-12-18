@@ -797,3 +797,26 @@ pipeline, `backup_run.ps1` reporting ok with zero files when E: is absent,
 `ALERT_FLEET` written and read by nobody, legacy torch ONNX exporter
 deprecation, mixed Elo number grouping, etc.) each have a file:line, a symptom
 and a suggested fix in the corresponding report.
+
+## UI overhaul + Stockfish Elo feed - 2026-12-17
+
+- [x] Replaced the stark Swiss theme with a warm editorial design system: rounded cards,
+      Fraunces display headings, cohesive light/dark palettes, responsive board/floor layout,
+      polished controls/status pills/charts, and reliable pipeline cards (no viewport-gated opacity).
+- [x] Play board: unified square grid + container-query piece sizing, pattern-backed empty state,
+      clearer move table and banner layout.
+- [x] Watch: board cards fit 4-up desktop / 2-up tablet / 1-up mobile; initial 12 live boards with
+      "Show all" toggle so a 32-game burst does not create an endless phone page.
+- [x] Training: dashboard card layout, deduped checkpoint list (registry repeats manifest
+      generations), richer Elo chart area, added Stockfish external-rating panel.
+- [x] Home: added Stockfish Elo metric card and Stockfish health check; hero/pipeline/brief redesign.
+- [x] Backend: `GET /api/stockfish/elo` + additive `stockfish_elo` summary in `/api/metrics`
+      (`server/stockfish_elo.py`; missing/malformed data returns explicit statuses, never raises).
+- [x] `scripts/bench_sf.py --device {auto,cpu,cuda}` so calibration/bench can stay CPU-only while
+      the trainer holds the GPU.
+- [x] Quick CPU-only Stockfish bench vs champion recorded (24 sims, 8 games, 4 rungs): estimate
+      1393 Elo (95% CI 927-1858) against calibration anchored at Stockfish max = 3400; artifacts in
+      data/sf_bench.jsonl + data/sf_calibration.json. Run the full 128-sim CUDA benchmark when the
+      trainer stops for a tighter confidence interval.
+- [x] `/api/checkpoints` duplicate manifest generations collapsed by tag + mtime-keyed 30-minute
+      cache (656 KB / 1.8 s -> 3.7 KB / ~4 ms).

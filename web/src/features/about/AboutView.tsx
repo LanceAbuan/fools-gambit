@@ -15,7 +15,7 @@ export default function AboutView() {
           animate={{ opacity: 1 }}
           transition={{ duration: 0.3, ease: EASE }}
         >
-          05 · About / The zero card
+          06 · About / The zero card
         </motion.p>
         <div className="about-hero__grid">
           <motion.span

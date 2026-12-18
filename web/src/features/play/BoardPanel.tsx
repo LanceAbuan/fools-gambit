@@ -1,3 +1,4 @@
+import { Crown } from 'lucide-react';
 import type { ComponentProps } from 'react';
 import { Board } from '../../components/board';
 import { Button, EmptyState, Skeleton } from '../../components/ui';
@@ -55,7 +56,7 @@ export function BoardPanel({
     return (
       <div className="board-frame board-frame--empty">
         <EmptyState
-          icon={<span aria-hidden="true">♞</span>}
+          icon={<Crown size={22} strokeWidth={1.7} aria-hidden="true" />}
           title={offline ? 'The backend is offline' : 'No game in progress'}
           description={
             offline

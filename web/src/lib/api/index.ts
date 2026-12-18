@@ -23,6 +23,10 @@ export {
   opponentSchema,
   replayMoveSchema,
   rotateTokenResponseSchema,
+  stockfishEloBoundSchema,
+  stockfishEloRungSchema,
+  stockfishEloSchema,
+  stockfishEloSummarySchema,
   strengthSchema,
   type ArchiveEntry,
   type ArchiveResponse,
@@ -39,6 +43,9 @@ export {
   type NewGameResponse,
   type Opponent,
   type ReplayMove,
+  type StockfishElo,
+  type StockfishEloRung,
+  type StockfishEloSummary,
   type Strength,
 } from './schemas';
 export { createHttpClient, type HttpClient, type HttpClientOptions, type RequestOptions } from './http';
