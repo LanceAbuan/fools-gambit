@@ -1,4 +1,4 @@
-import { Menu, X } from 'lucide-react';
+import { Crown, Menu, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
@@ -94,7 +94,7 @@ export function AppShell() {
             onClick={() => closeMenu(true)}
           >
             <span className="app-brand__mark" aria-hidden="true">
-              ♞
+              <Crown size={19} strokeWidth={2} />
             </span>
             <span className="app-brand__name">The Fool&apos;s Gambit</span>
           </NavLink>
@@ -154,7 +154,7 @@ export function AppShell() {
       </main>
       <footer className="app-footer container">
         <span className="label">The Fool&apos;s Gambit</span>
-        <span className="label muted">Swiss edition · React</span>
+        <span className="label muted">Local chess intelligence · React + FastAPI</span>
       </footer>
     </div>
   );

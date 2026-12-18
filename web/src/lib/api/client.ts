@@ -13,6 +13,7 @@ import {
   metricsSchema,
   newGameResponseSchema,
   rotateTokenResponseSchema,
+  stockfishEloSchema,
   type ArchiveEntry,
   type CheckpointsResponse,
   type GameReplay,
@@ -22,6 +23,7 @@ import {
   type MoveRequest,
   type NewGameRequest,
   type NewGameResponse,
+  type StockfishElo,
 } from './schemas';
 
 export type GameKind = 'play' | 'selfplay' | 'arena' | 'champion';
@@ -65,6 +67,7 @@ export interface ApiClient {
   getGamePgn(gameId: string, token?: string | null, options?: RequestOptions): Promise<string>;
   getGameReplay(gameId: string, options?: RequestOptions): Promise<GameReplay>;
   getMetrics(options?: RequestOptions): Promise<MetricsSnapshot>;
+  getStockfishElo(options?: RequestOptions): Promise<StockfishElo>;
   getCheckpoints(options?: RequestOptions): Promise<CheckpointsResponse>;
   rotatePlayToken(
     gameId: string,
@@ -144,6 +147,8 @@ export function createApiClient(options: HttpClientOptions = {}): ApiClient {
       ),
     getMetrics: (requestOptions) =>
       http.request('/metrics', metricsSchema, requestOptions),
+    getStockfishElo: (requestOptions) =>
+      http.request('/stockfish/elo', stockfishEloSchema, requestOptions),
     getCheckpoints: (requestOptions) =>
       http.request('/checkpoints', checkpointsSchema, requestOptions),
     rotatePlayToken: (gameId, auth = {}, requestOptions) => {

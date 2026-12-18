@@ -97,6 +97,61 @@ export const gameReplaySchema = z
   })
   .passthrough();
 
+export const stockfishEloBoundSchema = z
+  .object({
+    kind: z.enum(['upper', 'lower']),
+    elo: z.number(),
+  })
+  .passthrough();
+
+export const stockfishEloSummarySchema = z
+  .object({
+    available: z.boolean(),
+    status: z.enum(['estimated', 'unmeasured', 'binary_missing', 'error']),
+    elo: z.number().nullable().optional(),
+    ci95: z.tuple([z.number(), z.number()]).nullable().optional(),
+    bound: stockfishEloBoundSchema.nullable().optional(),
+    games: z.number().optional(),
+    score_rate: z.number().nullable().optional(),
+    checkpoint: z.string().nullable().optional(),
+    updated_at: z.number().nullable().optional(),
+    note: z.string().optional(),
+  })
+  .passthrough();
+
+export const stockfishEloRungSchema = z
+  .object({
+    preset: z.string(),
+    games: z.number(),
+    wins: z.number(),
+    draws: z.number(),
+    losses: z.number(),
+    score_rate: z.number(),
+    opponent_elo: z.number(),
+    skill: z.number().nullable().optional(),
+    nodes: z.number().nullable().optional(),
+  })
+  .passthrough();
+
+export const stockfishEloSchema = stockfishEloSummarySchema
+  .extend({
+    elo_se: z.number().nullable().optional(),
+    tag: z.string().nullable().optional(),
+    sims: z.number().nullable().optional(),
+    calibration: z
+      .object({
+        anchor_rung: z.string(),
+        anchor_elo: z.number(),
+        updated_at: z.number().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    rungs: z.array(stockfishEloRungSchema).optional(),
+    source: z.string().optional(),
+  })
+  .passthrough();
+
 export const metricsSchema = z
   .object({
     elo: z.number().nullable().optional(),
@@ -119,6 +174,7 @@ export const metricsSchema = z
     last_arena_ts: z.number().nullish(),
     last_journal_ts: z.number().nullish(),
     run_id: z.string().optional(),
+    stockfish_elo: stockfishEloSummarySchema.nullish(),
   })
   .passthrough();
 
@@ -159,5 +215,8 @@ export type ArchiveResponse = z.infer<typeof archiveResponseSchema>;
 export type ReplayMove = z.infer<typeof replayMoveSchema>;
 export type GameReplay = z.infer<typeof gameReplaySchema>;
 export type MetricsSnapshot = z.infer<typeof metricsSchema>;
+export type StockfishEloSummary = z.infer<typeof stockfishEloSummarySchema>;
+export type StockfishElo = z.infer<typeof stockfishEloSchema>;
+export type StockfishEloRung = z.infer<typeof stockfishEloRungSchema>;
 export type CheckpointEntry = z.infer<typeof checkpointEntrySchema>;
 export type CheckpointsResponse = z.infer<typeof checkpointsSchema>;

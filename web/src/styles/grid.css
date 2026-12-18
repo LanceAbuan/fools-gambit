@@ -1,6 +1,6 @@
-/* Strict 12-column Swiss grid. Breakpoints: 480 / 768 / 1024 / 1280. */
+/* 12-column layout grid. Breakpoints: 480 / 768 / 1024 / 1280. */
 .container {
-  width: min(calc(100% - 2 * var(--space-4)), var(--content-max));
+  width: min(calc(100% - 2 * clamp(1rem, 3vw, 2.5rem)), var(--content-max));
   margin-inline: auto;
 }
 

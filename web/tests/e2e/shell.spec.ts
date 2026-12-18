@@ -26,6 +26,15 @@ async function mockTelemetry(page: Page) {
   );
 }
 
+test.beforeEach(async ({ page }) => {
+  // The Vite dev server proxies /ws to a live backend when one is running
+  // locally. Keep shell tests hermetic by stubbing the socket so live
+  // metrics frames cannot overwrite REST mocks or offline states.
+  await page.routeWebSocket(/\/ws$/, (socket) => {
+    socket.onMessage(() => undefined);
+  });
+});
+
 test('shell renders the hero, primary navigation, and backend telemetry', async ({
   page,
 }) => {

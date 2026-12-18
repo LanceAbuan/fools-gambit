@@ -4,23 +4,26 @@
 }
 
 .board {
-  --board-light: #e8e4d9;
-  --board-dark: #66788a;
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));
   grid-template-rows: repeat(8, minmax(0, 1fr));
+  container-type: inline-size;
   width: 100%;
   aspect-ratio: 1;
   overflow: hidden;
-  border: var(--border-hairline) solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
+  border: 1px solid color-mix(in srgb, var(--color-border-strong) 72%, transparent);
+  border-radius: 14px;
+  background: var(--board-light);
+  box-shadow:
+    0 18px 40px -26px rgb(15 18 25 / 0.45),
+    inset 0 0 0 1px rgb(255 255 255 / 0.18);
   touch-action: manipulation;
 }
 
 :root[data-theme='dark'] .board {
-  --board-light: #b7c0c8;
-  --board-dark: #3d4956;
+  box-shadow:
+    0 22px 50px -28px rgb(0 0 0 / 0.85),
+    inset 0 0 0 1px rgb(255 255 255 / 0.08);
 }
 
 .board-square {
@@ -52,16 +55,21 @@
 .board-square[data-check='true']::before {
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: 0;
   content: '';
 }
 
 .board-square[data-last-move='true']::before {
-  background: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  background: color-mix(in srgb, var(--color-gold) 40%, transparent);
 }
 
 .board-square[data-check='true']::before {
-  background: color-mix(in srgb, var(--color-danger) 58%, transparent);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--color-danger) 75%, transparent) 0%,
+    color-mix(in srgb, var(--color-danger) 25%, transparent) 62%,
+    transparent 78%
+  );
 }
 
 .board-square[data-selected='true'] {
@@ -77,70 +85,89 @@
 .board-square:focus-visible {
   z-index: 2;
   outline: 2px solid var(--color-focus);
-  outline-offset: -3px;
+  outline-offset: -4px;
 }
 
 .board-piece {
   position: relative;
   z-index: 1;
-  font-family: 'Segoe UI Symbol', 'Arial Unicode MS', serif;
-  font-size: clamp(1.65rem, 7vw, 3.75rem);
+  font-family: 'Segoe UI Symbol', 'Noto Sans Symbols 2', 'DejaVu Sans', serif;
+  font-size: clamp(1.2rem, 8.8vw, 3.75rem);
+  font-size: clamp(1.2rem, 9.4cqw, 4.4rem);
   line-height: 1;
   pointer-events: none;
   user-select: none;
 }
 
 .board-piece[data-color='w'] {
-  color: #fff;
-  -webkit-text-stroke: 1px #171717;
-  text-shadow: 0 1px 0 rgb(0 0 0 / 0.24);
+  color: #fffdf7;
+  -webkit-text-stroke: 1.2px #1b1b1b;
+  filter: drop-shadow(0 2px 2px rgb(0 0 0 / 0.35));
+  text-shadow: 0 1px 0 rgb(0 0 0 / 0.28);
 }
 
 .board-piece[data-color='b'] {
-  color: #151515;
-  -webkit-text-stroke: 1px rgb(255 255 255 / 0.32);
+  color: #191b20;
+  -webkit-text-stroke: 1px rgb(255 255 255 / 0.25);
+  filter: drop-shadow(0 2px 2px rgb(0 0 0 / 0.22));
   text-shadow: 0 1px 0 rgb(255 255 255 / 0.18);
 }
 
 .board-target {
   position: absolute;
   z-index: 2;
-  width: 25%;
-  height: 25%;
+  width: 26%;
+  height: 26%;
   border-radius: 50%;
-  background: color-mix(in srgb, currentColor 48%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 62%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 20%, transparent);
   pointer-events: none;
 }
 
 .board-target--capture {
-  width: 78%;
-  height: 78%;
-  border: 3px solid color-mix(in srgb, currentColor 55%, transparent);
+  width: 82%;
+  height: 82%;
+  border: 3px solid color-mix(in srgb, var(--color-accent) 72%, transparent);
+  border-radius: 50%;
   background: transparent;
+  box-shadow: none;
 }
 
 .board-coord {
   position: absolute;
   z-index: 3;
   font-family: var(--font-mono);
-  font-size: clamp(0.5rem, 1.4vw, 0.65rem);
+  font-size: clamp(0.48rem, 1.4vw, 0.62rem);
+  font-size: clamp(0.48rem, 1.45cqw, 0.66rem);
   font-weight: 600;
   line-height: 1;
   pointer-events: none;
-  opacity: 0.85;
+  opacity: 0.58;
 }
 
 .board-coord--rank {
-  top: 0.25rem;
-  left: 0.25rem;
+  top: 0.28rem;
+  left: 0.3rem;
 }
 
 .board-coord--file {
-  right: 0.25rem;
-  bottom: 0.2rem;
+  right: 0.3rem;
+  bottom: 0.24rem;
+}
+
+.board-square[data-dark='true'] .board-coord {
+  color: #fff;
 }
 
 @media (max-width: 479px) {
+  .board-scroll {
+    overflow-x: visible;
+  }
+
+  .board {
+    border-radius: 10px;
+  }
+
   .board-target--capture {
     border-width: 2px;
   }

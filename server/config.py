@@ -33,6 +33,14 @@ ONNX_MODELS_DIR: Path | None = (
 )
 TRAIN_LOG_PATH: Path = Path(os.environ.get("FSG_TRAIN_LOG", str(ROOT / "data" / "train_log.jsonl")))
 ARENA_LEDGER_PATH: Path = Path(os.environ.get("FSG_ARENA_LEDGER", str(ROOT / "data" / "arena.jsonl")))
+# Stockfish Elo benchmark feed inputs written by scripts/bench_sf.py
+# (server/stockfish_elo.py serves GET /api/stockfish/elo from these files).
+SF_BENCH_PATH: Path = Path(
+    os.environ.get("FSG_SF_BENCH", str(ROOT / "data" / "sf_bench.jsonl"))
+)
+SF_CALIBRATION_PATH: Path = Path(
+    os.environ.get("FSG_SF_CALIBRATION", str(ROOT / "data" / "sf_calibration.json"))
+)
 WEB_DIST: Path = Path(os.environ.get("FSG_WEB_DIST", str(ROOT / "web" / "dist")))
 GAME_TTL_MIN: float = float(os.environ.get("FSG_GAME_TTL_MIN", "30"))
 RATE_LIMIT_CAPACITY: int = int(os.environ.get("FSG_RATE_CAPACITY", "20"))

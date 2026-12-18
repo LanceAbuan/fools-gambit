@@ -9,52 +9,74 @@
   top: 0;
   z-index: var(--z-header);
   border-bottom: var(--border-hairline) solid var(--color-border);
-  background: var(--color-bg);
+  background: var(--header-bg);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
 }
 
 .app-header__inner {
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  min-height: 4rem;
+  min-height: 4.5rem;
 }
 
 .app-brand {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   color: var(--color-ink);
   text-decoration: none;
 }
 
 .app-brand__mark {
-  font-size: 1.5rem;
+  display: grid;
+  width: 2.25rem;
+  height: 2.25rem;
+  place-items: center;
+  border-radius: 12px;
+  background: linear-gradient(145deg, var(--color-accent), #7d6bf2 55%, var(--color-gold));
+  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--color-accent) 65%, transparent);
+  color: #fff;
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 700;
   line-height: 1;
 }
 
 .app-brand__name {
-  font-size: var(--text-sm);
+  display: grid;
+  font-family: var(--font-display);
+  font-size: 1.1rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
   white-space: nowrap;
 }
 
 .app-nav {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 0.2rem;
   margin-inline: auto;
+  padding: 0.25rem;
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
 }
 
 .app-nav__link {
   position: relative;
-  padding: var(--space-2) var(--space-3);
+  padding: 0.45rem 0.85rem;
+  border-radius: var(--radius-full);
   color: var(--color-muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-label);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.3;
   text-decoration: none;
-  text-transform: uppercase;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
 }
 
 .app-nav__link:hover {
@@ -62,28 +84,23 @@
 }
 
 .app-nav__link--active {
-  color: var(--color-ink);
+  background: var(--color-ink);
+  color: var(--color-bg);
 }
 
-.app-nav__link--active::after {
-  position: absolute;
-  right: var(--space-3);
-  bottom: 0;
-  left: var(--space-3);
-  height: 2px;
-  background: var(--color-accent);
-  content: '';
+.app-nav__link--active:hover {
+  color: var(--color-bg);
 }
 
 .app-header__actions {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .app-main {
   flex: 1;
-  padding-block: var(--space-7);
+  padding-block: clamp(1.5rem, 4vw, 3rem) var(--space-8);
 }
 
 .app-main:focus {
@@ -92,11 +109,17 @@
 
 .app-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-2) var(--space-4);
   padding-block: var(--space-5);
   border-top: var(--border-hairline) solid var(--color-border);
+  color: var(--color-muted);
+}
+
+.app-footer .label {
+  color: var(--color-muted);
 }
 
 .app-nav-toggle {
@@ -107,6 +130,7 @@
   .app-header__inner {
     flex-wrap: wrap;
     padding-block: var(--space-3);
+    gap: var(--space-3);
   }
 
   .app-nav-toggle {
@@ -116,14 +140,11 @@
     margin-left: auto;
     padding: var(--space-2) var(--space-3);
     border: var(--border-hairline) solid var(--color-border);
-    border-radius: 2px;
-    background: transparent;
+    border-radius: var(--radius-full);
+    background: var(--color-surface);
     color: var(--color-ink);
-    font-family: var(--font-mono);
     font-size: var(--text-xs);
-    letter-spacing: var(--tracking-label);
-    text-transform: uppercase;
-    cursor: pointer;
+    font-weight: 600;
   }
 
   .app-nav {
@@ -131,7 +152,10 @@
     order: 3;
     width: 100%;
     margin: 0;
-    padding: var(--space-2) 0 var(--space-3);
+    padding: var(--space-2);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    box-shadow: var(--shadow-card);
   }
 
   .app-nav--open {
@@ -141,6 +165,7 @@
 
   .app-nav__link {
     padding: var(--space-3);
+    border-radius: var(--radius-sm);
   }
 
   .app-header__actions {
@@ -158,6 +183,6 @@
   }
 
   .app-main {
-    padding-block: var(--space-5);
+    padding-block: var(--space-5) var(--space-7);
   }
 }

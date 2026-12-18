@@ -21,6 +21,22 @@ function formatLoss(value: number | null | undefined): string {
   return isNumber(value) ? value.toFixed(3) : '—';
 }
 
+function stockfishMetric(telemetry: HomeTelemetry): { value: string; hint: string } {
+  const sf = telemetry.metrics?.stockfish_elo;
+  if (!sf) return { value: '—', hint: 'External benchmark' };
+  if (isNumber(sf.elo)) {
+    const games = isNumber(sf.games) ? ` · ${Math.trunc(sf.games)} games` : '';
+    return { value: Math.round(sf.elo).toLocaleString(), hint: `vs Stockfish${games}` };
+  }
+  if (sf.bound && isNumber(sf.bound.elo)) {
+    const arrow = sf.bound.kind === 'upper' ? '≤' : '≥';
+    return { value: `${arrow} ${Math.round(sf.bound.elo).toLocaleString()}`, hint: 'Bounded estimate' };
+  }
+  if (sf.status === 'unmeasured') return { value: '—', hint: 'Benchmark pending' };
+  if (sf.status === 'binary_missing') return { value: '—', hint: 'Stockfish unavailable' };
+  return { value: '—', hint: 'External benchmark' };
+}
+
 function formatTime(value: number): string {
   return new Intl.DateTimeFormat(undefined, {
     hour: '2-digit',
@@ -69,6 +85,7 @@ function snapshotStatus(telemetry: HomeTelemetry): {
 export function HomeMetrics(telemetry: HomeTelemetry) {
   const { metrics, metricsStatus } = telemetry;
   const status = snapshotStatus(telemetry);
+  const stockfish = stockfishMetric(telemetry);
   const showSkeleton =
     (metricsStatus === 'loading' || metricsStatus === 'idle') && !metrics;
   const hasRun = metrics !== null && metrics.available !== false;
@@ -89,7 +106,7 @@ export function HomeMetrics(telemetry: HomeTelemetry) {
       </header>
       {showSkeleton ? (
         <div className="home-metrics__grid" aria-label="Loading metrics">
-          {['Elo', 'Games played', 'Win rate', 'Loss'].map((label) => (
+          {['Elo', 'Stockfish Elo', 'Games played', 'Win rate', 'Loss'].map((label) => (
             <div className="home-metric" key={label}>
               <p className="label home-metric__label">{label}</p>
               <Skeleton width="65%" height="2.75rem" />
@@ -127,6 +144,11 @@ export function HomeMetrics(telemetry: HomeTelemetry) {
       {!showSkeleton && hasRun && metrics ? (
         <div className="home-metrics__grid">
           <Metric label="Elo" value={formatElo(metrics.elo)} hint="Arena rating" />
+          <Metric
+            label="Stockfish Elo"
+            value={stockfish.value}
+            hint={stockfish.hint}
+          />
           <Metric
             label="Games played"
             value={formatGames(metrics.games_played)}

@@ -18,6 +18,11 @@
   50% { opacity: 0.45; }
 }
 
+@keyframes fsg-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -20% 0; }
+}
+
 .animate-fade-in {
   animation: fsg-fade-in var(--duration-base) var(--ease-standard) both;
 }

@@ -5,6 +5,7 @@ import { ArenaPanel } from './ArenaPanel';
 import { CheckpointsPanel } from './CheckpointsPanel';
 import { EloPanel } from './EloPanel';
 import { MetricsOverview } from './MetricsOverview';
+import { StockfishPanel } from './StockfishPanel';
 import { lastArenaLabel } from './trainingFormat';
 import { useTrainingFeed } from './useTrainingFeed';
 import { useTrainingResources } from './useTrainingResources';
@@ -72,7 +73,8 @@ export function TrainingFeature() {
         <div className="span-12 span-xl-8">
           <EloPanel snapshot={snapshot} />
         </div>
-        <div className="span-12 span-xl-4">
+        <div className="span-12 span-xl-4 training-side-stack">
+          <StockfishPanel refreshKey={refreshKey} />
           <CheckpointsPanel
             checkpoints={resources.checkpoints.data}
             status={resources.checkpoints.status}
@@ -92,7 +94,7 @@ export function TrainingFeature() {
         <div className="span-12 span-xl-5">
           <JournalPanel
             lines={feed.journal}
-            eyebrow="05 · Journal"
+            eyebrow="06 · Journal"
             title="Training journal"
             emptyMessage="No journal lines received. The train backlog and live tail will appear here without duplicates."
             description={`Backlog/live dedupe is payload-based. Rendering is capped at ${feed.journalLimit} lines; source labels distinguish replay from live arrival.`}

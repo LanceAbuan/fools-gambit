@@ -127,6 +127,12 @@ export function HomeStatus(telemetry: HomeTelemetry) {
             <span className="label">Champion</span>
             <span>{checks.champion ? 'Loaded' : 'Not loaded'}</span>
           </li>
+          <li>
+            <span className="label">Stockfish</span>
+            <span className={checks.stockfish ? 'home-status__ok' : 'home-status__bad'}>
+              {checks.stockfish ? 'Ready' : 'Missing'}
+            </span>
+          </li>
         </ul>
       ) : null}
       {telemetry.healthError ? (

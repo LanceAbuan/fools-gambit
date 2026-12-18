@@ -3,7 +3,7 @@
 @import './home-sections.css';
 
 .home {
-  gap: var(--space-8);
+  gap: clamp(2.25rem, 5vw, 3.75rem);
 }
 
 .home-section {
@@ -16,13 +16,11 @@
   flex-wrap: wrap;
   align-items: end;
   justify-content: space-between;
-  gap: var(--space-4);
-  padding-bottom: var(--space-3);
-  border-bottom: var(--border-hairline) solid var(--color-border);
+  gap: var(--space-3) var(--space-4);
 }
 
 .home-section__header h2 {
-  font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+  font-size: clamp(1.75rem, 3.2vw, 2.4rem);
 }
 
 .home-section__eyebrow {
@@ -35,13 +33,22 @@
   align-items: center;
   gap: var(--space-2);
   width: fit-content;
-  color: var(--color-accent);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
+  padding: 0.55rem 0.9rem;
+  border: var(--border-hairline) solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
 }
 
 .home-text-link:hover {
-  text-decoration: underline;
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  transform: translateY(-1px);
 }

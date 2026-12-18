@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import backfill, config, db, engine, model_server, reaper, stockfish, telemetry
 from .api import analyze, games, play, train
+from .api import stockfish as stockfish_api
 from .config import ALLOWED_ORIGINS
 from .ratelimit import TokenBucketRateLimit
 from .ws import hub
@@ -266,6 +267,7 @@ def create_app() -> FastAPI:
     app.include_router(games.router, prefix="/api")
     app.include_router(train.router, prefix="/api")
     app.include_router(analyze.router, prefix="/api")
+    app.include_router(stockfish_api.router, prefix="/api")
     app.include_router(ws_router)
 
     @app.get("/api/health/live")

@@ -7,6 +7,7 @@ import {
   metricsSchema,
   moveRequestSchema,
   newGameResponseSchema,
+  stockfishEloSchema,
 } from './schemas';
 
 describe('API schemas', () => {
@@ -97,5 +98,44 @@ describe('API schemas', () => {
     });
     expect(parsed.checkpoints[0]?.tag).toBe('ckpt-000001-0002');
     expect(parsed.checkpoints[0]?.is_channel_head).toBe(true);
+  });
+
+  it('parses the Stockfish Elo feed in unmeasured and estimated states', () => {
+    const unmeasured = stockfishEloSchema.parse({
+      available: true,
+      status: 'unmeasured',
+      elo: null,
+      games: 0,
+      note: 'calibration file missing',
+    });
+    expect(unmeasured.status).toBe('unmeasured');
+    expect(unmeasured.elo).toBeNull();
+
+    const estimated = stockfishEloSchema.parse({
+      available: true,
+      status: 'estimated',
+      elo: 742.5,
+      ci95: [640.1, 844.9],
+      games: 8,
+      score_rate: 0.125,
+      checkpoint: 'ckpt-002976-1984',
+      calibration: { anchor_rung: 'max', anchor_elo: 3400 },
+      rungs: [
+        {
+          preset: 'floor',
+          games: 2,
+          wins: 0,
+          draws: 0,
+          losses: 2,
+          score_rate: 0,
+          opponent_elo: 800,
+        },
+      ],
+    });
+    expect(estimated.elo).toBe(742.5);
+    expect(estimated.rungs?.[0]?.preset).toBe('floor');
+    expect(
+      stockfishEloSchema.safeParse({ available: true, status: 'bogus' }).success,
+    ).toBe(false);
   });
 });
