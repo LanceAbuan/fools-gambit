@@ -303,6 +303,46 @@ class TestWPAThroughputKnobs:
 
         assert NIGHT_V2_PROFILE.parallel_games == MAX_PARALLEL_GAMES == 32
 
+    def test_night_v3_profile_optimizations(self):
+        """Night-v3 keeps resume-safe v2 untouched and turns on the optimizations."""
+        from training.pipeline import NIGHT_V2_PROFILE
+        from training.pipeline import NIGHT_V3_PROFILE as p
+
+        assert p.name == "night-v3"
+        # Full-strength self-play and hardware-friendly backend remain enabled.
+        assert (p.sims, p.selfplay_backend, p.parallel_games) == (600, "rust_workers", 32)
+        assert p.use_fastpath is True
+        # EMA shadow is used by gates/exports after warmup.
+        assert p.ema_decay == 0.999
+        assert p.ema_min_iteration == 20
+        # Less replay reuse and less frequent gates.
+        assert p.train_steps == 64
+        assert p.buffer_size == 40_000
+        assert p.gate_every_iterations == 20
+        assert p.ladder.markers_minutes == (720.0,)
+        assert p.ladder.repeat_every_minutes == 720.0
+        # v2 remains byte-identical for the live resumed run.
+        assert NIGHT_V2_PROFILE.name == "night-v2"
+        assert NIGHT_V2_PROFILE.ema_decay == 0.0
+        assert NIGHT_V2_PROFILE.train_steps == 96
+        assert NIGHT_V2_PROFILE.ladder.markers_minutes == (180.0,)
+
+    def test_cli_night_v3_profile_builds(self):
+        """`--profile night-v3` is launchable through the training CLI."""
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
+        spec = importlib.util.spec_from_file_location("_train_cli_v3", path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        args = module.build_parser().parse_args(["--profile", "night-v3"])
+        profile = module.build_profile(args)
+        assert profile.name == "night-v3"
+        assert profile.ema_decay == 0.999
+        assert profile.train_steps == 64
+
     def test_lr_schedule_rungs(self):
         """199 -> 1e-3, 200 -> 5e-4, 400 -> 2.5e-4 (x0.5 per milestone)."""
         from training.pipeline import LRStepSchedule

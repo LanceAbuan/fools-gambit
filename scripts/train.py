@@ -21,6 +21,7 @@ from training.model import MODEL_TINY
 from training.pipeline import (
     NIGHT_PROFILE,
     NIGHT_V2_PROFILE,
+    NIGHT_V3_PROFILE,
     SMOKE_PROFILE,
     TrainingProfile,
     encoder_version_for,
@@ -32,6 +33,7 @@ _PROFILE_BY_NAME: dict[str, TrainingProfile] = {
     "smoke": SMOKE_PROFILE,
     "night": NIGHT_PROFILE,
     "night-v2": NIGHT_V2_PROFILE,
+    "night-v3": NIGHT_V3_PROFILE,
 }
 
 
@@ -39,7 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Fool's Gambit v2 training (WP-C)")
     parser.add_argument("--profile", choices=list(_PROFILE_BY_NAME), default="smoke",
                         help="smoke = tiny/fast sanity run; night = full run; "
-                             "night-v2 = night + WP-A throughput knobs + LR schedule")
+                             "night-v2 = night + WP-A throughput knobs + LR schedule; "
+                             "night-v3 = night-v2 + EMA, fewer gates, 64 train steps")
     parser.add_argument("--regime", choices=list(REGIME_NAMES), default="scratch",
                         help="training regime (§5.2)")
     parser.add_argument("--run-id", default=None, help="run id (default: UTC timestamp)")

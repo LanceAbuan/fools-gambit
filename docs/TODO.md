@@ -3,6 +3,15 @@
 Living checklist. Detailed design lives in `docs/UPGRADE_PLAN.md`; this file tracks what's next.
 Rule: update on every execution step (same as the plan doc).
 
+## Optimization rollout — night-v3 (2026-12-17)
+
+Applied for the next fresh run (live `night-v2-2026-12-09d` stays untouched; `NIGHT_V2_PROFILE` stays byte-identical for resume safety):
+- [x] **`NIGHT_V3_PROFILE` + `--profile night-v3` / `FSG_PROFILE=night-v3` launcher path**: EMA shadow (`ema_decay=0.999`, gates/exports from iteration 20), 64 optimizer steps/iteration instead of 96 (less replay-reuse pressure; buffer remains 40k for the 4 GB pagefile memory bound), gate markers 720 min instead of 180 min (less wall-clock spent gating), full 600 self-play sims, `rust_workers` backend, 104-plane WDL net, fastpath.
+- [ ] **Stockfish calibration after GPU training stops**: run `scripts/bench_sf.py` once the live trainer is stopped or on a separate window; do not run GPU benchmarks while training.
+- [ ] **Diagnose frozen-eval regression**: eval set was frozen from old replay examples whose targets drift from current self-play; rebuild a fixed-position eval set or compare against a fixed reference teacher before judging the next run.
+- [ ] **Next-run hardware check**: confirm GPU utilization/memory with `night-v3` (rust fleet + 600 sims); only then consider a larger net.
+- [ ] **Gate/Elo hardening (deferred)**: avoid overlapping marker + iteration gates generically; scope ledger checkpoint tags by run/regime.
+
 ## Review round 10 — status (2026-12-17 static review)
 
 Fixed and tracked through PRs #389-#392 (on top of round 9 through #388):

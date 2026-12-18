@@ -110,6 +110,9 @@ def test_night_launcher_defaults_within_validated_parallel_cap() -> None:
     text = (ROOT / "scripts" / "launch_night.py").read_text(encoding="utf-8")
     assert 'FSG_PARALLEL_GAMES", 32' in text
     assert 'FSG_PARALLEL_GAMES    concurrent self-play games (default: 32)' in text
+    assert "FSG_PROFILE" in text
+    assert "night-v3" in text
+    assert "NIGHT_V3_PROFILE" in text
 
 
 def test_backup_script_verifies_copies_and_fails_closed() -> None:
